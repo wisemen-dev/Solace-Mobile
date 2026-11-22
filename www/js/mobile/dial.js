@@ -135,7 +135,7 @@ function initDial () {
           </filter>
         </defs>
       </svg>
-      <div class="dial-center-num"><div class="big"></div><div class="sub"></div></div>`
+      <div class="dial-center-num"><div class="big"></div></div>`
     overlay.appendChild(root)
     svg = root.querySelector('svg')
     layers = {}
@@ -236,22 +236,9 @@ function initDial () {
         'stroke-width': isQ ? 2.4 : isMajor ? 1.8 : isMid ? 1.2 : .8,
         opacity: isQ ? 1 : isMajor ? (passed ? 1 : .95) : isMid ? (passed ? .95 : .7) : .45,
       }))
-      if (isQ) { // 数字只标四等分（0.10.1：主刻度数字全去掉——全量页码太
-        // 繁杂；0.10.1 修正版：四等分数字放**读数弧外侧沿弧**（r=78，仪表
-        // 惯例的数字位）——初版放在长刻度内端（r≈25）全部怼进中心区，
-        // 与中心页码/指针枢纽重叠成一团。分位小字去掉：四等分位置本身
-        // 就是 25/50/75%，文字冗余。r=78 嵌在弧身（≈70-74）与盘缘（84）
-        // 之间，不与指针（tip 53）冲突
-        const tp = polar(c.x, c.y, 78, deg)
-        const tx = el('text', {
-          x: tp.x, y: tp.y,
-          fill: 'var(--accent)',
-          'font-size': 11, 'font-weight': 600,
-          'text-anchor': deg > 100 ? 'end' : deg < 80 ? 'start' : 'middle',
-          'dominant-baseline': 'middle', 'font-variant-numeric': 'tabular-nums',
-        })
-        tx.textContent = p
-        tk.appendChild(tx)
+      if (isQ) { // 四等分只留**刻度本身**（最长最粗 + 主题色）——数字与
+        // 分位标注全部去掉（0.10.1 后续拍板：表盘唯一数字是中心当前页，
+        // 位置感交给指针与四等分刻度的形态；四等分位置本身即 25/50/75%）
       }
     }
 
@@ -266,8 +253,9 @@ function initDial () {
     }))
     nd.appendChild(el('circle', { cx: c.x, cy: c.y, r: 4, fill: 'var(--bg)', stroke: 'var(--text)', 'stroke-width': 1.3 }))
 
+    // 中心只留当前页大数字（0.10.1 后续拍板：总页数也不显示——页码
+    // 输入框与四等分刻度形态已交代量程，表盘数字极简到只有一个）
     cNum.querySelector('.big').textContent = page
-    cNum.querySelector('.sub').textContent = `/ ${total}`
   }
 
   /* ---- 第二层级：大刻度段在外围展开（段界贯通线 + 梳状渐隐） ---- */

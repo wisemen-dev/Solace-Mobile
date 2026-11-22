@@ -1328,7 +1328,7 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
   line-height: 1.05;
 }
 #pageDial .dial-center-num .big { font-size: 24px; font-weight: 600; }
-#pageDial .dial-center-num .sub { font-size: 9.5px; color: var(--muted); letter-spacing: 2px; margin-top: 1px; }
+/* .sub（总页数小字）已移除——0.10.1 后续：表盘唯一数字是中心当前页 */
 /* 唤出热区的视觉暗示：页码区可点（常态无新增视觉，指针手势由 hover
    类设备自行表现；触屏靠发现性——首次点按即见） */
 .preview-total { cursor: pointer; }
