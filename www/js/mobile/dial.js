@@ -236,18 +236,28 @@ function initDial () {
         'stroke-width': isQ ? 2.4 : isMajor ? 1.8 : isMid ? 1.2 : .8,
         opacity: isQ ? 1 : isMajor ? (passed ? 1 : .95) : isMid ? (passed ? .95 : .7) : .45,
       }))
-      if (isQ || isMajor) {
+      if (isQ) { // 数字只标四等分（0.10.1 拍板：主刻度数字全部去掉——
+        // 全量页码太繁杂什么都看不清；四等分+分位是唯一的数字锚点）
         const tp = polar(c.x, c.y, T_BASE - len - 6, deg)
         const edge = deg > 170 || deg < 10
         const tx = el('text', {
           x: tp.x, y: tp.y - (edge ? 8 : 0),
-          fill: isQ ? 'var(--accent)' : 'var(--muted)',
-          'font-size': isQ ? 10.5 : 9, 'font-weight': isQ ? 600 : 400,
+          fill: 'var(--accent)',
+          'font-size': 10.5, 'font-weight': 600,
           'text-anchor': deg > 90 ? 'end' : deg < 90 ? 'start' : 'middle',
           'dominant-baseline': 'middle', 'font-variant-numeric': 'tabular-nums',
         })
         tx.textContent = p
         tk.appendChild(tx)
+        const tp2 = polar(c.x, c.y, T_BASE - len - 16, deg)
+        const tx2 = el('text', {
+          x: tp2.x, y: tp2.y - (edge ? 8 : 0),
+          fill: 'var(--accent)', 'font-size': 7.5, 'letter-spacing': '1',
+          'text-anchor': deg > 90 ? 'end' : deg < 90 ? 'start' : 'middle',
+          'dominant-baseline': 'middle', opacity: .75,
+        })
+        tx2.textContent = `${(quarters.indexOf(p) + 1) * 25}%`
+        tk.appendChild(tx2)
       }
     }
 
@@ -420,11 +430,35 @@ function initDial () {
   }
 
   /* ---- 入口与联动 ---- */
-  // 入口：点底栏页码区（.preview-total「/ N 页」）唤出——页码区本就是
-  // 跳页语义的所在地；输入框（pageJump）保持直接键入职责不变
-  document.querySelector('.preview-foot')?.addEventListener('click', (e) => {
+  // 入口一：点底栏页码区（.preview-total「/ N 页」）——页码区本就是跳页
+  // 语义的所在地；输入框（pageJump）保持直接键入职责不变。
+  // 入口二：长按底栏任意处 ~350ms（0.10.1 拍板「考虑其它方式」）——底栏
+  // 是翻页功能区，长按=展开翻页的高级形式；位移 ≥10px 视为滚动/滑动取消
+  const foot = document.querySelector('.preview-foot')
+  foot?.addEventListener('click', (e) => {
     if (e.target.closest('.preview-total')) { open ? close() : openDial() }
   })
+  if (foot) {
+    let fDown = null, fTimer = 0
+    foot.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('.page-jump')) return // 输入框长按 = 文本选择，不抢
+      fDown = { x: e.clientX, y: e.clientY }
+      clearTimeout(fTimer)
+      fTimer = setTimeout(() => {
+        fDown = null
+        if (!open && !(document.getElementById('previewOverlay')?.hidden)) openDial()
+      }, 350)
+    }, { passive: true })
+    foot.addEventListener('pointermove', (e) => {
+      if (fDown && Math.hypot(e.clientX - fDown.x, e.clientY - fDown.y) >= 10) {
+        clearTimeout(fTimer)
+        fDown = null
+      }
+    }, { passive: true })
+    const fCancel = () => { clearTimeout(fTimer); fDown = null }
+    foot.addEventListener('pointerup', fCancel, { passive: true })
+    foot.addEventListener('pointercancel', fCancel, { passive: true })
+  }
   // 外部翻页（按钮/滑动/边缘点按/页码输入）同步表盘：layout 事件带页码
   window.addEventListener('solace-ink-layout', (e) => {
     if (!open || !e.detail || e.detail.page == null) return

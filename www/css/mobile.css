@@ -1306,7 +1306,7 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
 }
 #pageDial {
   position: absolute;
-  left: 50%; bottom: 46px;            /* 锚在底栏上缘 */
+  left: 50%; bottom: 0;               /* 贴最底部（0.10.1 拍板）：中心=屏底边，开时盖住底栏 */
   transform: translateX(-50%) translateY(6%) scale(.96);
   transform-origin: 50% 100%;
   width: 264px; height: 132px; /* dial.js 垫片/几何以 264×132 为约定（中心 132,132）——改尺寸须同步 */
@@ -1318,9 +1318,6 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
   opacity: 1; pointer-events: auto;
   transform: translateX(-50%) translateY(0) scale(1);
 }
-/* 沉浸态底栏收起：表盘贴屏底（唤出表盘=工作态，沉浸本身会被拦下，
-   此规则只为过渡期不悬空） */
-body.preview-immersive #pageDial { bottom: 0; }
 #pageDial svg {
   position: absolute; inset: 0; width: 100%; height: 100%;
   overflow: visible; cursor: pointer; touch-action: none;
@@ -1339,3 +1336,11 @@ body.preview-immersive #pageDial { bottom: 0; }
 @media (prefers-reduced-motion: reduce) {
   #pageDial { transition: none; }
 }
+
+/* ---------- 翻页表盘接替底栏翻页钮（0.10.1） ----------
+   表盘验收后翻页钮不再需要（用户拍板）：移动端隐藏 #btnPrevPage/
+   #btnNextPage。**隐藏而非删 DOM**——滑动翻页与边缘点按翻页的程序化
+   点击链路（mobile.js）正是复用这两个按钮，display:none 不影响
+   .click() 派发（表盘的实时翻页同链路受益）。桌面上游不动。 */
+.preview-foot #btnPrevPage,
+.preview-foot #btnNextPage { display: none; }
