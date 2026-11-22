@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {
   buildPageText, offsetToItem, splitSentences, sentenceAt,
   normalizeText, buildSearchIndex, findRangeByText,
-  makeFreeSelection, stepEndpoint, pickRowBox
+  makeFreeSelection, stepEndpoint, pickRowBox, crossRowStep
 } from '../mobile-web/js/mobile/link-text.mjs'
 
 const items = [
@@ -237,4 +237,34 @@ test('pickRowBox：dx 999 截断的权重边界——超远同 dy 时盒高反�
   const farShortNear = { item: 1, top: 100, bottom: 190, left: 400, right: 450 } // dx=200
   assert.equal(pickRowBox([nearTallIn, farShortNear], 200, 150).item, 0)
   assert.equal(pickRowBox([farShortNear, nearTallIn], 200, 150).item, 0)
+})
+
+/* ---- crossRowStep（2026-11-22 跟手修复）：行间隙兜底的跨行推进 ---- */
+
+// 行锚坐标系沿用 pickRowBox 的 ROW1/ROW2：行 1 中心 y=115、行 2 中心
+// y=165、行高 30（吸附半径 0.6H=18）
+test('crossRowStep：同行/行内间隙 hold——端点保持不跳行首尾', () => {
+  // 命中盒中心与当前行锚中心同位（115）：同一行 → hold
+  assert.equal(crossRowStep(115, 115, 30), 'hold')
+  // 行间隙浅处（命中盒中心 125，离锚 115 仅 10px < 18）：仍算同行 → hold
+  assert.equal(crossRowStep(125, 115, 30), 'hold')
+  // 恰在吸附半径边界（Δ=18 = 0.6H）：不小于半径 → 跨行（口径：< 0.6H 才
+  // hold，压线即推进，与 link.js 行锚吸附 Math.abs(...) < dragRowH*0.6 同向）
+  assert.equal(crossRowStep(133, 115, 30), 'start')
+})
+
+test('crossRowStep：跨行按方向给新行行首/行尾（原生选区语义）', () => {
+  // 命中下方行（中心 165 > 115）：向下推进 → 新行行首 'start'
+  assert.equal(crossRowStep(165, 115, 30), 'start')
+  // 命中上方行（中心 65 < 115）：向上推进 → 新行行尾 'end'
+  assert.equal(crossRowStep(65, 115, 30), 'end')
+  // 深入下方更远（185）：方向不变仍 'start'（距离只用于跨行判定，不影响方向）
+  assert.equal(crossRowStep(185, 115, 30), 'start')
+})
+
+test('crossRowStep：行锚无效退 null（调用方走旧行为）', () => {
+  // 多行大盒无行锚（rowAnchorForOffset 对 height>30 大盒返回 null）
+  assert.equal(crossRowStep(165, null, 30), null)
+  assert.equal(crossRowStep(165, 115, 0), null)
+  assert.equal(crossRowStep(NaN, 115, 30), null)
 })

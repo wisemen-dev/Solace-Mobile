@@ -11,7 +11,10 @@ import { cdpBootstrap, cdpPage } from './cdp-conn.mjs'
 // 共用（第四轮审查）：两脚本各持一份时修复只进一份，漂移即复发
 const argv = process.argv.slice(2)
 const { port, serialIdx } = cdpBootstrap({ argv })
-const expr = argv.filter((a, i) => a !== '--serial' && i !== serialIdx + 1)[0] || '1+1'
+// 表达式 = 第一个非 --serial/序列号参数。serialIdx 为 -1 时（单设备不带
+// --serial）旧写法 i !== serialIdx + 1 会滤掉 index 0 的表达式本身，静默
+// 回落默认 '1+1'（2026-11-22 验收时坐实：任何求值恒返回 2）
+const expr = argv.filter((a, i) => a !== '--serial' && (serialIdx < 0 || i !== serialIdx + 1))[0] || '1+1'
 
 const page = await cdpPage(port)
 

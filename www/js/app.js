@@ -470,7 +470,7 @@ function renderDocList () {
         : 0
 
       return `
-    <div class="doc-card${entrance ? ' enter' : ''}" data-id="${d.id}" draggable="true" style="--i:${i}">
+    <div class="doc-card${entrance ? ' enter' : ''}" data-id="${d.id}"${hitPage ? ` data-hit="${hitPage}"` : ''} draggable="true" style="--i:${i}">
       <div class="doc-cover" data-action="preview-doc" data-id="${d.id}" title="点击预览">
         ${batchMode ? `<span class="doc-check${batchSelected.has(d.id) ? ' on' : ''}"></span>` : ''}
         <img class="doc-cover-img" data-doc-id="${d.id}" alt="" ${cached ? `src="${cached}"` : ''}/>
@@ -483,13 +483,14 @@ function renderDocList () {
       </div>
       <div class="doc-info">
         <div class="doc-title" data-action="preview-doc" data-id="${d.id}" title="预览《${esc(d.title)}》">${esc(d.title)}</div>
+        ${window.solace.isMobile ? '' : `
         <div class="doc-tags">${
           (hitPage ? `<span class="doc-hit" title="正文命中，点封面预览可直达第 ${hitPage} 页">全文 · 第 ${hitPage} 页</span>` : '') +
           d.tagIds.map(t => `<span class="doc-tag"># ${esc(tagName[t] || '?')}</span>`).join('')
         }</div>
         <div class="doc-meta">
           ${d.categoryId ? esc(catName[d.categoryId] || '未知') : '未分类'} · ${fmtSize(d.size)} · 翻开 ${d.openCount} 次${pct ? ` · 读到 ${pr.page}/${pr.totalPages} 页` : ''}
-        </div>
+        </div>`}
       </div>
     </div>`
     }).join('')

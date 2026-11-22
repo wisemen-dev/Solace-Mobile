@@ -8,7 +8,7 @@ import pdfjsLib from '../pdfjs.js'
 import { askConfirm } from '../dialog.js'
 import { esc } from '../util.js'
 import { closeNotes } from '../notespanel.js'
-import { buildPageText, splitSentences, sentenceAt, normalizeText, offsetToItem, findRangeByText, makeFreeSelection, stepEndpoint, pickRowBox } from './link-text.mjs'
+import { buildPageText, splitSentences, sentenceAt, normalizeText, offsetToItem, findRangeByText, makeFreeSelection, stepEndpoint, pickRowBox, crossRowStep } from './link-text.mjs'
 import { generateRecordMd, generateSummaryMd, parseRecordMd } from './link-md.mjs'
 import { jumpPage } from './page-jump.mjs'
 import { makeLru } from './lru-cache.mjs'
@@ -606,7 +606,7 @@ function caretToOffset (x, y) {
 // 选行判定下沉 pickRowBox（纯函数可单测）：旧版「同垂直距离取最矮盒」在
 // 一行里有短文本项时会命中短项的起/终点，行首/行尾空白处端点整段错位
 // ——最左/最右字选不进的直接根因
-function caretToOffsetFallback (x, y, entry) {
+function caretToOffsetFallback (x, y, entry, curOff) {
   if (!layer) return null
   // 视觉盒（getBoundingClientRect）：pdf.js 文本项带 transform:scale
   // （--scale-factor ≈7.8），offsetTop/offsetHeight 是未缩放布局盒，与
@@ -622,17 +622,33 @@ function caretToOffsetFallback (x, y, entry) {
   const hit = pickRowBox(boxes, x, y)
   if (!hit) return null
   const sp = entry.spans[hit.item]
+  // 行间隙跨行推进（2026-11-22 跟手修复）：旧版按行盒中线二选一直接跳
+  // 行首/行尾——手指在行间隙（caret 失败高发区）时端点整行乱跳且方向随
+  // x 位置翻转，即「太灵敏、不跟手」。有当前端点（拖选/手柄）时改判与
+  // 端点当前行的关系（crossRowStep）：同行保持不动，跨行按方向给新行
+  // 行首/行尾（原生选区语义）。首次定位（长按起点）无当前端点走旧径
+  if (curOff != null) {
+    const cur = rowAnchorForOffset(curOff)
+    if (cur && cur.h > 0) {
+      const hitBox = boxes.find(b => b.item === hit.item)
+      const step = hitBox ? crossRowStep((hitBox.top + hitBox.bottom) / 2, cur.y, cur.h) : null
+      if (step === 'hold') return null
+      if (step === 'start') return sp.start
+      if (step === 'end') return sp.end
+    }
+  }
   return hit.edge === 'end' ? sp.end : sp.start
 }
 
-// 拖选/点选共用的命中入口：先精确 caret，失败走行几何兜底
-function caretOffsetForDrag (x, y) {
+// 拖选/点选共用的命中入口：先精确 caret，失败走行几何兜底。curOff =
+// 拖拽中移动端点的当前值（null = 首次定位），透传给兜底做跨行判定
+function caretOffsetForDrag (x, y, curOff) {
   if (!lastLayout) return null
   const entry = textCache.get(`${lastLayout.docId}:${lastLayout.page}`)
   if (!entry) return null
   const off = caretToOffset(x, y)
   if (off != null) return off
-  return caretToOffsetFallback(x, y, entry)
+  return caretToOffsetFallback(x, y, entry, curOff)
 }
 
 // 单字符视觉中心 x（项内相对偏移 from → [from, from+1) 的 Range 矩形中点）。
@@ -658,14 +674,17 @@ function charCenterX (el, spanLen, from) {
   }
 }
 
-// 端点命中（2026-11-13 bug4）：拖选/手柄的**移动端点**专用——caret 给的是
-// 字符边界，手指落在边缘字的半边时边界落在字内侧，首/尾字选不进来。规则：
-// ① 指针已在该项视觉盒外 → 直接吸附到该项起/终点（行边缘拖选的确定性，
-//    transform 缩放项上 caret 的边界怪癖不再影响端点）；
-// ② 盒内比相邻两字符的中心：越过中心即把该字计入/剔除——「过中心即覆盖」
-//    与原生选区手柄同语义，两端通用（不需知道在拖哪一端）
-function endpointOffsetForDrag (x, y) {
-  const off = caretOffsetForDrag(x, y)
+// 端点命中（2026-11-13 bug4；2026-11-22 跟手微调）：拖选/手柄的**移动端点**
+// 专用——caret 给的是字符边界，手指落在边缘字的半边时边界落在字内侧，
+// 首/尾字选不进来。规则：
+// ① 指针已超出该项视觉盒 6px 缓冲带外 → 直接吸附到该项起/终点（行边缘
+//    拖选的确定性，transform 缩放项上 caret 的边界怪癖不再影响端点）；
+//    缓冲带内仍走字符粒度——旧版 1px 即吸附，行首/尾多一个字要精确压线
+// ② 盒内比相邻两字符的中心：越过中心 ±2px 滞回带才把该字计入/剔除——
+//    「过中心即覆盖」与原生选区手柄同语义，两端通用（不需知道在拖哪一
+//    端）；±2px 死区吸收手抖的 ±1 字抖动，量级远小于字宽不影响跟手
+function endpointOffsetForDrag (x, y, curOff) {
+  const off = caretOffsetForDrag(x, y, curOff)
   if (off == null || !lastLayout || !layer) return off
   const entry = textCache.get(`${lastLayout.docId}:${lastLayout.page}`)
   if (!entry) return off
@@ -674,13 +693,13 @@ function endpointOffsetForDrag (x, y) {
   const el = layer.querySelector(`[data-item="${it.item}"]`)
   if (!el || typeof el.getBoundingClientRect !== 'function') return off
   const r = el.getBoundingClientRect()
-  if (x <= r.left) return sp.start
-  if (x >= r.right) return sp.end
+  if (x <= r.left - 6) return sp.start
+  if (x >= r.right + 6) return sp.end
   const len = sp.end - sp.start
   const cPrev = charCenterX(el, len, it.char - 1)
   const cNext = charCenterX(el, len, it.char)
-  if (cPrev != null && x < cPrev) return Math.max(sp.start, off - 1)
-  if (cNext != null && x > cNext) return Math.min(sp.end, off + 1)
+  if (cPrev != null && x < cPrev - 2) return Math.max(sp.start, off - 1)
+  if (cNext != null && x > cNext + 2) return Math.min(sp.end, off + 1)
   return off
 }
 
@@ -1002,7 +1021,7 @@ bodyEl?.addEventListener('pointermove', (e) => {
     if (dragRowY != null && dragRowH > 0 && Math.abs(cy - dragRowY) < dragRowH * 0.6) {
       cy = dragRowY
     }
-    const off = endpointOffsetForDrag(e.clientX, cy)
+    const off = endpointOffsetForDrag(e.clientX, cy, dragPending[handleDrag.end])
     if (off != null) {
       dragPending[handleDrag.end] = off
       // 端点拖过头（越过另一端）即翻转选区——与原生手柄同语义
@@ -1036,7 +1055,7 @@ bodyEl?.addEventListener('pointermove', (e) => {
     if (dragRowY != null && dragRowH > 0 && Math.abs(cy - dragRowY) < dragRowH * 0.6) {
       cy = dragRowY
     }
-    const off = endpointOffsetForDrag(e.clientX, cy)
+    const off = endpointOffsetForDrag(e.clientX, cy, dragSel.b)
     if (off != null && off !== dragSel.b) {
       dragSel.b = off
       const anchor = rowAnchorForOffset(off)

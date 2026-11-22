@@ -151,10 +151,10 @@ async function openInfo (docId, card) {
   // showModal 对已开 dialog 抛 InvalidStateError 会中断内容填充
   if (!dlg.open) dlg.showModal()
 
-  // 全文命中态：主按钮变「打开 · 第 N 页」（页码从命中徽标 title 解析，
+  // 全文命中态：主按钮变「打开 · 第 N 页」（平板封面卡不渲染徽标行——
+  // 2026-11-22 上游化 isMobile 只留书名，页码改存 .doc-card 的 data-hit；
   // 解析不到退普通打开——app.js 的 jump 逻辑始终兜底）
-  const hitTitle = (card.querySelector('.doc-hit')?.getAttribute('title')) || ''
-  const hitPage = Number(hitTitle.match(/第 (\d+) 页/)?.[1]) || 0
+  const hitPage = Number(card.dataset.hit) || 0
   dlg.querySelector('#btnDocInfoOpen').textContent =
     hitPage ? `📖 打开 · 第 ${hitPage} 页` : '📖 打开读本'
 

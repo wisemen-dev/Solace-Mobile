@@ -14,6 +14,9 @@ const DELAY = 3000
 let immersive = false
 let timer = 0
 let reflowTimer = 0
+let resizeWinTimer = 0
+let followRaf = 0
+let followStop = 0
 let lastPage = 0
 let bar = null
 let litTimer = 0
@@ -32,23 +35,56 @@ function previewOpen () {
   return !!(overlay && !overlay.hidden)
 }
 
+// 过渡跟随脉冲（2026-11-22 动画柔化）：栏 280ms + 画布 250ms 过渡全程
+// 每帧派发 solace-preview-follow——2026-11-13 bug1 的一次性派发只覆盖
+// padding 过渡起点，画布 width/height 过渡期间墨迹/摘录层仍需逐帧贴
+// （ink.js / link.js 各自监听该事件，新 layout 落地即停）。
+// 时间源带兜底：Node 测试沙箱无 performance 全局
+const monoNow = () => (typeof performance !== 'undefined' && performance.now)
+  ? performance.now()
+  : Date.now()
+let followFrames = 0
+function followPulse () {
+  // 帧数上限：同步 rAF 桩（Node 测试沙箱）没有时间推进，纯时间判停会
+  // 无限递归——64 帧 @60fps ≈ 1.07s，盖住 950ms 窗口即可
+  if (monoNow() >= followStop || ++followFrames > 64) {
+    followRaf = 0
+    followFrames = 0
+    return
+  }
+  window.dispatchEvent(new CustomEvent('solace-preview-follow'))
+  followRaf = requestAnimationFrame(followPulse)
+}
+function startFollowPulse (ms) {
+  const stop = monoNow() + ms
+  if (stop > followStop) followStop = stop
+  followFrames = 0
+  if (!followRaf) followRaf = requestAnimationFrame(followPulse)
+}
+
 function setImmersive (on) {
   if (on === immersive) return
   immersive = on
   if (on) body.classList.add('preview-immersive')
   else body.classList.remove('preview-immersive')
+  // 画布平滑窗口（mobile.css body.imm-resize）：盖住「栏动画 280ms +
+  // resize 派发 300ms + fit 重算 + 画布过渡 250ms」全程，摘除时过渡
+  // 早已终态；窗口内 canvas style 尺寸变化走 CSS 过渡而非瞬跳
+  body.classList.add('imm-resize')
+  clearTimeout(resizeWinTimer)
+  resizeWinTimer = setTimeout(() => body.classList.remove('imm-resize'), 900)
+  startFollowPulse(950)
   // 过渡跟随（2026-11-13 bug1）：padding 0↔18 的过渡期与后续重渲染窗口内，
-  // 墨迹/摘录层按画布实时位置逐帧对齐（标记漂离文字一瞬的根治）——
-  // ink.js / link.js 各自监听该事件，新 layout 落地即停
+  // 墨迹/摘录层按画布实时位置逐帧对齐（标记漂离文字一瞬的根治）
   window.dispatchEvent(new CustomEvent('solace-preview-follow'))
-  // 栏收起/展开改变 previewBody 可视高：等 200ms 高度动画结束再派发
+  // 栏收起/展开改变 previewBody 可视高：等 280ms 高度动画结束再派发
   // resize，preview.js 的 fit 重算拿到稳定尺寸（「适应」模式整页随视口
   // 长大填满；fit-width 宽度未变、fitted 不变零重画）。提前派发会读到
   // 动画中间值算出半吊子尺寸
   clearTimeout(reflowTimer)
   reflowTimer = setTimeout(() => {
     window.dispatchEvent(new Event('resize'))
-  }, 220)
+  }, 300)
 }
 
 // 3 秒无操作进入沉浸；到点复查（计时期间可能开了面板/对话框）。
@@ -101,6 +137,10 @@ window.addEventListener('solace-ink-layout', (e) => {
 window.addEventListener('solace-ink-close', () => {
   clearTimeout(timer)
   setImmersive(false)
+  // 预览整层已在淡出，沉浸退出的栏动画不再可见：过渡窗口立即收掉，
+  // 免得 imm-resize 残留到下一次开书（首帧 fit 的画布尺寸走 250ms 过渡）
+  clearTimeout(resizeWinTimer)
+  body.classList.remove('imm-resize')
   lastPage = 0
   if (bar) bar.style.width = '0%'
 })

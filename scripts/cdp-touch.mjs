@@ -38,7 +38,8 @@ ws.onmessage = ev => {
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
-const cmds = JSON.parse(argv.filter((a, i) => a !== '--serial' && i !== serialIdx + 1)[0] || '[]')
+// 同 cdp-eval 的边界修复：serialIdx=-1 时旧写法滤掉 index 0 的指令数组
+const cmds = JSON.parse(argv.filter((a, i) => a !== '--serial' && (serialIdx < 0 || i !== serialIdx + 1))[0] || '[]')
 const saved = {}
 try {
   for (const c of cmds) {
