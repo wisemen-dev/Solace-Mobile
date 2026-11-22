@@ -236,28 +236,22 @@ function initDial () {
         'stroke-width': isQ ? 2.4 : isMajor ? 1.8 : isMid ? 1.2 : .8,
         opacity: isQ ? 1 : isMajor ? (passed ? 1 : .95) : isMid ? (passed ? .95 : .7) : .45,
       }))
-      if (isQ) { // 数字只标四等分（0.10.1 拍板：主刻度数字全部去掉——
-        // 全量页码太繁杂什么都看不清；四等分+分位是唯一的数字锚点）
-        const tp = polar(c.x, c.y, T_BASE - len - 6, deg)
-        const edge = deg > 170 || deg < 10
+      if (isQ) { // 数字只标四等分（0.10.1：主刻度数字全去掉——全量页码太
+        // 繁杂；0.10.1 修正版：四等分数字放**读数弧外侧沿弧**（r=78，仪表
+        // 惯例的数字位）——初版放在长刻度内端（r≈25）全部怼进中心区，
+        // 与中心页码/指针枢纽重叠成一团。分位小字去掉：四等分位置本身
+        // 就是 25/50/75%，文字冗余。r=78 嵌在弧身（≈70-74）与盘缘（84）
+        // 之间，不与指针（tip 53）冲突
+        const tp = polar(c.x, c.y, 78, deg)
         const tx = el('text', {
-          x: tp.x, y: tp.y - (edge ? 8 : 0),
+          x: tp.x, y: tp.y,
           fill: 'var(--accent)',
-          'font-size': 10.5, 'font-weight': 600,
-          'text-anchor': deg > 90 ? 'end' : deg < 90 ? 'start' : 'middle',
+          'font-size': 11, 'font-weight': 600,
+          'text-anchor': deg > 100 ? 'end' : deg < 80 ? 'start' : 'middle',
           'dominant-baseline': 'middle', 'font-variant-numeric': 'tabular-nums',
         })
         tx.textContent = p
         tk.appendChild(tx)
-        const tp2 = polar(c.x, c.y, T_BASE - len - 16, deg)
-        const tx2 = el('text', {
-          x: tp2.x, y: tp2.y - (edge ? 8 : 0),
-          fill: 'var(--accent)', 'font-size': 7.5, 'letter-spacing': '1',
-          'text-anchor': deg > 90 ? 'end' : deg < 90 ? 'start' : 'middle',
-          'dominant-baseline': 'middle', opacity: .75,
-        })
-        tx2.textContent = `${(quarters.indexOf(p) + 1) * 25}%`
-        tk.appendChild(tx2)
       }
     }
 
