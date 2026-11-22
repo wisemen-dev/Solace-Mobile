@@ -1158,7 +1158,7 @@
         "watchFolderName",
         "externalToolPackage"
       ];
-      var SETTINGS_BOOLEANS = ["resumeReading", "confetti", "openingAnimation", "watchEnabled"];
+      var SETTINGS_BOOLEANS = ["resumeReading", "confetti", "openingAnimation", "watchEnabled", "dialTick"];
       var SETTINGS_NUMBERS = { dormantDays: 1, indexPageLimit: 1 };
       var SETTINGS_ENUMS = {
         coverSize: ["small", "medium", "large"],
@@ -3249,6 +3249,10 @@
       return;
     }
     if (window.__toolsClose?.()) {
+      lastBackAt = 0;
+      return;
+    }
+    if (window.__dialClose?.()) {
       lastBackAt = 0;
       return;
     }

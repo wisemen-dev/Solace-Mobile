@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>翻页表盘 · 原型 v4（throwaway）</title>
+<!-- =====================================================================
+  PROTOTYPE v4（一次性，勿集成）：翻页表盘 —— 克制实用向 + 指针动效
+  v3 写实装饰全部撤掉（太阳纹/螺钉/玻璃/金属钉/多层表圈）——控件不是装饰品
+  本版核心（用户拍板）：
+    - 等宽细针：全程同一粗细，短尾配重，中心一个小枢纽点
+    - 指针动效是主角：拖动=快速跟手微平滑；松手/点跳=平滑摆到目标
+      （针落后于页码数字，仪表的「动」感）；扫过的刻度随针实时点亮
+    - 保留语义：主题色浅→深填充 / >200 页密集刻度 / 停留 ~0.4s 精调层
+  开关：实时翻页 / 刻度音效 / 停留精调层；主题玄墨/素笺/灯下；页数 445/160
+  file:// 双击打开即可。
+===================================================================== -->
+<style>
+  :root {
+    /* 玄墨（深 · 石青 242°）——默认 */
+    --bg: #14181d; --panel: #1b2129; --card: #222a34; --line: #303a46;
+    --text: #dfe6ee; --muted: #8a97a6;
+    --accent: #7f9cf5; --accent-deep: #4c6ef0; --page-bg: #f5f2ea; --page-ink: #2c2a26;
+    --ring: #3a4452;            /* 表盘外环 */
+    --face-hi: #1d222a; --face: #15191f; --face-lo: #0e1116; /* 盘面 */
+  }
+  body[data-theme="plain"] { /* 素笺（浅 · 靛青 250°） */
+    --bg: #efe9dc; --panel: #f6f1e6; --card: #e9e2d2; --line: #d8cfba;
+    --text: #3a3630; --muted: #8d8677;
+    --accent: #5b6ee8; --accent-deep: #3d4fc4; --page-bg: #fbf8f0; --page-ink: #33302a;
+    --ring: #b9b1a0;
+    --face-hi: #262a33; --face: #171b20; --face-lo: #0f1216;
+  }
+  body[data-theme="dusk"] { /* 灯下（暖深 · 琥珀 68°） */
+    --bg: #1a1512; --panel: #241d17; --card: #2e251d; --line: #3e3226;
+    --text: #ede0cd; --muted: #a5937b;
+    --accent: #e8b84b; --accent-deep: #c99417; --page-bg: #f5eddd; --page-ink: #38302a;
+    --ring: #4a3c28;
+    --face-hi: #241e17; --face: #17130e; --face-lo: #0f0c09;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 14px/1.6 system-ui, "Microsoft YaHei", sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+    user-select: none; touch-action: manipulation;
+  }
+  .mock-head {
+    height: 50px; flex: none; display: flex; align-items: center; gap: 14px;
+    padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  .mock-title { flex: 1; color: var(--muted); font-size: 15px; letter-spacing: .5px; }
+  .mock-btn {
+    min-width: 34px; height: 34px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--card); color: var(--muted); display: flex; align-items: center;
+    justify-content: center; font-size: 13px;
+  }
+  .mock-body {
+    flex: 1; overflow: auto; display: flex; justify-content: center;
+    align-items: flex-start; padding: 26px 18px; position: relative;
+  }
+  .fake-page {
+    width: min(640px, 100%); background: var(--page-bg); color: var(--page-ink);
+    border-radius: 4px; box-shadow: 0 8px 30px rgba(0,0,0,.5);
+    padding: 44px 52px; min-height: 480px; position: relative;
+    transition: opacity 90ms ease-out;
+  }
+  .fake-page.flip-flash { opacity: .55; }
+  .fake-page h2 { font-size: 19px; margin: 0 0 18px; letter-spacing: 1px; }
+  .fake-page p { margin: 0 0 12px; font-size: 14.5px; line-height: 1.9; text-align: justify; }
+  .fake-page .watermark {
+    position: absolute; right: 30px; bottom: 20px; font-size: 12px; color: #9a938a;
+    font-variant-numeric: tabular-nums;
+  }
+  .mock-foot {
+    flex: none; background: var(--panel); border-top: 1px solid var(--line);
+    position: relative; height: 232px; overflow: visible;
+  }
+  .dial-wrap { position: absolute; inset: 0; overflow: visible; }
+  .dial-wrap svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; cursor: pointer; touch-action: none; }
+  .dial-center-num {
+    position: absolute; left: 50%; transform: translateX(-50%); bottom: 24px;
+    text-align: center; pointer-events: none; font-variant-numeric: tabular-nums;
+    line-height: 1.05; z-index: 5;
+  }
+  .dial-center-num .big { font-size: 38px; font-weight: 600; letter-spacing: 1px; }
+  .dial-center-num .sub { font-size: 11px; color: var(--muted); letter-spacing: 3px; margin-top: 3px; }
+  .drag-bubble {
+    position: fixed; transform: translate(-50%, -140%); background: var(--accent-deep);
+    color: #fff; padding: 5px 14px; border-radius: 999px; font-size: 15px;
+    font-variant-numeric: tabular-nums; pointer-events: none; display: none;
+    box-shadow: 0 6px 18px rgba(0,0,0,.45); z-index: 60; white-space: nowrap;
+  }
+  .hint {
+    position: absolute; left: 50%; top: 4px; transform: translateX(-50%);
+    color: var(--muted); font-size: 12px; pointer-events: none; opacity: .85; white-space: nowrap;
+  }
+  /* ---- 浮动切换条（评审工具） ---- */
+  .switcher {
+    position: fixed; right: 18px; top: 66px; z-index: 100;
+    background: #0b0e12; border: 1px solid #4a5568; border-radius: 12px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 7px;
+    box-shadow: 0 10px 30px rgba(0,0,0,.6); width: 232px;
+  }
+  .switcher .row { display: flex; align-items: center; gap: 6px; }
+  .switcher .seg {
+    flex: 1; padding: 6px 2px; border-radius: 8px; border: 1px solid #4a5568;
+    background: #161b22; color: #8a97a6; font-size: 12px; cursor: pointer; text-align: center;
+  }
+  .switcher .seg.on { background: var(--accent-deep); border-color: var(--accent-deep); color: #fff; }
+  .switcher .cap { font-size: 11px; color: #67748a; text-align: center; }
+  .switcher .rowlabel { font-size: 11px; color: #8a97a6; width: 44px; flex: none; }
+</style>
+</head>
+<body>
+
+  <div class="mock-head">
+    <div class="mock-title">从零构建大模型算法、训练与微调 · 预览（模拟环境）</div>
+    <div class="mock-btn">☰</div><div class="mock-btn">✎</div><div class="mock-btn">✕</div>
+  </div>
+
+  <div class="mock-body"><div class="fake-page" id="fakePage"></div></div>
+
+  <div class="mock-foot"><div class="dial-wrap" id="dialHost"></div></div>
+
+  <div class="switcher" id="switcher">
+    <div class="row"><span class="rowlabel">主题</span>
+      <button class="seg on" data-theme="">玄墨</button>
+      <button class="seg" data-theme="plain">素笺</button>
+      <button class="seg" data-theme="dusk">灯下</button>
+    </div>
+    <div class="row"><span class="rowlabel">页数</span>
+      <button class="seg on" data-total="445">445 页</button>
+      <button class="seg" data-total="160">160 页</button>
+    </div>
+    <div class="row">
+      <button class="seg on" id="tLive">实时翻页</button>
+      <button class="seg" id="tTick">刻度音效</button>
+    </div>
+    <div class="row">
+      <button class="seg on" id="tRefine">停留精调层</button>
+    </div>
+    <div class="cap">原型 v4 · 按住 ~0.4s 展开精密刻度</div>
+  </div>
+
+  <div class="drag-bubble" id="bubble"></div>
+
+<script>
+'use strict'
+/* ================= 状态 ================= */
+const S = { page: 137, total: 445, livePage: true, tick: false, refine: true, lastTickPage: 137 }
+const $ = (s) => document.querySelector(s)
+const host = $('#dialHost')
+
+/* ================= 主题色阶（浅 → 深） ================= */
+const RAMPS = {
+  ink:   ['#ccd8fb', '#b0c2f9', '#94adf7', '#7f9cf5', '#6a89ef', '#5a78e8', '#4c6ef0', '#3f5bd6', '#3449b4', '#2a3a92'],
+  plain: ['#dfe4fb', '#c6cdf8', '#adb4f3', '#939dee', '#7a86e6', '#6472dc', '#5b6ee8', '#4a56c9', '#3b45a4', '#2e3580'],
+  dusk:  ['#f9e7bd', '#f4d998', '#eecb74', '#e8b84b', '#dca63a', '#c99417', '#b07f10', '#946a0c', '#78560a', '#5e430b'],
+}
+function ramp () {
+  const t = document.body.dataset.theme || ''
+  return t === 'plain' ? RAMPS.plain : t === 'dusk' ? RAMPS.dusk : RAMPS.ink
+}
+
+/* ================= 假 PDF 页 ================= */
+function renderFakePage (p) {
+  let seed = (p * 2654435761) % 4294967296
+  const rnd = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return ((seed >>> 0) % 1000) / 1000 }
+  const paras = 3 + Math.floor(rnd() * 4)
+  let html = `<h2>第 ${p} 章 · ${['注意力机制', '梯度累积', '数据管线', '分布式训练', '微调策略', '推理优化'][p % 6]}</h2>`
+  const TXT = '模型训练中参数更新的方向由损失函数的梯度给出，学习率调度决定步幅，二者共同影响收敛的稳定性与最终精度。'
+  for (let i = 0; i < paras; i++) {
+    const len = 40 + Math.floor(rnd() * 60)
+    let t = ''
+    for (let j = 0; j < len; j++) t += TXT[j % TXT.length]
+    html += `<p>${t}。</p>`
+  }
+  $('#fakePage').innerHTML = html + `<div class="watermark">— ${p} / ${S.total} —</div>`
+}
+function flashPage (p) {
+  const el = $('#fakePage')
+  renderFakePage(p)
+  el.classList.add('flip-flash')
+  requestAnimationFrame(() => requestAnimationFrame(() => el.classList.remove('flip-flash')))
+}
+
+/* ================= 刻度音效 ================= */
+let AC = null
+function tickSound (heavy) {
+  if (!S.tick) return
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)()
+    if (AC.state === 'suspended') AC.resume()
+    const t = AC.currentTime
+    const beep = (freq, vol, at, dur) => {
+      const o = AC.createOscillator(), g = AC.createGain()
+      o.type = 'square'; o.frequency.value = freq
+      g.gain.setValueAtTime(vol, t + at)
+      g.gain.exponentialRampToValueAtTime(.0001, t + at + dur)
+      o.connect(g).connect(AC.destination)
+      o.start(t + at); o.stop(t + at + dur + .01)
+    }
+    beep(heavy ? 1560 : 2350, heavy ? .09 : .05, 0, heavy ? .05 : .028)
+    if (heavy) beep(780, .07, .055, .05)
+  } catch (e) {}
+}
+function tickOnMove (page, minor, major) {
+  if (page === S.lastTickPage || !Number.isFinite(page)) return
+  const a = Math.min(page, S.lastTickPage), b = Math.max(page, S.lastTickPage)
+  let crossed = 0, majorHit = false
+  for (let p = a + 1; p <= b; p++) {
+    if (p % minor === 0) { crossed++; if (p % major === 0) majorHit = true }
+  }
+  S.lastTickPage = page
+  if (crossed) tickSound(majorHit)
+}
+
+/* ================= 几何 =================
+   中心 = 底栏底边中点；极角 180°=左端=第1页 → 0°=右端=末页 */
+const D2R = Math.PI / 180
+const R_FACE = 128        // 盘面外缘
+const R_ARC = 110         // 发光进度弧半径
+const NEEDLE_W = 1.6      // 指针粗细（纤细钢针，全程等宽）
+function dialCenter () { const r = host.getBoundingClientRect(); return { x: r.width / 2, y: r.height } }
+function polar (cx, cy, radius, deg) {
+  const a = deg * D2R
+  return { x: cx + radius * Math.cos(a), y: cy - radius * Math.sin(a) }
+}
+function pageToDeg (page) { return 180 - ((page - 1) / (S.total - 1)) * 180 }
+function degToPage (deg) { return Math.max(1, Math.min(S.total, Math.round(1 + (180 - deg) / 180 * (S.total - 1)))) }
+function degToPageF (deg) { return 1 + (180 - deg) / 180 * (S.total - 1) } // 连续值（扫过点亮判定用）
+function pointToDeg (cx, cy, x, y) { return Math.max(0, Math.min(180, Math.atan2(cy - y, x - cx) / D2R)) }
+function arcPath (cx, cy, r, d0, d1) {
+  const a = polar(cx, cy, r, d0), b = polar(cx, cy, r, d1)
+  return `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} A ${r} ${r} 0 0 1 ${b.x.toFixed(1)} ${b.y.toFixed(1)}`
+}
+function wedgePath (cx, cy, r, d0, d1) {
+  const a = polar(cx, cy, r, d0), b = polar(cx, cy, r, d1)
+  return `M ${cx.toFixed(1)} ${cy.toFixed(1)} L ${a.x.toFixed(1)} ${a.y.toFixed(1)} A ${r} ${r} 0 0 1 ${b.x.toFixed(1)} ${b.y.toFixed(1)} Z`
+}
+const SVGNS = 'http://www.w3.org/2000/svg'
+function svgEl (tag, attrs) {
+  const el = document.createElementNS(SVGNS, tag)
+  for (const k in attrs) el.setAttribute(k, attrs[k])
+  return el
+}
+function tickSteps () { return S.total > 200 ? { micro: 5, mid: 10, major: 50 } : { micro: 2, mid: 10, major: 25 } }
+
+/* ================= 指针动画（本版主角） =================
+   needleDeg 是唯一的角度源：指针 / 发光弧 / 扇形 / 刻度点亮全部由它驱动。
+   指数逼近（时间步长无关）：拖动 k 快（跟手微平滑去抖）；松手 k 慢
+   （~300ms 平滑摆到目标——针落后于页码数字，仪表的「动」感） */
+let needleDeg = null, targetDeg = 90, needleK = 9, animRaf = 0, lastT = 0
+function setTarget (deg, fast) {
+  targetDeg = deg
+  needleK = fast ? 26 : 9
+  if (animRaf) return
+  lastT = performance.now()
+  animRaf = requestAnimationFrame(animStep)
+}
+function animStep (t) {
+  const dt = Math.min(64, t - lastT) / 1000
+  lastT = t
+  const diff = targetDeg - needleDeg
+  if (Math.abs(diff) < .04) {
+    needleDeg = targetDeg
+    animRaf = 0
+    drawDynamic()
+    return
+  }
+  needleDeg = targetDeg - diff * Math.exp(-needleK * dt)
+  drawDynamic()
+  animRaf = requestAnimationFrame(animStep)
+}
+
+/* ================= 表盘 ================= */
+let svg = null
+const layers = {}
+let defs = null
+function buildDial () {
+  ;[...host.children].forEach((n) => n.remove())
+  svg = svgEl('svg', {})
+  host.appendChild(svg)
+  defs = svgEl('defs', {}); svg.appendChild(defs)
+  buildDefs()
+  for (const k of ['face', 'progress', 'ticks', 'refine', 'needle']) {
+    layers[k] = svgEl('g', {})
+    svg.appendChild(layers[k])
+  }
+  needleDeg = pageToDeg(S.page)
+  targetDeg = needleDeg
+  syncCenter()
+  drawStatic()
+  drawDynamic()
+  drawRefine(false)
+  wireDrag()
+}
+function buildDefs () {
+  defs.innerHTML = ''
+  const rg = svgEl('radialGradient', { id: 'faceGrad', cx: '50%', cy: '92%', r: '78%' })
+  rg.appendChild(svgEl('stop', { offset: '0%', 'stop-color': 'var(--face-hi)' }))
+  rg.appendChild(svgEl('stop', { offset: '60%', 'stop-color': 'var(--face)' }))
+  rg.appendChild(svgEl('stop', { offset: '100%', 'stop-color': 'var(--face-lo)' }))
+  defs.appendChild(rg)
+  const f = svgEl('filter', { id: 'glow', x: '-40%', y: '-40%', width: '180%', height: '180%' })
+  f.appendChild(svgEl('feGaussianBlur', { stdDeviation: '3.2', result: 'b' }))
+  const m = svgEl('feMerge', {})
+  m.appendChild(svgEl('feMergeNode', { in: 'b' }))
+  m.appendChild(svgEl('feMergeNode', { in: 'SourceGraphic' }))
+  f.appendChild(m)
+  defs.appendChild(f)
+}
+
+/* ---- 静态：盘面（无外环——v5 拍板：常态下不要最外围那层） ---- */
+function drawStatic () {
+  const c = dialCenter()
+  const fc = layers.face; fc.innerHTML = ''
+  fc.appendChild(svgEl('path', { d: wedgePath(c.x, c.y, R_FACE, 178, 2), fill: 'url(#faceGrad)' }))
+}
+
+/* ---- 动态：全部由 needleDeg 驱动 ---- */
+function drawDynamic () {
+  const c = dialCenter()
+  const rp = ramp()
+  const steps = tickSteps()
+  const needlePage = degToPageF(needleDeg) // 指针连续位置（扫过点亮/弧长随针）
+
+  // 1) 已读扇形：主题色 10 段浅→深（随针延展）
+  const pg = layers.progress; pg.innerHTML = ''
+  const SEG = 10
+  for (let i = 0; i < SEG; i++) {
+    const d0 = 180 - (180 - needleDeg) * (i / SEG)
+    const d1 = 180 - (180 - needleDeg) * ((i + 1) / SEG)
+    if (d0 - d1 < .01) continue
+    pg.appendChild(svgEl('path', {
+      d: wedgePath(c.x, c.y, R_ARC - 9, Math.min(d0, 178), Math.max(d1, 2)),
+      fill: rp[i], opacity: (0.12 + 0.26 * ((i + 1) / SEG)).toFixed(2),
+    }))
+  }
+  // 2) 发光进度弧：随针延展，近端浅 → 针处深
+  const ARC_SEG = 8
+  for (let i = 0; i < ARC_SEG; i++) {
+    const d0 = 180 - (180 - needleDeg) * (i / ARC_SEG)
+    const d1 = 180 - (180 - needleDeg) * ((i + 1) / ARC_SEG)
+    if (d0 - d1 < .01) continue
+    const col = rp[Math.round((rp.length - 1) * (i + 1) / ARC_SEG)]
+    pg.appendChild(svgEl('path', {
+      d: arcPath(c.x, c.y, R_ARC, Math.min(d0, 178.2), Math.max(d1, 1.8)),
+      fill: 'none', stroke: col, 'stroke-width': 4, 'stroke-linecap': 'round',
+      opacity: .92, filter: 'url(#glow)',
+    }))
+  }
+  pg.appendChild(svgEl('path', { d: arcPath(c.x, c.y, R_ARC, Math.max(needleDeg, 1.8), 1.8), fill: 'none', stroke: '#000', 'stroke-width': 4, opacity: .38 }))
+
+  // 3) 刻度：从弧带内侧边缘**向盘心方向长入**盘面（仪表的刻度从边缘往里伸）；
+  //    层级：四等分（页数计算）> 主刻度 > 次 > 微；针已扫过的点亮成主题色。
+  //    精调层在外围环带（不与本体重叠），基础刻度始终完整显示。
+  //    页集合 = 微刻度序列 ∪ 四等分页 ∪ 末页——四等分点（如 445 页的
+  //    112/223/334）通常不在微刻度步进序列上，必须显式并入才画得出来
+  //    （v5.1 前只按步进循环，四等分标注从未渲染——坐实修正）
+  const tk = layers.ticks; tk.innerHTML = ''
+  const T_BASE = R_ARC - 7 // 刻度基线（弧带内侧）
+  const quarters = quartilePages() // 四等分页（三个内部分点）
+  const pageSet = new Set()
+  for (let p = 1; p <= S.total; p += steps.micro) pageSet.add(p)
+  for (const q of quarters) pageSet.add(q)
+  pageSet.add(S.total)
+  for (const p of [...pageSet].sort((x, y) => x - y)) {
+    const deg = pageToDeg(p)
+    const isQuarter = quarters.includes(p)
+    const isMajor = !isQuarter && (p % steps.major === 0 || p === S.total)
+    const isMid = p % steps.mid === 0
+    const passed = p <= needlePage
+    const len = isQuarter ? 36 : isMajor ? 24 : isMid ? 14 : 8
+    const a = polar(c.x, c.y, T_BASE, deg), b = polar(c.x, c.y, T_BASE - len, deg) // 向内（半径递减）
+    const hot = passed && (isQuarter || isMajor || isMid)
+    tk.appendChild(svgEl('line', {
+      x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+      stroke: isQuarter ? 'var(--accent)' : hot ? rp[4] : isMajor ? 'var(--text)' : 'var(--muted)',
+      'stroke-width': isQuarter ? 3.2 : isMajor ? 2.2 : isMid ? 1.5 : 1,
+      opacity: isQuarter ? 1 : isMajor ? (passed ? 1 : .95) : isMid ? (passed ? .95 : .75) : .5,
+    }))
+    if (isQuarter) { // 四等分：页码 + 分位标注（25% / 50% / 75%）
+      const tp = polar(c.x, c.y, T_BASE - len - 8, deg)
+      const edge = deg > 170 || deg < 10
+      const tx = svgEl('text', {
+        x: tp.x, y: tp.y - (edge ? 10 : 0),
+        fill: 'var(--accent)', 'font-size': 12, 'font-weight': 600,
+        'text-anchor': deg > 90 ? 'end' : deg < 90 ? 'start' : 'middle',
+        'dominant-baseline': 'middle', 'font-variant-numeric': 'tabular-nums',
+      })
+      tx.textContent = p
+      tk.appendChild(tx)
+      const k = quarters.indexOf(p) + 1
+      const tp2 = polar(c.x, c.y, T_BASE - len - 20, deg)
+      const tx2 = svgEl('text', {
+        x: tp2.x, y: tp2.y - (edge ? 10 : 0),
+        fill: 'var(--accent)', 'font-size': 8, 'letter-spacing': '1',
+        'text-anchor': deg > 90 ? 'end' : deg < 90 ? 'start' : 'middle',
+        'dominant-baseline': 'middle', opacity: .75,
+      })
+      tx2.textContent = `${k * 25}%`
+      tk.appendChild(tx2)
+    } else if (isMajor) {
+      const tp = polar(c.x, c.y, T_BASE - len - 8, deg)
+      const edge = deg > 170 || deg < 10
+      const tx = svgEl('text', {
+        x: tp.x, y: tp.y - (edge ? 10 : 0),
+        fill: 'var(--muted)', 'font-size': 10,
+        'text-anchor': deg > 90 ? 'end' : deg < 90 ? 'start' : 'middle',
+        'dominant-baseline': 'middle', 'font-variant-numeric': 'tabular-nums', opacity: .9,
+      })
+      tx.textContent = p
+      tk.appendChild(tx)
+    }
+  }
+
+  // 4) 指针：纯钢针——纤细（1.6px）等宽、中性文字色、无发光无亮珠，
+  //    长度适当：针尖恰好伸进刻度区（主刻度长度的中段），等宽短尾 + 小枢纽
+  const nd = layers.needle; nd.innerHTML = ''
+  const tip = polar(c.x, c.y, T_BASE - 12, needleDeg)
+  const tail = polar(c.x, c.y, 24, needleDeg + 180)
+  nd.appendChild(svgEl('line', {
+    x1: tail.x, y1: tail.y, x2: tip.x, y2: tip.y,
+    stroke: 'var(--text)', 'stroke-width': NEEDLE_W, 'stroke-linecap': 'round',
+  }))
+  nd.appendChild(svgEl('circle', { cx: c.x, cy: c.y, r: 4.5, fill: 'var(--face-lo)', stroke: 'var(--text)', 'stroke-width': 1.4 }))
+}
+
+/* ---- 精调层（v5.2：展开第一层级大刻度段，段中心为焦点的渐隐页码） ----
+   语义（用户拍板，严格照做）：按住展开 = 落点所在的**大刻度段**（major，
+   50 页一段；短书 25 页）在外围环带展开**该段的页码刻度**；渐隐是段几何
+   的属性——**段中心最清晰（线最长最亮、页码最实），向两端渐隐**（变短
+   变淡，端点近隐没），不随当前页移动。当前页仅以主题色描线区分，不改
+   变渐隐布局。抬手收起，外围回空。 */
+let refineWin = null // { a, b }（含端点的页区间）
+function quartilePages () { // 四等分内部分点（按总页数计算）
+  return [1, 2, 3].map((k) => Math.round((S.total * k) / 4)).filter((p) => p > 1 && p < S.total)
+}
+function drawRefine (show) {
+  const g = layers.refine; g.innerHTML = ''
+  if (!show || !refineWin) { refineWin = null; return }
+  const c = dialCenter()
+  const rp = ramp()
+  const { a: wa, b: wb } = refineWin
+  const half = Math.max(1, (wb - wa) / 2) // 段半宽（渐隐衰减基准）
+  const SUB_R = R_FACE + 30             // 外围底衬弧带半径
+  const SUB_W = 26                      // 底衬带宽
+  const dOf = (p) => pageToDeg(p)
+  // 区间底衬弧带 + 两端收口
+  g.appendChild(svgEl('path', {
+    d: arcPath(c.x, c.y, SUB_R, Math.min(179.2, dOf(wa)), Math.max(.8, dOf(wb))),
+    fill: 'none', stroke: 'var(--face-lo)', 'stroke-width': SUB_W,
+  }))
+  g.appendChild(svgEl('path', {
+    d: arcPath(c.x, c.y, SUB_R, Math.min(179.2, dOf(wa)), Math.max(.8, dOf(wb))),
+    fill: 'none', stroke: 'var(--ring)', 'stroke-width': 1, opacity: .7,
+  }))
+  for (const p of [wa, wb]) {
+    const deg = dOf(p)
+    // 贯通式对齐（v5.4 拍板）：段界线不再是外环带内的一小段，而是
+    // **从第一层级大刻度线的内端起、径向直穿盘面与发光弧、到外环带
+    // 外缘止的同一条线**——第二层级条带两端与第一层级大刻度在同一放
+    // 射线上视觉贯通；外端加切向短杠端帽（条带起止标记）
+    const t0 = polar(c.x, c.y, R_ARC - 7 - 24, deg)   // 大刻度线内端
+    const t1 = polar(c.x, c.y, SUB_R + SUB_W / 2, deg) // 外环带外缘
+    g.appendChild(svgEl('line', {
+      x1: t0.x, y1: t0.y, x2: t1.x, y2: t1.y,
+      stroke: 'var(--muted)', 'stroke-width': 1.3, opacity: .55,
+    }))
+    const capA = polar(t1.x, t1.y, 7, deg + 90), capB = polar(t1.x, t1.y, 7, deg - 90)
+    g.appendChild(svgEl('line', {
+      x1: capA.x, y1: capA.y, x2: capB.x, y2: capB.y,
+      stroke: 'var(--text)', 'stroke-width': 2.4, opacity: .9,
+    }))
+  }
+  // 每页一条刻度线：渐隐焦点=**当前指针位置**（动态）——指针走到哪，
+  // 哪里最清晰，向两侧二次衰减；拖动时焦点跟针实时移动，刻度「动起来」。
+  // 页码只标当前页（跟随指针），其余页不标数字
+  const F_BASE = R_FACE + 5
+  for (let p = wa; p <= wb; p++) {
+    const deg = dOf(p)
+    const dist = Math.abs(p - S.page) / half
+    const fade = Math.max(.06, 1 - dist * dist * .94) // 指针处=1，远处≈.06
+    const isFive = p % 5 === 0
+    const len = (isFive ? 19 : 11) * (0.3 + 0.7 * fade)
+    const isCur = p === S.page
+    const a = polar(c.x, c.y, F_BASE, deg), b = polar(c.x, c.y, F_BASE + len, deg) // 向外长
+    g.appendChild(svgEl('line', {
+      x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+      stroke: isCur ? rp[rp.length - 1] : isFive ? 'var(--text)' : 'var(--muted)',
+      'stroke-width': isCur ? 2.2 : isFive ? 1.4 : 1,
+      opacity: Math.max(.05, fade * (isFive ? .95 : .65)).toFixed(2),
+      filter: isCur ? 'url(#glow)' : undefined,
+    }))
+    if (isCur) { // 只标当前页页码（跟针走的唯一数字）
+      const tp = polar(c.x, c.y, SUB_R + SUB_W / 2 + 6, deg)
+      const tx = svgEl('text', {
+        x: tp.x, y: tp.y, fill: 'var(--text)', 'font-size': 12.5, 'font-weight': 600,
+        'text-anchor': 'middle', 'dominant-baseline': 'middle', 'font-variant-numeric': 'tabular-nums',
+      })
+      tx.textContent = p
+      g.appendChild(tx)
+    }
+  }
+  // 段边界页码（最外，标段范围）
+  for (const p of [wa, wb]) {
+    const tp = polar(c.x, c.y, SUB_R + SUB_W / 2 + 16, dOf(p))
+    const tx = svgEl('text', {
+      x: tp.x, y: tp.y, fill: 'var(--muted)', 'font-size': 10,
+      'text-anchor': 'middle', 'dominant-baseline': 'middle', 'font-variant-numeric': 'tabular-nums', opacity: .6,
+    })
+    tx.textContent = p
+    g.appendChild(tx)
+  }
+}
+function openRefineAt (page) {
+  // 落点所在的第一层级大刻度段（major：长书 50 页 / 短书 25 页）。
+  // 段边界取 [k×major, k×major+major]（含两端、相邻段共享边界）——
+  // 两边界页恰为大刻度线所在页，第二层级收口线与第一层级大刻度径向
+  // 对齐（v5.3 前按 k×major+1 起段，左边界恒差 1 页——坐实修正）
+  const major = tickSteps().major
+  const a = Math.max(1, Math.floor(page / major) * major)
+  refineWin = { a, b: Math.min(S.total, a + major) }
+  drawRefine(true)
+}
+
+/* ================= 拖动链（语义同前版） ================= */
+function wireDrag () {
+  const bubble = $('#bubble')
+  let down = null, holdTimer = 0, session = 'idle'
+  const HOLD_MS = 380, MOVE_SLOP = 10
+  const ptOf = (e) => { const r = host.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top } }
+  const pageOfPt = (pt, c) => {
+    if (session === 'refine' && refineWin) {
+      const { a: wa, b: wb } = refineWin
+      const deg = pointToDeg(c.x, c.y, pt.x, pt.y)
+      return Math.max(wa, Math.min(wb, Math.round(wa + (180 - deg) / 180 * (wb - wa))))
+    }
+    return degToPage(pointToDeg(c.x, c.y, pt.x, pt.y))
+  }
+  const live = (page, e) => {
+    if (!Number.isFinite(page)) return
+    bubble.style.left = e.clientX + 'px'; bubble.style.top = e.clientY + 'px'
+    if (S.livePage) {
+      bubble.style.display = 'none'
+      if (page !== S.page) { S.page = page; flashPage(page) }
+    } else {
+      bubble.style.display = 'block'
+      bubble.textContent = `第 ${page} 页`
+    }
+    const steps = tickSteps()
+    tickOnMove(page, session === 'refine' ? 1 : steps.mid, steps.major)
+    syncCenter(page)
+    setTarget(pageToDeg(page), true) // 拖动：快 k 跟手（微平滑去抖）
+    if (session === 'refine') drawRefine(true)
+  }
+  svg.addEventListener('pointerdown', (e) => {
+    e.preventDefault()
+    try { svg.setPointerCapture(e.pointerId) } catch (err) {}
+    const c = dialCenter(); const pt = ptOf(e)
+    down = { x: pt.x, y: pt.y, page: pageOfPt(pt, c) }
+    session = 'idle'
+    clearTimeout(holdTimer)
+    if (S.refine) {
+      holdTimer = setTimeout(() => {
+        if (session !== 'idle' || !down) return
+        session = 'refine'
+        openRefineAt(down.page)
+        S.page = down.page
+        syncCenter(down.page)
+        flashPage(down.page)
+        setTarget(pageToDeg(down.page), true)
+      }, HOLD_MS)
+    }
+  })
+  svg.addEventListener('pointermove', (e) => {
+    if (!down) return
+    const pt = ptOf(e)
+    if (session === 'idle') {
+      if (Math.hypot(pt.x - down.x, pt.y - down.y) >= MOVE_SLOP) { clearTimeout(holdTimer); session = 'drag' }
+      else return
+    }
+    live(pageOfPt(pt, dialCenter()), e)
+  })
+  const up = (e) => {
+    clearTimeout(holdTimer)
+    if (!down) return
+    bubble.style.display = 'none'
+    if (session === 'refine') { drawRefine(false); refineWin = null }
+    else {
+      const page = pageOfPt(ptOf(e), dialCenter())
+      if (Number.isFinite(page) && page !== S.page) { S.page = page; flashPage(page) }
+    }
+    S.lastTickPage = S.page
+    // 松手/单跳：慢 k 平滑摆到目标（针落后于数字的「动」感）
+    setTarget(pageToDeg(S.page), false)
+    down = null; session = 'idle'
+  }
+  svg.addEventListener('pointerup', up)
+  svg.addEventListener('pointercancel', up)
+}
+
+/* ================= 中心页码 ================= */
+function syncCenter (page) {
+  let el = $('#dialCenter')
+  if (!el) {
+    el = document.createElement('div'); el.id = 'dialCenter'; el.className = 'dial-center-num'
+    host.appendChild(el)
+  }
+  const p = page != null ? page : S.page
+  el.innerHTML = `<div class="big">${p}</div><div class="sub">/ ${S.total}</div>`
+}
+
+/* ================= 切换器 ================= */
+document.querySelectorAll('[data-theme]').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('[data-theme]').forEach((x) => x.classList.remove('on'))
+  b.classList.add('on')
+  if (b.dataset.theme) document.body.dataset.theme = b.dataset.theme
+  else delete document.body.dataset.theme
+  refineWin = null
+  buildDial()
+}))
+document.querySelectorAll('[data-total]').forEach((b) => b.addEventListener('click', () => {
+  document.querySelectorAll('[data-total]').forEach((x) => x.classList.remove('on'))
+  b.classList.add('on')
+  S.total = Number(b.dataset.total)
+  S.page = Math.min(S.page, S.total)
+  S.lastTickPage = S.page
+  refineWin = null
+  renderFakePage(S.page)
+  buildDial()
+}))
+$('#tLive').addEventListener('click', (e) => { S.livePage = !S.livePage; e.currentTarget.classList.toggle('on', S.livePage) })
+$('#tTick').addEventListener('click', (e) => { S.tick = !S.tick; e.currentTarget.classList.toggle('on', S.tick); if (S.tick) tickSound(false) })
+$('#tRefine').addEventListener('click', (e) => { S.refine = !S.refine; e.currentTarget.classList.toggle('on', S.refine) })
+
+/* ================= 启动 ================= */
+$('#tLive').classList.add('on')
+renderFakePage(S.page)
+buildDial()
+</script>
+</body>
+</html>

@@ -11,6 +11,7 @@ import './doc-info.js'
 import './spine-group.js'
 import './immersive.js'
 import './dialog-motion.js'
+import './dial.js'
 
 const $ = (sel) => document.querySelector(sel)
 

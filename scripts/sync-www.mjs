@@ -184,7 +184,21 @@ patch('index.html', [
             <button id="btnDetectOlib" class="btn-ghost">检测…</button>
           </div>
         </div>
-      </section>`]
+      </section>`],
+  // 阅读分区追加「翻页表盘刻度音效」行（平板端专属，0.10.0）：绑定为桌面
+  // settings.js 的可选链（setDialTick，无 DOM 静默跳过）；默认关
+  [`        <div class="settings-row">
+          <div class="settings-label">恢复上次阅读位置<span class="hint">打开预览时自动回到上次读到的页码（搜索直达跳页优先）</span></div>
+          <input id="setResume" type="checkbox" />
+        </div>`,
+   `        <div class="settings-row">
+          <div class="settings-label">恢复上次阅读位置<span class="hint">打开预览时自动回到上次读到的页码（搜索直达跳页优先）</span></div>
+          <input id="setResume" type="checkbox" />
+        </div>
+        <div class="settings-row">
+          <div class="settings-label">翻页表盘刻度音效<span class="hint">预览中点底栏「/ N 页」唤出翻页表盘；开启后拖动指针跨刻度时有轻微咔哒声</span></div>
+          <input id="setDialTick" type="checkbox" />
+        </div>`]
 ])
 
 patch('js/pdfjs.js', [

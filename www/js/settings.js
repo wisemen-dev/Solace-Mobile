@@ -43,6 +43,9 @@ async function fillPanel () {
   $('#setOpening').checked = s.openingAnimation !== false
   $('#setConfetti').checked = s.confetti !== false
   $('#setResume').checked = s.resumeReading !== false
+  // setDialTick 平板专有 DOM（翻页表盘刻度音效），桌面无此元素可选链跳过；
+  // 默认关（=== true 才开），与平板端 dial.js 的读取口径一致
+  $('#setDialTick') && ($('#setDialTick').checked = s.dialTick === true)
   $('#setDormant').value = String(DORMANT_CHOICES.includes(s.dormantDays) ? s.dormantDays : 30)
   $('#setIndexLimit').value = String(INDEX_LIMITS.includes(s.indexPageLimit) ? s.indexPageLimit : 1500)
   $('#setPdfReader').value = s.pdfReaderPath || ''
@@ -117,6 +120,7 @@ $('#setCoverSize').addEventListener('change', (e) => save({ coverSize: e.target.
 $('#setOpening').addEventListener('change', (e) => save({ openingAnimation: e.target.checked }))
 $('#setConfetti').addEventListener('change', (e) => save({ confetti: e.target.checked }))
 $('#setResume').addEventListener('change', (e) => save({ resumeReading: e.target.checked }))
+$('#setDialTick')?.addEventListener('change', (e) => save({ dialTick: e.target.checked }))
 $('#setDormant').addEventListener('change', (e) => save({ dormantDays: Number(e.target.value) }))
 $('#setIndexLimit').addEventListener('change', (e) => save({ indexPageLimit: Number(e.target.value) }))
 

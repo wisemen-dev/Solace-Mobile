@@ -65,7 +65,7 @@ preload 暴露、平板端 bridge/boot.mjs 组装），渲染代码零感知平�
 ## 渲染层补丁清单（scripts/sync-www.mjs）
 
 同步时对拷贝文件施加的补丁。锚点校验失败 = 上游改了代码，需人工对照。
-**共 14 处**（2026-10-14 补丁上游化前为 44 处：preview/covers/textindex/
+**共 15 处**（2026-10-14 补丁上游化前为 44 处：preview/covers/textindex/
 theme/app/settings/notespanel 七个 JS 文件的全部 30 处补丁已上游化——
 平台差异改为桌面源码内的运行时分支（`window.solace.isMobile` 桌面为
 undefined 走原路径）、可选钩子（`window.__link*` / `__spineGroups` 可选
@@ -73,10 +73,10 @@ undefined 走原路径）、可选钩子（`window.__link*` / `__spineGroups` �
 `solace-outline`，桌面无监听者 no-op——node 测试桩无 CustomEvent 由
 fireWin 守卫）。上游化写法：凡平台差异优先写进桌面源码的分支/钩子，
 sync 补丁仅保留「桌面源码确实无法容纳」的部分——路径差异（vendor/）、
-平板专有 DOM（抽屉/工具簇/Olib 行）、平板专有样式挂载）。
+平板专有 DOM（抽屉/工具簇/Olib 行/表盘音效设置行）、平板专有样式挂载）。
 sync-www.mjs 末尾日志**动态统计**每文件补丁数，增删补丁时同步更新本清单。
 
-### index.html（10 处）
+### index.html（11 处）
 1. 加 `<meta name="viewport" ...>`（Electron 不需要，WebView 必须）。
    另：命令面板入口的去键盘语（⌘K → 🔍）已上游化为 app.js 的 isMobile
    运行时改写，不再占补丁
@@ -97,6 +97,10 @@ sync-www.mjs 末尾日志**动态统计**每文件补丁数，增删补丁时同
     `docs/TOOLS-CLUSTER-DESIGN.md`）：标注/链接/笔记三钮收进一条三条杠圆钮，
     点开向下展开三个纯图标圆钮。三钮 ID 不变，preview.js/ink.js/link.js
     的绑定照旧生效
+11. 设置「阅读与索引」分区在 setResume 行后追加「翻页表盘刻度音效」行
+    （v0.10.0，设计书 `docs/PAGE-DIAL-DESIGN.md`）：`#setDialTick` checkbox；
+    绑定为桌面 settings.js 的可选链（上游化，桌面无此 DOM 静默跳过），
+    白名单键 `dialTick` 在共享层 library-shared.cjs
 
 ### js/pdfjs.js（4 处）
 路径差异（node_modules → vendor/）：pdf.min.mjs / worker / cmaps /

@@ -369,6 +369,11 @@ App.addListener('backButton', () => {
     lastBackAt = 0
     return
   }
+  // 翻页表盘开着：先收表盘（dial.js 的 __dialClose 会冲刷在途跳页）
+  if (window.__dialClose?.()) {
+    lastBackAt = 0
+    return
+  }
   // 摘录链接选词模式：返回键 = 取消选词（清空选集退出）
   if (window.linkSelecting) {
     window.dispatchEvent(new CustomEvent('solace-link-cancel-request'))

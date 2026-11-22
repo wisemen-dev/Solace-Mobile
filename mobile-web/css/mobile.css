@@ -1295,3 +1295,47 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
 }
 /* reduced-motion 下收起是瞬切：resize 联动无需等待（immersive.js 统一
    300ms 后派发，晚到的重算无副作用） */
+
+/* ---------- 翻页表盘（dial.js，0.10.0） ----------
+   点底栏页码区（.preview-total）唤出的半圆仪表浮层，半埋于底栏上缘
+   （沉浸态底栏收起时贴屏底）。尺寸按平板面积小型化：盘面半径 84、
+   第二层级展开总高 ~120px。浮现/收起 200/160ms；指针摆动是功能性
+   指示（rAF 指数逼近，dial.js 内 reduce 检测直切）。 */
+:root {
+  --face-dim: rgba(10, 13, 17, .5); /* 渐变盘面上的压暗叠层（仪表黑面感） */
+}
+#pageDial {
+  position: absolute;
+  left: 50%; bottom: 46px;            /* 锚在底栏上缘 */
+  transform: translateX(-50%) translateY(6%) scale(.96);
+  transform-origin: 50% 100%;
+  width: 264px; height: 132px; /* dial.js 垫片/几何以 264×132 为约定（中心 132,132）——改尺寸须同步 */
+  z-index: 7;                          /* 与目录面板同级：浮层互斥由让位链管 */
+  opacity: 0; pointer-events: none;
+  transition: opacity 200ms var(--ease-out-expo), transform 200ms var(--ease-out-expo);
+}
+#pageDial.on {
+  opacity: 1; pointer-events: auto;
+  transform: translateX(-50%) translateY(0) scale(1);
+}
+/* 沉浸态底栏收起：表盘贴屏底（唤出表盘=工作态，沉浸本身会被拦下，
+   此规则只为过渡期不悬空） */
+body.preview-immersive #pageDial { bottom: 0; }
+#pageDial svg {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  overflow: visible; cursor: pointer; touch-action: none;
+}
+#pageDial .dial-center-num {
+  position: absolute; left: 50%; bottom: 2px; transform: translateX(-50%);
+  text-align: center; pointer-events: none; font-variant-numeric: tabular-nums;
+  line-height: 1.05;
+}
+#pageDial .dial-center-num .big { font-size: 24px; font-weight: 600; }
+#pageDial .dial-center-num .sub { font-size: 9.5px; color: var(--muted); letter-spacing: 2px; margin-top: 1px; }
+/* 唤出热区的视觉暗示：页码区可点（常态无新增视觉，指针手势由 hover
+   类设备自行表现；触屏靠发现性——首次点按即见） */
+.preview-total { cursor: pointer; }
+
+@media (prefers-reduced-motion: reduce) {
+  #pageDial { transition: none; }
+}

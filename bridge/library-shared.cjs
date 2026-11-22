@@ -64,7 +64,7 @@ const APP_TMP_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 // ---- 设置白名单归一（两端键集取并集：库互搬时设置不丢）----
 const SETTINGS_STRINGS = ['notesEditorPath', 'pdfReaderPath', 'externalToolPath', 'watchFolder', 'watchCategory',
   'watchTreeUri', 'watchFolderName', 'externalToolPackage']
-const SETTINGS_BOOLEANS = ['resumeReading', 'confetti', 'openingAnimation', 'watchEnabled']
+const SETTINGS_BOOLEANS = ['resumeReading', 'confetti', 'openingAnimation', 'watchEnabled', 'dialTick']
 const SETTINGS_NUMBERS = { dormantDays: 1, indexPageLimit: 1 }
 const SETTINGS_ENUMS = {
   coverSize: ['small', 'medium', 'large'],

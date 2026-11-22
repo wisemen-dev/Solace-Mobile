@@ -21,11 +21,12 @@ let lastPage = 0
 let bar = null
 let litTimer = 0
 
-// 工作状态：创作模式 / 工具簇展开 / 面板 / 对话框任一在场即非 armed——
-// 沉浸既不进入也不保持
+// 工作状态：创作模式 / 工具簇展开 / 表盘 / 面板 / 对话框任一在场即非
+// armed——沉浸既不进入也不保持
 function working () {
   return !!(window.inkActive || window.linkSelecting ||
     body.classList.contains('tools-open') ||
+    body.classList.contains('dial-open') ||
     document.querySelector('dialog[open]') ||
     (document.getElementById('tocPanel') && !document.getElementById('tocPanel').hidden) ||
     (document.getElementById('notesPanel') && !document.getElementById('notesPanel').hidden))
