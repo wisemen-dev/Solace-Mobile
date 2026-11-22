@@ -108,17 +108,23 @@ export function pickRowBox (boxes, x, y) {
   return { item: best.item, edge: x > (best.left + best.right) / 2 ? 'end' : 'start' }
 }
 
+// 行锚吸附半径（行高的倍数）：link.js 两处拖拽 move 的「垂直微偏不跳行」
+// 与下方 crossRowStep 的「同行 hold」共用同一口径——常量绑定防三处字面量
+// 漂移（审查 2026-11-22：注释称「同半径」却无常量，漂移即口径分裂）
+export const ROW_SNAP = 0.6
+
 // 行间隙兜底的跨行推进（2026-11-22 跟手修复）：拖选/手柄端点落在行间隙
 // （caret 命中失败）时不再按行盒中线二选一跳行首/行尾（旧版让端点在间隙
 // 里整行乱跳 = 「太灵敏不跟手」），改判与端点当前行的关系——
 //   hold：命中行还是当前行（间隙在行内）→ 端点保持，行内定位只信 caret
 //   start：命中行在当前行下方（向下跨行）→ 新行行首（原生选区语义）
 //   end：命中行在当前行上方（向上跨行）→ 新行行尾
-// 判据与 link.js 拖选的行锚吸附同半径（0.6 行高）：当前行锚 (curY, curH)、
-// 命中盒中心 hitY。curY 无效（多行大盒无行锚）返回 null，调用方退旧行为
+// 判据与 link.js 拖选的行锚吸附同半径（ROW_SNAP × 行高）：当前行锚
+// (curY, curH)、命中盒中心 hitY。curY 无效（多行大盒无行锚）返回 null，
+// 调用方退旧行为
 export function crossRowStep (hitY, curY, curH) {
   if (curY == null || !curH || !Number.isFinite(hitY)) return null
-  if (Math.abs(hitY - curY) < curH * 0.6) return 'hold'
+  if (Math.abs(hitY - curY) < curH * ROW_SNAP) return 'hold'
   return hitY > curY ? 'start' : 'end'
 }
 

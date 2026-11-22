@@ -22,6 +22,13 @@
 - **cdp-eval / cdp-touch 单设备边界 bug**（本次验收坐实）：不带 `--serial` 时 `serialIdx=-1`，参数过滤 `i !== serialIdx + 1` 把 index 0 的表达式/指令数组本身滤掉——任何求值静默回落默认值（cdp-eval 恒返回 `1+1` 的 2）。修：`serialIdx < 0 ||` 短路守卫；两脚本同修（各持一份必漂移的老问题）
 - 测试 194 → **197 全绿**（新增 crossRowStep 跨行推进 3：hold 语义与压线口径、方向判定、行锚无效退 null）
 
+### 审查回修（同日双轴代码审查：Standards 4 项 + Spec bug 猎杀 5 项，真机快验三项全过）
+- **工具簇菜单被常态 `overflow:hidden` 裁切（Spec 坐实·本次引入）**：菜单是水平胶囊（高≈60px）挂在 preview-head 内、head 仅 54px 装不下，底缘+阴影溢出 ~10px 本靠常态 `overflow:visible` 活着——柔化加的常态裁切把它切了。修：`body.tools-open .preview-head { overflow: visible }`（工具簇展开必在非沉浸态、栏静止满高，放开无爆出）。真机：溢出 10px 完整显示、关闭态裁切保护保持
+- **solace-ink-close 清理补全**：reflowTimer 迟到派发与 followPulse 残留循环虽有守卫无后果，一并排空
+- **动效时长归位三档（Standards 轻度硬违规）**：栏 height/padding 与画布过渡 280/250 → **300**（场景档）、出场 opacity 220 → **200**（标准档），全部注释同步；`imm-resize` 窗口语义注释如实化（900ms 内的缩放/转屏同样被过渡——影响限手速场景，接受）
+- **跨行推进 × 盒吸附合成语义注释如实化**：向下跨到短行而手指 x 停在长行行尾时端点贴新行**行尾**（盒吸附按 x 钳制）——与原生选区「行内位置按 x 钳制」一致，行为保留、注释不再宣称恒行首
+- **重复逻辑收敛（Standards）**：cdp 参数过滤提取 `stripSerialArgs` 到 cdp-conn.mjs（两脚本共用）；`ROW_SNAP=0.6` 常量导出，crossRowStep 与 link.js 两处拖拽吸附三处绑定（真机复跑跨行拖选，几何不变量逐项一致——零行为漂移）；followPulse 补 reduced-motion 豁免口径注释（几何对齐非视觉动画）
+
 ## [0.9.0] - 2026-11-21
 
 ### 版本

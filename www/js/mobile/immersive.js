@@ -35,11 +35,15 @@ function previewOpen () {
   return !!(overlay && !overlay.hidden)
 }
 
-// 过渡跟随脉冲（2026-11-22 动画柔化）：栏 280ms + 画布 250ms 过渡全程
+// 过渡跟随脉冲（2026-11-22 动画柔化）：栏 300ms + 画布 300ms 过渡全程
 // 每帧派发 solace-preview-follow——2026-11-13 bug1 的一次性派发只覆盖
 // padding 过渡起点，画布 width/height 过渡期间墨迹/摘录层仍需逐帧贴
 // （ink.js / link.js 各自监听该事件，新 layout 落地即停）。
-// 时间源带兜底：Node 测试沙箱无 performance 全局
+// 时间源带兜底：Node 测试沙箱无 performance 全局。
+// reduced-motion 豁免（动效规范「JS 侧安装前检测」的口径裁决）：本循环
+// 是墨迹/摘录层的**几何对齐**而非视觉动画——CSS 跳过块让过渡归零后，
+// follow 派发达到的仍是即时终态对齐，安装前检测只省每帧一次 no-op
+// 派发，不值得引入分支
 const monoNow = () => (typeof performance !== 'undefined' && performance.now)
   ? performance.now()
   : Date.now()
@@ -67,8 +71,8 @@ function setImmersive (on) {
   immersive = on
   if (on) body.classList.add('preview-immersive')
   else body.classList.remove('preview-immersive')
-  // 画布平滑窗口（mobile.css body.imm-resize）：盖住「栏动画 280ms +
-  // resize 派发 300ms + fit 重算 + 画布过渡 250ms」全程，摘除时过渡
+  // 画布平滑窗口（mobile.css body.imm-resize）：盖住「栏动画 300ms +
+  // resize 派发 300ms + fit 重算 + 画布过渡 300ms」全程，摘除时过渡
   // 早已终态；窗口内 canvas style 尺寸变化走 CSS 过渡而非瞬跳
   body.classList.add('imm-resize')
   clearTimeout(resizeWinTimer)
@@ -77,7 +81,7 @@ function setImmersive (on) {
   // 过渡跟随（2026-11-13 bug1）：padding 0↔18 的过渡期与后续重渲染窗口内，
   // 墨迹/摘录层按画布实时位置逐帧对齐（标记漂离文字一瞬的根治）
   window.dispatchEvent(new CustomEvent('solace-preview-follow'))
-  // 栏收起/展开改变 previewBody 可视高：等 280ms 高度动画结束再派发
+  // 栏收起/展开改变 previewBody 可视高：等 300ms 高度动画结束再派发
   // resize，preview.js 的 fit 重算拿到稳定尺寸（「适应」模式整页随视口
   // 长大填满；fit-width 宽度未变、fitted 不变零重画）。提前派发会读到
   // 动画中间值算出半吊子尺寸
@@ -138,8 +142,15 @@ window.addEventListener('solace-ink-close', () => {
   clearTimeout(timer)
   setImmersive(false)
   // 预览整层已在淡出，沉浸退出的栏动画不再可见：过渡窗口立即收掉，
-  // 免得 imm-resize 残留到下一次开书（首帧 fit 的画布尺寸走 250ms 过渡）
+  // 免得 imm-resize 残留到下一次开书（首帧 fit 的画布尺寸走 300ms 过渡）。
+  // 排空全部在途定时/循环（审查 2026-11-22 补全）：reflowTimer 迟到派发
+  // 的 resize 有 isPreviewOpen 守卫无实际后果、followPulse 每帧派发有
+  // layer 守卫，均属残留噪声——一并停干净
   clearTimeout(resizeWinTimer)
+  clearTimeout(reflowTimer)
+  cancelAnimationFrame(followRaf)
+  followRaf = 0
+  followStop = 0
   body.classList.remove('imm-resize')
   lastPage = 0
   if (bar) bar.style.width = '0%'

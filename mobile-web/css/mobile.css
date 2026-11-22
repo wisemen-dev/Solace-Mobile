@@ -1221,17 +1221,24 @@ body.ink-active #previewOverlay::after {
    长大填满。border 归零防撑高。
    2026-11-22 动画柔化（用户实测反馈「生硬」）：height/opacity 从 200ms
    同步改**错峰编排**（transition 取目标态的声明——进沉浸看沉浸态规则、
-   出沉浸看常态规则）：进 = 内容先隐（160ms expo-in）、栏后收（280ms
-   expo-in）；出 = 栏先长（280ms expo-out）、内容延迟 60ms 淡入。常态加
+   出沉浸看常态规则）：进 = 内容先隐（160ms expo-in）、栏后收（300ms
+   expo-in）；出 = 栏先长（300ms expo-out）、内容延迟 60ms 淡入。常态加
    overflow:hidden——旧版只在沉浸态有，退出瞬间高度还在 0→50 过渡中、
    整排按钮已按 50px 排布爆出栏外浮在正文上（进出不对称的跳动源） */
 .preview-head,
 .preview-foot {
   overflow: hidden;
   /* 出沉浸（进场）：栏先长、内容后显 */
-  transition: opacity 220ms var(--ease-out-expo) 60ms,
-              height 280ms var(--ease-out-expo);
+  transition: opacity 200ms var(--ease-out-expo) 60ms,
+              height 300ms var(--ease-out-expo);
 }
+/* 工具簇菜单豁免裁切（审查 2026-11-22 坐实）：.tools-menu 是水平胶囊
+   （高≈60px）挂在 head 内、translateY(-40%) 向下让——head 高 54px 本就
+   装不下、底缘+阴影靠常态 overflow:visible 活着。tools-open 时放开：
+   工具簇展开必然在非沉浸态（沉浸中栏 pointer-events:none 点不到触发器），
+   栏静止满高、无高度动画，visible 无爆出。残留边界：退出沉浸的 300ms
+   高度动画内极速点开工具簇会短暂爆出——后果与旧版常态等同，可接受 */
+body.tools-open .preview-head { overflow: visible; }
 body.preview-immersive .preview-head,
 body.preview-immersive .preview-foot {
   height: 0;
@@ -1241,15 +1248,15 @@ body.preview-immersive .preview-foot {
   pointer-events: none;
   /* 进沉浸（收场）：内容先隐、栏后收 */
   transition: opacity 160ms var(--ease-in-expo),
-              height 280ms var(--ease-in-expo);
+              height 300ms var(--ease-in-expo);
 }
 /* 沉浸时正文区内距收到 0：页面满幅（竖屏 700→736 宽，availBox 动态读
    padding 联动重算），翻页空白余量减到几何下限；页面竖向**居中**——
    竖屏看「比视口更方」的 PDF 时 fit-width 必有高度余量（页面比例 >
    视口比例），堆在底部像「没铺满」（用户实测反馈），对称分布才是
    阅读器的常规排布。常态保持顶对齐：翻页时页顶位置稳定 */
-#previewBody { transition: padding 280ms var(--ease-out-expo); }
-body.preview-immersive #previewBody { padding: 0; transition: padding 280ms var(--ease-in-expo); }
+#previewBody { transition: padding 300ms var(--ease-out-expo); }
+body.preview-immersive #previewBody { padding: 0; transition: padding 300ms var(--ease-in-expo); }
 /* 居中必须用 margin-block:auto（auto margin 只在有剩余空间时分配）而非
    align-self:center——flex 的 center 对**高于容器**的子元素会把起点侧
    溢出排到滚动起点之外、永远滚不到（横屏 fit-width 页高 ~1400 > 视口
@@ -1257,16 +1264,17 @@ body.preview-immersive #previewBody { padding: 0; transition: padding 280ms var(
    在溢出时归零回落顶对齐：竖屏装得下→居中，横屏装不下→可滚全页 */
 body.preview-immersive #previewBody > * { align-self: auto; margin-block: auto; }
 
-/* 画布尺寸平滑（2026-11-22 动画柔化）：沉浸切换是「栏动画 280ms → resize
-   派发 → preview.js fit 重算**瞬设** canvas style 尺寸」两段动作，后半段
-   的瞬跳是生硬感主源。immersive.js 在切换窗口挂 body.imm-resize（900ms
-   后摘），窗口内三层画布（pdf/已提交墨迹/当前笔）的 style 尺寸变化由
-   CSS 过渡吃掉——一次切换一段连续动作。仅此窗口启用：缩放按钮/转屏保持
-   瞬切（位图分辨率变化期间显示尺寸追上会有模糊一瞬）。层间对齐由
-   immersive.js 同窗口的逐帧 solace-preview-follow 兜底（ink.js/link.js
-   各自监听逐帧贴） */
+/* 画布尺寸平滑（2026-11-22 动画柔化；同日审查修订）：沉浸切换是
+   「栏动画 300ms → resize 派发 → preview.js fit 重算**瞬设** canvas style
+   尺寸」两段动作，后半段的瞬跳是生硬感主源。immersive.js 在切换窗口挂
+   body.imm-resize（900ms 后摘），窗口内三层画布（pdf/已提交墨迹/当前笔）
+   的 style 尺寸变化由 CSS 过渡吃掉——一次切换一段连续动作。
+   **窗口语义如实记**（审查坐实与注释宣称不符）：900ms 内发生的任何画布
+   尺寸变化（沉浸切换后立刻按 ＋/− 缩放、转屏、翻到异尺寸页）同样被过渡
+   ——位图已变而显示尺寸滞后，出现一瞬模糊；窗口外（常态缩放/转屏）保持
+   瞬切。影响限于切换后 900ms 内的手速场景，无功能损害，接受 */
 body.imm-resize #previewBody canvas {
-  transition: width 250ms var(--ease-out-expo), height 250ms var(--ease-out-expo);
+  transition: width 300ms var(--ease-out-expo), height 300ms var(--ease-out-expo);
 }
 
 /* 进度线：贴底 2px，仅沉浸时可见（常态完全隐身）；翻页短暂增亮（.lit） */
@@ -1286,4 +1294,4 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
   .imm-progress { transition: none; }
 }
 /* reduced-motion 下收起是瞬切：resize 联动无需等待（immersive.js 统一
-   220ms 后派发，晚到的重算无副作用） */
+   300ms 后派发，晚到的重算无副作用） */

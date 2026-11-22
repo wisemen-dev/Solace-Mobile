@@ -57,3 +57,12 @@ export async function cdpPage (port) {
   }
   return page
 }
+
+// 从 argv 剥掉 --serial 与其序列号值，返回其余参数（= 用户的表达式/指令
+// 数组等位置参数）。提取到共享层（审查 2026-11-22）：cdp-eval / cdp-touch
+// 各持一份时，serialIdx=-1 的边界修复只进了一份即复发——上一轮坐实的
+// 「无 --serial 时 index 0 参数被滤掉」正是两份漂移的产物。已知边界：
+// 用户表达式里含字面量 '--serial' 字符串会被误剥（可接受，工具脚本）
+export function stripSerialArgs (argv, serialIdx) {
+  return argv.filter((a, i) => a !== '--serial' && (serialIdx < 0 || i !== serialIdx + 1))
+}

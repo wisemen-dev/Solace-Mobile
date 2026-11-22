@@ -8,7 +8,7 @@ import pdfjsLib from '../pdfjs.js'
 import { askConfirm } from '../dialog.js'
 import { esc } from '../util.js'
 import { closeNotes } from '../notespanel.js'
-import { buildPageText, splitSentences, sentenceAt, normalizeText, offsetToItem, findRangeByText, makeFreeSelection, stepEndpoint, pickRowBox, crossRowStep } from './link-text.mjs'
+import { buildPageText, splitSentences, sentenceAt, normalizeText, offsetToItem, findRangeByText, makeFreeSelection, stepEndpoint, pickRowBox, crossRowStep, ROW_SNAP } from './link-text.mjs'
 import { generateRecordMd, generateSummaryMd, parseRecordMd } from './link-md.mjs'
 import { jumpPage } from './page-jump.mjs'
 import { makeLru } from './lru-cache.mjs'
@@ -622,11 +622,16 @@ function caretToOffsetFallback (x, y, entry, curOff) {
   const hit = pickRowBox(boxes, x, y)
   if (!hit) return null
   const sp = entry.spans[hit.item]
-  // 行间隙跨行推进（2026-11-22 跟手修复）：旧版按行盒中线二选一直接跳
-  // 行首/行尾——手指在行间隙（caret 失败高发区）时端点整行乱跳且方向随
-  // x 位置翻转，即「太灵敏、不跟手」。有当前端点（拖选/手柄）时改判与
-  // 端点当前行的关系（crossRowStep）：同行保持不动，跨行按方向给新行
-  // 行首/行尾（原生选区语义）。首次定位（长按起点）无当前端点走旧径
+  // 行间隙跨行推进（2026-11-22 跟手修复；同日审查补注）：旧版按行盒中线
+  // 二选一直接跳行首/行尾——手指在行间隙（caret 失败高发区）时端点整行
+  // 乱跳且方向随 x 位置翻转，即「太灵敏、不跟手」。有当前端点（拖选/手
+  // 柄）时改判与端点当前行的关系（crossRowStep）：同行保持不动，跨行按
+  // 方向给新行行首/行尾（原生选区语义）。**与下述盒吸附的合成语义**：
+  // 跨行给出的行首/行尾是「落进新行」的推进基点，随后 endpoint 层的盒
+  // 吸附仍按指针 x 钳制——向下跨到短行而手指 x 停在长行行尾（超短行右
+  // 缘 6px）时端点贴新行**行尾**（审查坐实的合成结果）：指针意图指向更
+  // 远内容，与原生选区「行内位置按 x 钳制到行边界」一致。首次定位（长
+  // 按起点）无当前端点走旧径
   if (curOff != null) {
     const cur = rowAnchorForOffset(curOff)
     if (cur && cur.h > 0) {
@@ -1018,7 +1023,7 @@ bodyEl?.addEventListener('pointermove', (e) => {
     }
     // D2：还原手柄中心轨迹（落指偏移见 pointerdown），再叠加行锚吸附
     let cy = e.clientY - handleGrabDy
-    if (dragRowY != null && dragRowH > 0 && Math.abs(cy - dragRowY) < dragRowH * 0.6) {
+    if (dragRowY != null && dragRowH > 0 && Math.abs(cy - dragRowY) < dragRowH * ROW_SNAP) {
       cy = dragRowY
     }
     const off = endpointOffsetForDrag(e.clientX, cy, dragPending[handleDrag.end])
@@ -1052,7 +1057,7 @@ bodyEl?.addEventListener('pointermove', (e) => {
     // 行锚吸附：垂直位移不足 0.6 行高时用行锚 y 命中（微偏/快滑不跳行），
     // 超过则放行真实 y——跨行纵向拖选照常
     let cy = e.clientY
-    if (dragRowY != null && dragRowH > 0 && Math.abs(cy - dragRowY) < dragRowH * 0.6) {
+    if (dragRowY != null && dragRowH > 0 && Math.abs(cy - dragRowY) < dragRowH * ROW_SNAP) {
       cy = dragRowY
     }
     const off = endpointOffsetForDrag(e.clientX, cy, dragSel.b)

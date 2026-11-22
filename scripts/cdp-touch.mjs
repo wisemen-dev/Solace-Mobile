@@ -3,7 +3,7 @@
 //   node scripts/cdp-touch.mjs '<JSON 指令数组>' [--serial <设备序列号>]
 // 指令：{t:'start'|'move'|'end', x, y, wait?:ms} 或 {t:'eval', expr, save?:key}
 // 末尾自动求值 __result 并回显。
-import { cdpBootstrap, cdpPage } from './cdp-conn.mjs'
+import { cdpBootstrap, cdpPage, stripSerialArgs } from './cdp-conn.mjs'
 
 // 连接引导（--serial/ANDROID_SERIAL、PID 匹配 socket、fetch 超时）抽到
 // cdp-conn.mjs 与 cdp-eval 共用（第四轮审查）：本脚本曾漏多设备与超时两项
@@ -38,8 +38,9 @@ ws.onmessage = ev => {
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
-// 同 cdp-eval 的边界修复：serialIdx=-1 时旧写法滤掉 index 0 的指令数组
-const cmds = JSON.parse(argv.filter((a, i) => a !== '--serial' && (serialIdx < 0 || i !== serialIdx + 1))[0] || '[]')
+// 指令数组 = 第一个位置参数（--serial 及其值已剥；过滤逻辑在 cdp-conn
+// 共享，边界史见彼处注释）
+const cmds = JSON.parse(stripSerialArgs(argv, serialIdx)[0] || '[]')
 const saved = {}
 try {
   for (const c of cmds) {
