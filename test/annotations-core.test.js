@@ -67,6 +67,35 @@ test('docId 白名单：路径穿越与非 UUID 形状一律拒绝', async () =>
 
 /* ---- 损坏回退 ---- */
 
+test('读-损坏回档与写串行：不会把并发写入的合法文件搬进 corrupt', async () => {
+  const { fs, ann } = harness()
+  await fs.mkdirp('annotations')
+  await fs.writeText(`annotations/${ID}.json`, '{oops')
+  const origRename = fs.rename
+  let release
+  const gate = new Promise(r => { release = r })
+  let paused = false
+  fs.rename = async (from, to) => {
+    if (!paused && from === `annotations/${ID}.json` && /\.corrupt-\d+\.json$/.test(to)) {
+      paused = true
+      await gate
+    }
+    return origRename(from, to)
+  }
+  const readP = ann.read(ID)
+  for (let i = 0; i < 50 && !paused; i++) await new Promise(r => setTimeout(r, 1))
+  assert.equal(paused, true, '读应停在损坏回档 rename 前')
+  const writeP = ann.write(ID, payload())
+  // 给未串行的旧实现一个完成写入的窗口；串行实现下写仍在排队
+  await new Promise(r => setTimeout(r, 20))
+  release()
+  const res = await readP
+  assert.ok(res.notice && res.notice.includes('损坏'))
+  await writeP
+  assert.deepEqual(JSON.parse(await fs.readFileText(`annotations/${ID}.json`)), payload())
+  assert.equal(await fs.readFileText(`annotations/${ID}.corrupt-1.json`), '{oops')
+})
+
 test('损坏回退：坏 JSON 留档为 corrupt-1 并返回空墨迹与 notice', async () => {
   const { fs, ann } = harness()
   await fs.mkdirp('annotations')
@@ -76,6 +105,17 @@ test('损坏回退：坏 JSON 留档为 corrupt-1 并返回空墨迹与 notice',
   assert.ok(res.notice && res.notice.includes('损坏'))
   assert.equal(await fs.exists(`annotations/${ID}.corrupt-1.json`), true)
   assert.equal(await fs.exists(`annotations/${ID}.json`), false)
+})
+
+test('未来版本不按损坏处理：拒绝读取、原文件原地保留（防降级覆写）', async () => {
+  const { fs, ann } = harness()
+  await fs.mkdirp('annotations')
+  const raw = JSON.stringify({ version: 2, pages: { '1': { w: 1, h: 1, strokes: [] } } })
+  await fs.writeText(`annotations/${ID}.json`, raw)
+  await assert.rejects(() => ann.read(ID), /高于本应用支持/)
+  assert.equal(await fs.exists(`annotations/${ID}.json`), true)
+  assert.equal(await fs.readFileText(`annotations/${ID}.json`), raw)
+  assert.equal(await fs.exists(`annotations/${ID}.corrupt-1.json`), false)
 })
 
 test('损坏留档顺延编号：第二次损坏不覆盖第一次', async () => {

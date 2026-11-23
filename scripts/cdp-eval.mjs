@@ -28,17 +28,25 @@ ws.onopen = () => {
 }
 ws.onmessage = (ev) => {
   const msg = JSON.parse(ev.data)
-  if (msg.id === 1) {
-    if (msg.result?.exceptionDetails) {
-      console.error('异常：', msg.result.exceptionDetails.exception?.description ||
-        JSON.stringify(msg.result.exceptionDetails).slice(0, 2000))
-    } else {
-      const v = msg.result?.result?.value
-      console.log(typeof v === 'string' ? v : JSON.stringify(v, null, 2))
-    }
+  if (msg.id !== 1) return
+  // 协议级错误（方法不存在/参数非法）与页面异常都按失败退出——CI/脚本
+  // 只认退出码，旧实现打印异常后仍 exit 0，求值失败会被当成成功
+  if (msg.error) {
+    console.error('CDP 错误：', msg.error.message || JSON.stringify(msg.error))
     ws.close()
-    process.exit(0)
+    process.exit(1)
   }
+  if (msg.result?.exceptionDetails) {
+    console.error('异常：', msg.result.exceptionDetails.exception?.description ||
+      JSON.stringify(msg.result.exceptionDetails).slice(0, 2000))
+    ws.close()
+    process.exit(1)
+  }
+  const v = msg.result?.result?.value
+  console.log(typeof v === 'string' ? v : JSON.stringify(v, null, 2))
+  ws.close()
+  process.exit(0)
 }
 ws.onerror = (e) => { console.error('WebSocket 错误', e.message || e); process.exit(1) }
+ws.onclose = () => { console.error('WebSocket 已关闭（未收到求值结果）'); process.exit(1) }
 setTimeout(() => { console.error('超时'); process.exit(1) }, 20000)

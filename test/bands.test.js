@@ -2,7 +2,7 @@
 // 混排取高、多行分片、零宽过滤、边距与垂直居中（拍板 2026-10-07 按行统一带）
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { groupRectsToBands } from '../mobile-web/js/mobile/bands.mjs'
+import { groupRectsToBands, itemBandRects } from '../mobile-web/js/mobile/bands.mjs'
 
 test('空列表与全零宽片段 → 无带', () => {
   assert.deepEqual(groupRectsToBands([]), [])
@@ -52,4 +52,31 @@ test('多行文本项的逐行分片各自成带', () => {
 test('自定义 pad 生效', () => {
   const [band] = groupRectsToBands([{ x: 0, y: 0, w: 10, h: 10 }], 0.4)
   assert.equal(band.h, 14)
+})
+
+test('itemBandRects 单行：X 取 Range，Y/高取元素视觉盒', () => {
+  const out = itemBandRects(
+    [{ x: 10, y: 96, width: 80, height: 39 }, { x: 95, y: 96, width: 20, height: 39 }],
+    { y: 100, height: 18 }, 1, 10, 100
+  )
+  assert.deepEqual(out, [{ x: 0, y: 0, w: 105, h: 18 }])
+})
+
+test('itemBandRects 多行：逐行取 Range 的 Y，行高按元素行数均分（不跨行巨带）', () => {
+  // 元素视觉盒 60 高 = 2 行；Range 行盒高 39 不可用
+  const out = itemBandRects(
+    [{ x: 10, y: 100, width: 100, height: 39 }, { x: 10, y: 130, width: 200, height: 39 }],
+    { y: 100, height: 60 }, 2, 10, 100
+  )
+  assert.deepEqual(out, [
+    { x: 0, y: 0, w: 100, h: 30 },
+    { x: 0, y: 30, w: 200, h: 30 }
+  ])
+  // 行数缺失时按 Range 的不同 Y 行数兜底
+  const fallback = itemBandRects(
+    [{ x: 10, y: 100, width: 100, height: 39 }, { x: 10, y: 130, width: 200, height: 39 }],
+    { y: 100, height: 60 }, 1, 10, 100
+  )
+  assert.equal(fallback.length, 2)
+  assert.equal(fallback[1].y, 30)
 })

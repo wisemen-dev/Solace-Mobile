@@ -37,4 +37,13 @@ const r = spawnSync(cmd, args, {
 })
 
 if (r.status !== 0) process.exit(r.status || 1)
+const outDir = join(root, 'android/app/build/outputs/apk', task === 'assembleRelease' ? 'release' : 'debug')
+if (task === 'assembleRelease') {
+  const signed = join(outDir, 'app-release.apk')
+  const unsigned = join(outDir, 'app-release-unsigned.apk')
+  if (!existsSync(signed)) {
+    console.warn('\n⚠️ 未生成已签名 app-release.apk（通常缺 android/keystore.properties）。')
+    if (existsSync(unsigned)) console.warn(`当前产物是未签名包：${unsigned}\n发布前请先配置 keystore.properties，否则无法覆盖升级。`)
+  }
+}
 console.log(`\nAPK 输出：android/app/build/outputs/apk/${task === 'assembleRelease' ? 'release' : 'debug'}/`)

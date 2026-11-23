@@ -303,7 +303,7 @@ test('擦除手势中途翻页：已切割保持并补齐记录，新页不再�
 for (const kind of ['mobile', 'link']) {
   function editorHarness (solace) {
     const expose = kind === 'mobile'
-      ? '({save:saveEditor,close:requestEditorClose,open(){window.openNoteEditor("doc","note.md","书","原正文")}})'
+      ? '({save:saveEditor,close:requestEditorClose,open(){window.currentPreviewId="doc";window.openNoteEditor("doc","note.md","书","原正文")}})'
       : '({save:saveEditor,close:requestEditorClose,open(){ensureEditor();edCtx={mode:"edit",flow:"edit",docId:"doc",file:"note.md",excerpts:[],degraded:false};edDirty=true;edDlg.querySelector("#linkRecordText").value="原正文";edDlg.showModal()}})'
     const harness = uiHarness(kind, expose, solace)
     harness.api.open()

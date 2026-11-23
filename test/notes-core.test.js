@@ -33,6 +33,9 @@ test('list：只列 .md、按 mtime 倒序，子目录与非 md 被排除', asyn
   fs.files.set(`${DIR}/new.md`, { data: Buffer.from('b'), mtime: 2000 })
   fs.files.set(`${DIR}/note.txt`, { data: Buffer.from('c'), mtime: 3000 })
   fs.files.set(`${DIR}/sub`, { isDir: true, mtime: 4000 })
+  // 外部同步来的合法 .md 名但 notePath 拒收：不能列出死行
+  fs.files.set(`${DIR}/笔记:1.md`, { data: Buffer.from('d'), mtime: 5000 })
+  fs.files.set(`${DIR}/.hidden.md`, { data: Buffer.from('e'), mtime: 6000 })
   const r = await notes.list(ID)
   assert.deepEqual(r.notes.map(n => n.file), ['new.md', 'old.md'])
 })

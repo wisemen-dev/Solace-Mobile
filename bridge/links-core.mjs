@@ -62,8 +62,16 @@ export function createLinks ({ fs, isAlive }) {
 
   function validate (data) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('非法链接数据')
-    // v1（仅摘录）照读兼容；写侧统一产 v2
-    if (data.version !== 1 && data.version !== 2) throw new Error('不支持的链接数据版本')
+    // v1（仅摘录）照读兼容；写侧统一产 v2。未来版本 ≠ 损坏：标记后由
+    // readSidecarJson 原样上抛（不归档/不重置），降级打开不覆写新版数据
+    if (data.version !== 1 && data.version !== 2) {
+      const err = new Error('不支持的链接数据版本')
+      if (Number.isInteger(data.version) && data.version > 2) {
+        err.futureVersion = true
+        err.message = `链接数据版本 ${data.version} 高于本应用支持（2），已停止读写以保护数据`
+      }
+      throw err
+    }
     if (!data.records || typeof data.records !== 'object' || Array.isArray(data.records)) throw new Error('非法记录表')
     for (const [file, entry] of Object.entries(data.records)) validateEntry(file, entry)
   }
@@ -85,10 +93,10 @@ export function createLinks ({ fs, isAlive }) {
 
   const writeQ = createSerialQueue()
 
-  // 纯读：不写盘（孤儿剪除已拆到 pruneOrphans，读名即读）
-  async function read (docId) {
-    await writeQ.settled()
-    return loadValidated(docId)
+  // 纯读：不主动写盘（孤儿剪除已拆到 pruneOrphans）；但损坏回档是 rename，
+// 必须与写串行——否则读可能把并发写刚 rename 的合法文件当损坏搬走
+  function read (docId) {
+    return writeQ.run(() => loadValidated(docId))
   }
 
   // 孤儿判据的现存笔记集合：可直接传 Set，也可传 async provider——provider 在
@@ -162,5 +170,5 @@ export function createLinks ({ fs, isAlive }) {
     return mutate(docId, (d) => { delete d.records[file] })
   }
 
-  return { read, readPruned, pruneOrphans, setEntry, removeEntry }
+  return { read, readPruned, pruneOrphans, setEntry, removeEntry, settled: () => writeQ.settled() }
 }

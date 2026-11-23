@@ -107,6 +107,9 @@ function ensureDom () {
   layer.addEventListener('pointermove', onMove)
   layer.addEventListener('pointerup', onUp)
   layer.addEventListener('pointercancel', onUp)
+  // 捕获被系统静默释放（掌根/系统手势/笔离开）时没有 pointerup：
+  // 复用 onUp 收尾，避免 pointers 残留一枚幽灵指
+  layer.addEventListener('lostpointercapture', onUp)
   layer.addEventListener('pointerleave', () => { if (cursorEl) cursorEl.style.display = 'none' })
 
   toolbar = document.createElement('div')
@@ -232,13 +235,28 @@ function syncToolbarUI () {
   if (redo) redo.disabled = !redoStack.length
 }
 
+// 手势状态统一收口：活动指针/滚动中点/手掌标记/未提交笔画都不能跨模式
+// 或跨会话残留（否则单指落笔会被幽灵指判成双指滚动）
+function resetGestures () {
+  pointers.clear()
+  scrolling = null
+  penDown = false
+  drawing = null
+  erasing = null
+  clearLive()
+  closePops() // 色板/粗细弹层不跨模式残留
+}
+
 function setActive (on) {
   ensureDom()
   if (!layer) return
+  resetGestures()
   active = on
   document.body.classList.toggle('ink-active', on) // 工具簇光环的观察源（tools.js）
   toolbar.hidden = !on
   if (on) {
+    // 进标注先收表盘（表盘 z7 会压住 ink 工具栏；两者不同时工作）
+    if (document.body.classList.contains('dial-open')) window.__dialClose?.()
     if (lastLayout) {
       applyLayout(lastLayout)
       syncBookToDoc(lastLayout.docId)
@@ -278,6 +296,9 @@ window.addEventListener('solace-ink-layout', (e) => {
 
 window.addEventListener('solace-ink-close', async () => {
   if (!layer) return
+  // 先同步收手势状态，再 await 冲刷：活动笔画未提交，直接丢弃活层；
+  // 冲刷只负责已提交模型的落盘/重试。这样关预览/重开不会带幽灵指
+  resetGestures()
   active = false
   document.body.classList.remove('ink-active') // setActive 之外的直排复位，光环类不能漏同步
   layer.hidden = true

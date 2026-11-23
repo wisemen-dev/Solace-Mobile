@@ -21,12 +21,16 @@ import { isNotFoundError } from './file-errors.mjs'
 // 纪律见文件头。Node ESM import CJS 走默认导出 interop，esbuild 同样支持）
 import shared from './library-shared.cjs'
 
-export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = () => new Date() }) {
+export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, beforeFileCleanup, now = () => new Date() }) {
   let data = null
   let committedData = null // 渲染层只读已提交状态，不暴露在途导入/删除
   let startupNotice = null
   let textIndexMeta = { version: 1, entries: {} }
   let legacyMigration = null // 旧索引搬迁的 in-flight promise（并发调用等同一轮完成）
+  // 删除时清不掉的库内文件（侧车/索引/笔记/封面/PDF）：持久化到这里，
+  // 下次启动重试。不能改走"按 docId 扫孤儿"——损坏恢复/旧备份还原时，
+  // 未登记文件可能是用户唯一数据，自动扫会误删（P0 修复）。
+  let cleanupQueue = []
   // 文档 id → 引用索引：避免 findDoc/hasDocument/getDocument 每次都扫全表。
   // 所有增删路径都必须重建（loadRoot/import/remove）；只读路径直接命中。
   let docsById = new Map()
@@ -91,6 +95,9 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
       startupNotice = `资料库数据文件损坏，已新建空资料库。\n原文件保留为资料库内 ${backup}，库内 PDF 副本与全文索引未删除，可手动取回或重新导入。`
       await loadRoot({ sweep: false })
     }
+    // 删除残留重试：队列文件缺失/损坏不阻塞启动；本轮删不掉的留到下次
+    try { cleanupQueue = await readCleanupQueue() } catch { cleanupQueue = [] }
+    await retryCleanupQueue()
     committedData = structuredClone(data)
   }
 
@@ -175,6 +182,83 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
   function assertDocumentId (id) {
     if (typeof id !== 'string' || !DOC_ID_RE.test(id)) throw new Error('非法文档标识')
     return id
+  }
+
+  // 删除残留清理队列：只接受本应用生成的严格路径，防止损坏/手改的
+  // cleanup-queue.json 用 ../ 逃出资料库删应用私有文件
+  const CUUID = DOC_ID_RE.source.slice(1, -1)
+  const CLEANUP_PATH_RE = new RegExp(
+    `^(?:files/${CUUID}\\.pdf|covers/${CUUID}\\.jpg|textindex/${CUUID}\\.json|` +
+    `annotations/${CUUID}(?:\\.corrupt-\\d+)?\\.json|links/${CUUID}(?:\\.corrupt-\\d+)?\\.json|` +
+    `notes/${CUUID})$`, 'i')
+
+  function normalizeCleanupQueue (arr) {
+    if (!Array.isArray(arr)) return null
+    const out = []
+    const seen = new Set()
+    for (const e of arr) {
+      if (!e || typeof e.path !== 'string' || !CLEANUP_PATH_RE.test(e.path)) continue
+      if (seen.has(e.path)) continue
+      seen.add(e.path)
+      // notes/<uuid> 是目录（recursive）；其余是单文件
+      out.push({ path: e.path, recursive: e.path.startsWith('notes/') })
+    }
+    return out
+  }
+
+  async function readCleanupQueue () {
+    let raw
+    try {
+      raw = await fs.readFileText('cleanup-queue.json')
+    } catch (err) {
+      if (isNotFoundError(err)) return []
+      throw err
+    }
+    let arr = null
+    try { arr = normalizeCleanupQueue(JSON.parse(raw)) } catch { arr = null }
+    if (arr) return arr
+    // 队列损坏：留档后按空队列继续（不阻塞启动；残留文件由下次删除重试）
+    try { await fs.rename('cleanup-queue.json', await nextCorruptName('cleanup-queue.json')) } catch { /* 下次再试 */ }
+    return []
+  }
+
+  async function saveCleanupQueue () {
+    if (!cleanupQueue.length) {
+      if (await fs.exists('cleanup-queue.json')) {
+        if (!await fs.rm('cleanup-queue.json')) throw new Error('清理队列删除失败')
+      }
+      return
+    }
+    await fs.writeFileAtomicText('cleanup-queue.json', JSON.stringify(cleanupQueue))
+  }
+
+  async function enqueueCleanup (entries) {
+    if (!Array.isArray(entries) || !entries.length) return
+    const seen = new Set(cleanupQueue.map(e => e.path))
+    let added = false
+    for (const e of entries) {
+      if (!e || !CLEANUP_PATH_RE.test(e.path) || seen.has(e.path)) continue
+      cleanupQueue.push({ path: e.path, recursive: e.path.startsWith('notes/') })
+      seen.add(e.path)
+      added = true
+    }
+    if (added) await saveCleanupQueue()
+  }
+
+  async function retryCleanupQueue () {
+    if (!cleanupQueue.length) return
+    const remaining = []
+    let changed = false
+    for (const e of cleanupQueue) {
+      let ok = false
+      try { ok = await fs.rm(e.path, { recursive: e.recursive }) } catch { ok = false }
+      if (ok) changed = true
+      else remaining.push(e)
+    }
+    cleanupQueue = remaining
+    if (changed) {
+      try { await saveCleanupQueue() } catch { /* 队列写失败：下次启动再试 */ }
+    }
   }
 
   // 结构校验：合法 JSON 不代表是本应用的库。缺核心集合或文档条目 id 非法/
@@ -266,7 +350,7 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
     if (!name.toLowerCase().endsWith('.pdf')) throw new Error('仅支持 PDF 文件')
     const size = Math.floor(Number(meta.size))
     const hash = String(meta.hash || '')
-    if (!Number.isFinite(size) || size < 0) throw new Error('无效的文件大小')
+    if (!Number.isFinite(size) || size <= 0) throw new Error('文件内容为空或读取失败，未导入')
     if (!hash) throw new Error('缺少内容哈希')
     const dup = await findDuplicateAndBackfill(hash, size)
     if (dup) {
@@ -356,7 +440,7 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
       }
       const size = Math.floor(Number(info.size))
       const hash = String(info.hash || '')
-      if (!Number.isFinite(size) || size < 0 || !hash) throw new Error('导入结果不完整')
+      if (!Number.isFinite(size) || size <= 0 || !hash) throw new Error('文件内容为空或读取失败，未导入')
       const dup = await findDuplicateAndBackfill(hash, size)
       if (dup) {
         const err = new Error(`与已入库的《${dup.title}》内容相同`)
@@ -444,15 +528,39 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
   // keepNotes：把 notes/<id>/ 改名为「已删书-书名-时间」保留
   async function cleanupRemovedDoc (doc, opts) {
     const leftovers = []
+    const cleanupPaths = []
     const base = (p) => p.split('/').pop()
+    const fail = (p, recursive = false) => {
+      leftovers.push(base(p))
+      cleanupPaths.push({ path: p, recursive })
+    }
     for (const p of [`files/${doc.id}.pdf`, `covers/${doc.id}.jpg`, `textindex/${doc.id}.json`, `annotations/${doc.id}.json`, `links/${doc.id}.json`]) {
-      if (!await fs.rm(p)) leftovers.push(base(p))
+      if (!await fs.rm(p)) fail(p)
+    }
+    // 侧车损坏留档（<id>.corrupt-N.json）也属于这本书的数据：删书时一并清，
+    // 清不掉的进队列（侧车目录没有通用的孤儿清扫，不能只靠启动扫）
+    for (const dir of ['annotations', 'links']) {
+      let entries = []
+      try { entries = await fs.readdir(dir) } catch { /* 目录不存在 */ }
+      const re = new RegExp(`^${doc.id}\\.corrupt-\\d+\\.json$`, 'i')
+      for (const e of entries) {
+        if (!re.test(e.name)) continue
+        const p = `${dir}/${e.name}`
+        if (!await fs.rm(p)) fail(p)
+      }
     }
     let notesKeptTo = null
     let notesPurged = false
     const notesDir = `notes/${doc.id}`
     let hasNotes = false
-    try { hasNotes = await fs.exists(notesDir) } catch { leftovers.push(base(notesDir)) }
+    try {
+      hasNotes = await fs.exists(notesDir)
+    } catch {
+      // 存在性检查真故障：keepNotes 时宁可原位保留（不排队，防误删笔记）；
+      // 永久删除语义下按待清理处理
+      if (opts.keepNotes) leftovers.push(base(notesDir))
+      else fail(notesDir, true)
+    }
     if (opts.keepNotes && hasNotes) {
       // Android 目录名约束与 Windows 类似（\ / : * ? " < > | 及结尾点空格）
       const safe = String(doc.title || '')
@@ -469,15 +577,16 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
         await fs.rename(notesDir, dest)
         notesKeptTo = base(dest)
       } catch {
-        // 改名失败（目录被占用）就原样保留，宁可留在 UUID 目录里也不丢笔记
+        // 改名失败（目录被占用）就原样保留，宁可留在 UUID 目录里也不丢笔记；
+        // 不进入清理队列——队列是删除语义，绝不能把用户选择保留的笔记删掉
         leftovers.push(base(notesDir))
       }
     } else if (hasNotes) {
       // 平板端没有系统回收站：永久删除并如实标注
       if (await fs.rm(notesDir, { recursive: true })) notesPurged = true
-      else leftovers.push(base(notesDir))
+      else fail(notesDir, true)
     }
-    return { id: doc.id, title: doc.title, leftovers, notesKeptTo, notesPurged }
+    return { id: doc.id, title: doc.title, leftovers, cleanupPaths, notesKeptTo, notesPurged }
   }
 
   // 批量删除的内核：先一次性提交逻辑删除（唯一一次 library.json 写入），
@@ -502,12 +611,25 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
       try { await saveTextIndexMeta() } catch { metaFailed = true }
     }
 
+    // 迟到写收口：逻辑删除已提交后，等在途侧车/笔记写队列结算，再清文件。
+    // 那些写已过 isAlive 检查、仍在 await 的，可能在这之后把文件 rename 回来；
+    // 钩子由桥注入（数据层不反向依赖 sidecar 模块）
+    if (beforeFileCleanup) {
+      try { await beforeFileCleanup(docs.map(d => d.id)) } catch { /* 钩子失败不回滚已提交删除 */ }
+    }
     const results = []
+    const cleanupPaths = []
     for (const doc of docs) {
       const r = await cleanupRemovedDoc(doc, opts)
+      if (r.cleanupPaths) cleanupPaths.push(...r.cleanupPaths)
       // 索引清单一次写失败：附着到首项，界面仍能提示「重启后自动清理」
       if (metaFailed && results.length === 0) r.leftovers.push('textindex/index.json')
       results.push(r)
+    }
+    // 清不掉的侧车/索引/笔记/封面/PDF 持久化，启动时重试；写队列失败
+    // 不回滚已提交的删除（本次仍按 leftovers 如实提示）
+    if (cleanupPaths.length) {
+      try { await enqueueCleanup(cleanupPaths) } catch { /* 下次删除再尝试入队 */ }
     }
     return results
   }
@@ -598,21 +720,35 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
   /* ---- 封面 ---- */
 
   async function setCover (id, dataUrl) {
-    findDoc(id)
+    const doc = findDoc(id)
+    const hadCover = doc.hasCover === true
     const m = /^data:image\/(png|jpeg);base64,(.+)$/.exec(String(dataUrl || ''))
     if (!m) throw new Error('无效的封面数据')
     await fs.writeFileAtomicB64(`covers/${id}.jpg`, m[2])
-    findDoc(id).hasCover = true
-    await save()
+    doc.hasCover = true
+    try {
+      await save()
+    } catch (err) {
+      // 落库失败回滚后 hasCover 恢复原值；若原本没有封面，刚写的文件是
+      // 孤儿（封面清扫虽会兜底，但这里立即清掉，元数据/磁盘保持一致）；
+      // 原本有封面则保留新文件（旧图已被覆盖，删掉反而丢封面）
+      if (!hadCover) await fs.rm(`covers/${id}.jpg`)
+      throw err
+    }
     return true
   }
 
   async function getCoverDataUrl (id) {
     findDoc(id)
     try {
-      // 直接读：命中时只有一次桥往返。以前先 exists 再 read，每张封面多一次
+// 直接读：命中时只有一次桥往返。以前先 exists 再 read，每张封面多一次
       // stat；文件不存在按「无封面」返回 null（与 exists 分支同语义）。
-      return `data:image/jpeg;base64,${await fs.readFileB64(`covers/${id}.jpg`)}`
+      // 文件按资料库格式恒存 covers/<id>.jpg，但 setCover 也接受 PNG dataURL——
+      // MIME 按内容嗅探（PNG base64 头 iVBORw0KGgo），不把 PNG 字节谎报成
+      // image/jpeg；旧数据里的 PNG 同样受益
+      const b64 = await fs.readFileB64(`covers/${id}.jpg`)
+      const mime = b64.startsWith('iVBORw0KGgo') ? 'image/png' : 'image/jpeg'
+      return `data:${mime};base64,${b64}`
     } catch (err) {
       if (isNotFoundError(err)) return null
       throw err
@@ -675,12 +811,25 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
       if (isNotFoundError(err)) return { version: 1, entries: {} }
       throw err
     }
-    try {
-      const obj = JSON.parse(raw)
-      if (obj && obj.entries && typeof obj.entries === 'object' && !Array.isArray(obj.entries)) {
-        return { version: 1, entries: obj.entries }
+    let obj = null
+    try { obj = JSON.parse(raw) } catch { obj = null }
+    if (obj && obj.entries && typeof obj.entries === 'object' && !Array.isArray(obj.entries)) {
+      // 逐条校验：entries[id] 为 null/数组/非法 id 时不能直接喂给
+      // getTextIndexStatus/searchTextIndex——e.ver / entries[id].failed 会
+      // 永久 TypeError。保留合法条目，非法条目丢弃并留档整份 meta
+      const entries = {}
+      let invalid = false
+      for (const [id, e] of Object.entries(obj.entries)) {
+        if (!DOC_ID_RE.test(id) || !e || typeof e !== 'object' || Array.isArray(e)) {
+          invalid = true
+          continue
+        }
+        entries[id] = e
       }
-    } catch { /* 按损坏处理 */ }
+      if (!invalid) return { version: 1, entries }
+      try { await fs.rename('textindex/index.json', await nextCorruptName('textindex/index.json')) } catch { /* 继续 */ }
+      return { version: 1, entries }
+    }
     // meta 损坏不值得挡门：索引退回「无」，渲染层按需重建。备份用顺延
     // 编号（全量审查 P3：与 nextCorruptName 同策略，二次损坏不覆盖上一份）
     try { await fs.rename('textindex/index.json', await nextCorruptName('textindex/index.json')) } catch { /* 继续 */ }
@@ -730,16 +879,21 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
       // 视全部条目 stale 走 pdf.js 全量重提取（第四轮审查：S1「I/O 故障
       // 上抛」纪律同源，读取故障上抛走「失败不缓存」的既有重试链）
       if (!(err instanceof SyntaxError)) throw err
-      try { await fs.rename('textindex.json', 'textindex.json.corrupt') } catch { /* 下次再试 */ }
+      // 顺延编号：第二次损坏不覆盖上一份可抢救索引（与 library.json 同策略）
+      try { await fs.rename('textindex.json', await nextCorruptName('textindex.json')) } catch { /* 下次再试 */ }
       return
     }
     // 写阶段（分片/元数据/改名）失败不隔离：几乎全是 I/O 故障，上抛等下次
-    // 重试；半写的分片由 readShardPages 的形状校验/缺失自愈兜底
+    // 重试；半写的分片由 readShardPages 的形状校验/缺失自愈兜底。
+    // 只补缺失：rename 失败后用户可能已重建索引，重试时绝不能拿旧
+    // textindex.json 覆盖新分片/meta（P3）
     for (const [id, e] of Object.entries(old || {})) {
       try { assertDocumentId(id) } catch { continue } // 非法键跳过（与桌面端同款防御）
       if (!e || !Array.isArray(e.pages)) continue
-      await writeShard(id, e)
-      textIndexMeta.entries[id] = { ver: Number(e.ver) || undefined, failed: !!e.failed, at: e.at }
+      if (!await fs.exists(`textindex/${id}.json`)) await writeShard(id, e)
+      if (!textIndexMeta.entries[id]) {
+        textIndexMeta.entries[id] = { ver: Number(e.ver) || undefined, failed: !!e.failed, at: e.at }
+      }
     }
     await saveTextIndexMeta()
     await fs.rename('textindex.json', 'textindex.json.migrated')
@@ -798,6 +952,7 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
     // 自愈路径（分片丢失清 meta 落盘）因此不能在循环内直接写——收集
     // 后回队执行，文件层安全由 per-path 写串行兜底
     const stale = []
+    const staleMeta = new Map() // id -> 检测到分片缺失时的 meta 对象（身份校验）
     const ids = Object.keys(textIndexMeta.entries).filter(id => live.has(id) && !textIndexMeta.entries[id].failed)
     for (let i = 0; i < ids.length; i++) {
       if (token !== undefined && token !== latestSearchToken) return {}
@@ -816,6 +971,7 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
       } else {
         // 分片丢失/损坏：清掉 meta 让渲染层重新提取，索引自愈
         stale.push(id)
+        staleMeta.set(id, textIndexMeta.entries[id])
       }
       if ((i & 15) === 15) {
         await new Promise(r => setTimeout(r, 0))
@@ -823,9 +979,19 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
       }
     }
     if (stale.length) {
-      mutate(() => {
-        for (const id of stale) delete textIndexMeta.entries[id]
-        return saveTextIndexMeta()
+      mutate(async () => {
+        let changed = false
+        for (const id of stale) {
+          // 搜索裸跑期间并发 setTextIndex 可能已写入新 meta/分片：身份不同
+          // 或分片已重新出现时绝不能删（否则新索引被作废重提取）
+          if (textIndexMeta.entries[id] !== staleMeta.get(id)) continue
+          if (await fs.exists(`textindex/${id}.json`)) continue
+          delete textIndexMeta.entries[id]
+          dropShardCache(id)
+          changed = true
+        }
+        if (changed) await saveTextIndexMeta()
+        return true
       }).catch(() => { /* 自愈失败：下次搜索再试（meta 未提交会回滚） */ })
     }
     return hits
@@ -851,8 +1017,10 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
 
   // 库内文件一律以「UUID + 固定扩展名」命名；清扫只认这个形状，其它文件
   // 一律不动（用户自己放进 files/ 的 rust-book.pdf 不是孤儿）。
-  // 无主副本只清不在册的；库为空时一律不清（同桌面端的不可逆风险取舍）
-  // 清扫正则上移共享层（口径与桌面端永远一致——清扫误删是最高危操作）
+  // 0.11.3 安全修：**PDF 副本不再自动清扫**——损坏恢复/还原旧
+  // library.json 后，files/ 下的旧副本不在 documents 里，自动删除会
+  // 永久丢掉用户唯一的 PDF；孤儿副本留给用户手动处理。封面可重建，
+  // 仍按严格 UUID 清扫；临时/暂存文件永远可清。
   const APP_FILE_RE = shared.APP_FILE_RE
   const APP_TMP_RE = shared.APP_TMP_RE
   // importVia 的暂存副本（带点前缀，用户文件不可能撞上该命名）：崩溃残留，
@@ -862,6 +1030,7 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
   async function sweepOrphans () {
     await fs.rm('library.json.tmp')
     await fs.rm('textindex/index.json.tmp')
+    await fs.rm('cleanup-queue.json.tmp')
     // 崩溃残留清扫补全（全量审查 P3）：侧车与封面的 tmp 同样可能残留——
     // covers/<id>.jpg.tmp（封面写）、annotations/links 的 .json.tmp、
     // notes 的 .md.tmp（各自写队列的原子写中间态）。逐目录枚举 + 严格
@@ -878,6 +1047,17 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
         if (test(e.name)) await fs.rm(`${dir}/${e.name}`)
       }
     }
+    // notes 的原子写残留实际在 notes/<id>/*.md.tmp 子目录，顶层扫描够不到
+    let noteDirs = []
+    try { noteDirs = await fs.readdir('notes') } catch { /* 目录尚未建立 */ }
+    for (const d of noteDirs) {
+      if (d.type !== 'directory') continue
+      let subs = []
+      try { subs = await fs.readdir(`notes/${d.name}`) } catch { continue }
+      for (const f of subs) {
+        if (f.name.endsWith('.md.tmp')) await fs.rm(`notes/${d.name}/${f.name}`)
+      }
+    }
     let staged = []
     try { staged = await fs.readdir('files') } catch { /* 目录尚未建立 */ }
     for (const e of staged) {
@@ -891,7 +1071,8 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, now = 
     if (!data.documents.length) return
     // 两侧统一小写比较（模式串带 /i，捕获名是原样大小写；与桌面端同规则）
     const ids = new Set(data.documents.map(d => d.id.toLowerCase()))
-    for (const sub of ['files', 'covers']) {
+    // 只清无主封面（可重建）；files/ 的孤儿 PDF 不自动删（见上方安全修）
+    for (const sub of ['covers']) {
       let entries
       try { entries = await fs.readdir(sub) } catch { continue }
       for (const e of entries) {

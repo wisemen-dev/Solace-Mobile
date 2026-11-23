@@ -8,7 +8,7 @@
 ```
 桌面端                                    平板端
 ─────────────────────────                ─────────────────────────
-渲染进程 src/renderer/          ──拷贝──▶  www/（原样 + 14 处补丁）
+渲染进程 src/renderer/          ──拷贝──▶  www/（原样 + 15 处补丁）
     │ window.solace.*                      │ window.solace.*
     │ (contextBridge)                      │ (esbuild bundle)
 preload.js                      ──替换──▶  bridge/boot.mjs
@@ -45,8 +45,12 @@ preload 暴露、平板端 bridge/boot.mjs 组装），渲染代码零感知平�
 
 - `library.json` 结构逐字段一致；写入仍是「临时文件 + 原子重命名」
 - 全部资料库变更共用异步事务队列，读取只暴露已提交状态；写库失败回滚内存，删书在提交成功后才清文件与可重建索引
+- 删书逻辑提交后、清文件前经 `beforeFileCleanup` 等待在途 notes/annotations/
+  links 写队列结算——已过 `isAlive` 仍在 await 的 rename 不会复活侧车/笔记
 - 存储适配器仅将明确的「文件不存在」当缺失；I/O/权限故障上抛，不能用空库/空墨迹覆盖现存数据。删除遇真故障返回失败，建目录只忽略「已存在」
-- 副本/封面按严格 UUID 命名；孤儿清扫只认 UUID 形状、库为空不清扫
+- 副本/封面按严格 UUID 命名；**PDF 副本不自动清扫**（损坏恢复/还原旧
+  library.json 后，未登记副本可能是唯一数据）；只清无主封面与 tmp/staging，
+  删除失败的文件进 `cleanup-queue.json` 启动重试
 - SHA-256（crypto.subtle ↔ Node crypto）与 UUID 两端同值 → 去重与文档
   关联跨端成立
 - 全文索引分片结构一致（textindex/index.json + <id>.json），桌面端 0.15.x
@@ -54,8 +58,9 @@ preload 暴露、平板端 bridge/boot.mjs 组装），渲染代码零感知平�
 - 笔记是普通 .md 文件，桌面端 Typora 与平板端内置编辑器编辑同一份文件
 - 手写标注是平板端专有：`annotations/<docId>.json` 随整库搬运，桌面端
   不识别即静默忽略；`notes/<docId>/` 只放 .md、`listNotes` 只认 .md，
-  两条路径永不相交（Typora 互通不变量零影响）。孤儿清扫只扫 `files/`、
-  `covers/`，不碰 `annotations/`、`links/`
+  两条路径永不相交（Typora 互通不变量零影响）。通用孤儿清扫不碰
+  `annotations/`、`links/`；只有显式删书且清理失败时，才经
+  `cleanup-queue.json` 按精确路径重试（含 `<id>.corrupt-*.json` 备份）
 - 摘录链接（0.5.0）同模式：记录仍是 `notes/` 下的普通 .md，锚点在
   `links/<docId>.json` 侧车——平板专有、随整库搬运、桌面端静默忽略。
   2026-11-13 起 excerpt 可选 `color`（标记色号 0..4，缺省 0=琥珀，旧数据
@@ -182,6 +187,9 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
   - 通知聚合：800ms（渲染层 onWatchEvent 逻辑零改动）
 - **watch-state.json**：uri → { size, mtime } 的已处理记录，与资料库同
   目录存放。删掉无副作用（重扫撞去重）。
+- **元数据缺失**：Provider 不提供 size/lastModified 时 Java 返回 -1；
+  `olib-watch` 跳过这类文件并每文件只提示一次（不把下载半截稿当稳定
+  文件，也不让完整文件被 0/0 状态表短路）。
 - **Java 插件**（android/.../SolaceNativePlugin.java）：文件 IO 走单线程
   执行器——插件方法默认主线程执行，枚举/读大文件必须让出；
   call.resolve 线程安全。

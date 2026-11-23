@@ -27,6 +27,9 @@ export function createWatch ({ lib, fs, getSettings, listFiles = listPdfs, copyF
   // 下载完切回」，30s 窗口既合并了频繁切换，又不会漏掉刚下完的书
   const RESCAN_THROTTLE_MS = 30000
   const failed = new Map() // uri -> mtime：导入失败的文件，未变化不重试
+  // Provider 不提供 size/mtime（Java 侧已用 -1 标记）：不能当稳定文件导入，
+  // 也不能写进状态表短路；每文件只提示一次，用户可手动导入
+  const warnedUnknown = new Set()
   let notifyQueue = []
   let notifyTimer = null
   let state = null // uri -> { size, mtime }，watch-state.json
@@ -118,10 +121,10 @@ export function createWatch ({ lib, fs, getSettings, listFiles = listPdfs, copyF
     let s = getSettings()
     if (!s.watchTreeUri || s.watchEnabled === false) { scanSeq++; return }
     if (scanning && !opts.force) { scheduleDelayedRescan(); return }
-    if (scanning) {
-      // force 也不与在途扫描并发（第四轮审查）：旧实现 force 直接放行，两轮
-      // 扫描互相 ++scanSeq 作废对方、正在导入的批次被掐断。等在途结算后再进
-      //（等待期间设置可能又变，重读一次）
+    // force 也不与在途扫描并发：多个 force 同时等同一轮结算后，先醒来的
+    // 一个会置 scanning，其余必须继续等——否则两个 force 同时进入互相
+    // ++scanSeq 作废对方。while 复查保证严格串行
+    while (scanning) {
       await scanningSettled
       s = getSettings()
       if (!s.watchTreeUri || s.watchEnabled === false) { scanSeq++; return }
@@ -135,8 +138,10 @@ export function createWatch ({ lib, fs, getSettings, listFiles = listPdfs, copyF
       const current = getSettings()
       return gen === scanSeq && current.watchEnabled !== false && current.watchTreeUri === s.watchTreeUri
     }
-    const st = await loadState()
     try {
+      // loadState 放进 try：rm/读异常时 finally 仍会复位 scanning，
+      // 否则 scanning 永久 true、扫描队列卡死
+      const st = await loadState()
       const files = await listFiles(s.watchTreeUri)
       if (!isCurrent()) return
       // 清理已离开目录的陈旧记录（文件被删/移走）：状态表不再无限增长
@@ -147,8 +152,25 @@ export function createWatch ({ lib, fs, getSettings, listFiles = listPdfs, copyF
       for (const k of [...failed.keys()]) {
         if (!seen.has(k)) failed.delete(k)
       }
+      // 元数据缺失（Provider 返回 null → Java -1）的文件不参与稳定判定/入库：
+      // size/mtime 恒为 0 时两次枚举永远「相同」，既会把半截稿当稳定文件，
+      // 也会让下载完成后的完整文件被状态表短路。只提示一次，留手动导入
+      const usable = []
+      const unknown = []
+      for (const f of files) {
+        if (Number.isFinite(f.size) && f.size > 0 && Number.isFinite(f.mtime) && f.mtime > 0) usable.push(f)
+        else unknown.push(f)
+      }
+      let freshUnknown = false
+      for (const f of unknown) {
+        if (warnedUnknown.has(f.uri)) continue
+        warnedUnknown.add(f.uri)
+        freshUnknown = true
+      }
+      for (const f of usable) warnedUnknown.delete(f.uri)
+      if (freshUnknown) reportError('监视目录有文件缺少大小/修改时间元数据，未自动入库（可手动导入）')
       // 候选：没处理过、或处理过后文件又变了（重新下载）
-      const candidates = files.filter(f => {
+      const candidates = usable.filter(f => {
         const seen = st[f.uri]
         if (!seen) return true
         return seen.size !== f.size || seen.mtime !== f.mtime

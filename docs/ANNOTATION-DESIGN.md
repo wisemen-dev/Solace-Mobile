@@ -27,7 +27,7 @@
 |---|---|---|---|
 | 1 | 数据形态 | 点坐标数组（矢量），JSON 落盘 | 缩放不失真是硬需求；Saber/Excalidraw 同构 |
 | 2 | 坐标系 | **scale=1 视口坐标**（PDF 用户单位，左上原点） | 渲染变换 = 乘一个系数；与 dpr、fitWidth、设备无关 |
-| 3 | 存储位置 | `SolaceLibrary/annotations/<docId>.json` | 与 `notes/` 平行；已验证两端孤儿清扫只扫 `files/`、`covers/`（library-core.mjs:690），新目录绝对安全 |
+| 3 | 存储位置 | `SolaceLibrary/annotations/<docId>.json` | 与 `notes/` 平行；通用孤儿清扫不碰 `annotations/`。只有显式删书且清理失败时，才经 `cleanup-queue.json` 按精确路径重试（0.11.3） |
 | 4 | 笔迹平滑 | perfect-freehand（npm，**MIT**）1.2.3 | Saber 用的是它的 Dart 移植版；JS 原版可直接进 WebView |
 | 5 | 渲染载体 | 双 canvas 叠层（静态已提交墨迹 + 活动笔画），不用 SVG | 与 pdf.js 现有 canvas 同一坐标系对齐；几百节点 SVG 在移动 WebView 合成开销反而更大 |
 | 6 | 许可合规 | 只读 Saber 源码理解思路，逐行实现 | Saber 是 GPL-3.0，本项目 MIT |
@@ -134,7 +134,7 @@ SolaceLibrary/
 
 ### 5.4 与两端运维的交互（已核实）
 
-- **平板端孤儿清扫**（library-core.mjs:673-698）：只碰 `files/`、`covers/` 与各处 `*.tmp`——`annotations/` 不在扫描范围，安全。
+- **平板端孤儿清扫**（library-core.mjs）：只碰无主封面、`*.tmp` 与 staging——PDF 副本与 `annotations/` 不在通用扫描范围；显式删书清理失败的文件进 `cleanup-queue.json`，启动时按精确路径重试，不会误扫其他书的墨迹。
 - **`npm run push:library -- --wipe`**：`rm -rf` 整个 SolaceLibrary，平板端墨迹会随之清掉。这是"整库替换"语义的正确行为（桌面端无墨迹），但要在脚本执行输出里加一行提示（「--wipe 会同时清掉平板端手写标注」），并写进本方案的运维注意。
 
 ## 6. 交互设计

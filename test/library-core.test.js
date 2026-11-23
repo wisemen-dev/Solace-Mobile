@@ -243,6 +243,21 @@ test('importVia：暂存管线——哈希与复制同源、去重删暂存、�
   assert.equal(left.length, 0, '启动清扫应清掉 .incoming- 残留')
 })
 
+test('importVia：0 字节文件拒绝入库（下载占位/空文件）', async () => {
+  const { fs, lib } = createHarness()
+  await lib.init()
+  const emptyHash = await realSha(new Uint8Array())
+  await assert.rejects(
+    () => lib.importVia({ fileName: '空.pdf' }, async (staging) => {
+      await fs.writeB64(staging, '')
+      return { size: 0, hash: emptyHash }
+    }),
+    /空|不完整/
+  )
+  const left = (await fs.readdir('files')).filter(e => APP_STAGING_NAME(e.name))
+  assert.equal(left.length, 0, '零字节失败也要清掉暂存')
+})
+
 function APP_STAGING_NAME (name) {
   return /^\.incoming-[0-9a-f-]{36}\.pdf$/i.test(name)
 }
@@ -349,6 +364,19 @@ test('文档条目缺 id：按损坏处理，files/ 副本不被清扫', async (
   assert.ok(await fs.exists(`files/${doc.id}.pdf`), '清扫被跳过，副本保留')
 })
 
+test('孤儿清扫不再自动删未登记 PDF；无主封面仍可清', async () => {
+  const { fs, lib } = createHarness()
+  await lib.init()
+  await lib.importFile({ fileName: 'A.pdf', bytes: PDF_A })
+  const stray = '00000000-0000-4000-8000-0000000000ff'
+  await fs.writeB64(`files/${stray}.pdf`, bytesToBase64(PDF_A))
+  await fs.writeB64(`covers/${stray}.jpg`, bytesToBase64(new Uint8Array([1])))
+  const restarted = createHarness({ fs }).lib
+  await restarted.init()
+  assert.ok(await fs.exists(`files/${stray}.pdf`), '未登记 PDF 必须保留（可能是唯一副本）')
+  assert.equal(await fs.exists(`covers/${stray}.jpg`), false, '无主封面可重建，仍清扫')
+})
+
 test('损坏备份重名自动编号：第二次损坏不覆盖上一份', async () => {
   const fs = createMemFs()
   const make = () => createLibrary({ fs, sha256: realSha, randomUUID: nextUuid, now: () => new Date('2026-09-26T10:00:00') })
@@ -439,6 +467,32 @@ test('封面：setCover 落盘、getCoverDataUrl 读回、非图片数据拒绝'
   await assert.rejects(() => lib.setCover(doc.id, 'not-a-dataurl'), /无效的封面/)
 })
 
+test('封面：PNG dataURL 存 .jpg 容器，读回 MIME 按内容嗅探为 image/png', async () => {
+  const { lib } = createHarness()
+  await lib.init()
+  const doc = await lib.importFile({ fileName: 'PNG封面.pdf', size: PDF_A.length, bytes: PDF_A })
+  // PNG 魔数 \x89PNG\r\n\x1a\n → base64 iVBORw0KGgo...
+  const pngB64 = bytesToBase64(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]))
+  await lib.setCover(doc.id, `data:image/png;base64,${pngB64}`)
+  assert.equal(await lib.getCoverDataUrl(doc.id), `data:image/png;base64,${pngB64}`)
+})
+
+test('setCover 落库失败：原本无封面的新文件立即清掉', async () => {
+  const { fs, lib } = createHarness()
+  await lib.init()
+  const doc = await lib.importFile({ fileName: '封面失败.pdf', size: PDF_A.length, bytes: PDF_A })
+  const write = fs.writeFileAtomicText
+  let fail = true
+  fs.writeFileAtomicText = async (p, text) => {
+    if (p === 'library.json' && fail) { fail = false; throw new Error('EIO') }
+    return write(p, text)
+  }
+  const b64 = bytesToBase64(new Uint8Array([1, 2, 3, 4]))
+  await assert.rejects(() => lib.setCover(doc.id, `data:image/jpeg;base64,${b64}`), /EIO/)
+  assert.equal(await fs.exists(`covers/${doc.id}.jpg`), false, '回滚后不得留下未登记封面')
+  assert.ok(!lib.getDocument(doc.id).hasCover)
+})
+
 test('全文索引：setTextIndex/searchTextIndex 命中首个页码；删书清 meta', async () => {
   const { lib } = createHarness()
   await lib.init()
@@ -455,6 +509,25 @@ test('全文索引：setTextIndex/searchTextIndex 命中首个页码；删书清
   assert.equal((await lib.searchTextIndex('Rust  '))[doc.id], 2)
   await lib.removeDoc(doc.id)
   assert.equal((await lib.getTextIndexStatus())[doc.id], undefined)
+})
+
+test('index.json 条目为 null：过滤留档，状态与搜索不抛 TypeError', async () => {
+  const { fs } = createHarness()
+  const first = createHarness({ fs }).lib
+  await first.init()
+  const doc = await first.importFile({ fileName: '索引条目.pdf', size: PDF_A.length, bytes: PDF_A })
+  const badId = '00000000-0000-4000-8000-000000000002'
+  await fs.writeFileAtomicText('textindex/index.json', JSON.stringify({
+    version: 1,
+    entries: { [doc.id]: { ver: 2, failed: false, at: 'x' }, [badId]: null }
+  }))
+  const lib = createHarness({ fs }).lib
+  await lib.init()
+  const status = await lib.getTextIndexStatus()
+  assert.deepEqual(Object.keys(status), [doc.id], '非法条目应被丢弃')
+  assert.equal(status[doc.id].ver, 2)
+  assert.ok(await fs.exists('textindex/index.json.corrupt'), '非法 meta 应留档')
+  await lib.searchTextIndex('anything') // 不得抛 TypeError
 })
 
 test('桌面端旧版单文件索引自动搬迁为分片', async () => {
@@ -489,6 +562,38 @@ test('旧版单文件索引搬迁：非法 id 键跳过，不写出库外路径'
   assert.equal(Object.keys(status).length, 1, '非法 id 键应被跳过')
   assert.ok(status[doc.id])
   assert.equal([...fs.files.keys()].some(k => k.includes('..')), false, '不得通过 id 写出库外路径')
+})
+
+test('旧索引搬迁 rename 失败后重试不覆盖已重建的新分片', async () => {
+  const { fs, lib } = createHarness()
+  await lib.init()
+  const doc = await lib.importFile({ fileName: '迁移失败.pdf', size: PDF_A.length, bytes: PDF_A })
+  await fs.writeText('textindex.json', JSON.stringify({ [doc.id]: { pages: ['老正文'], ver: 1 } }))
+  const origRename = fs.rename
+  let failOnce = true
+  fs.rename = async (from, to) => {
+    if (failOnce && from === 'textindex.json' && to === 'textindex.json.migrated') {
+      failOnce = false
+      throw new Error('EIO')
+    }
+    return origRename(from, to)
+  }
+  await assert.rejects(lib.getTextIndexStatus(), /EIO/)
+  // 模拟用户已重建索引（新分片 + 新 meta）
+  await fs.writeFileAtomicText(`textindex/${doc.id}.json`, JSON.stringify({
+    pages: ['新正文'], failed: false, ver: 2, at: 'x'
+  }))
+  await fs.writeFileAtomicText('textindex/index.json', JSON.stringify({
+    version: 1, entries: { [doc.id]: { ver: 2, failed: false, at: 'x' } }
+  }))
+  fs.rename = origRename
+  const lib2 = createLibrary({ fs, sha256: realSha, randomUUID: nextUuid, now: () => new Date() })
+  await lib2.init()
+  const st = await lib2.getTextIndexStatus()
+  assert.equal(st[doc.id].ver, 2, '旧 meta 不得覆盖新 meta')
+  const shard = JSON.parse(await fs.readFileText(`textindex/${doc.id}.json`))
+  assert.deepEqual(shard.pages, ['新正文'], '旧分片不得覆盖新分片')
+  assert.equal(shard.ver, 2)
 })
 
 test('旧索引搬迁：读取 I/O 故障上抛可重试，不得当损坏隔离（第四轮审查）', async () => {
@@ -533,6 +638,16 @@ test('孤儿清扫：崩溃残留的分片 .tmp 半截文件随 init 清掉（�
   const lib2 = createHarness({ fs }).lib
   await lib2.init()
   assert.equal(await fs.exists('textindex/00000000-0000-4000-8000-000000000099.json.tmp'), false)
+})
+
+test('孤儿清扫：notes/<id>/*.md.tmp 子目录残留随 init 清掉', async () => {
+  const { fs } = createHarness()
+  const notesDir = 'notes/00000000-0000-4000-8000-000000000001'
+  await fs.mkdirp(notesDir)
+  await fs.writeText(`${notesDir}/note.md.tmp`, 'half')
+  const lib = createHarness({ fs }).lib
+  await lib.init()
+  assert.equal(await fs.exists(`${notesDir}/note.md.tmp`), false)
 })
 
 /* ---- 设置白名单 ---- */
@@ -639,6 +754,57 @@ test('removeDocs：一次落库、批量清理文件并逐项回报', async () =
   assert.equal(libraryWrites, 1, '批量删必须只写一次 library.json')
   assert.equal(lib.hasDocument(a.id), false)
   assert.equal(lib.hasDocument(b.id), true)
+  assert.equal(await fs.exists(`files/${a.id}.pdf`), false)
+})
+
+test('删除残留进入持久队列，重启重试并清掉侧车/corrupt 备份', async () => {
+  const { fs, lib } = createHarness()
+  await lib.init()
+  const a = await lib.importFile({ fileName: 'A.pdf', bytes: PDF_A })
+  await fs.mkdirp('annotations')
+  await fs.mkdirp('links')
+  const sideAnno = `annotations/${a.id}.json`
+  const sideLink = `links/${a.id}.json`
+  const backup = `annotations/${a.id}.corrupt-1.json`
+  await fs.writeFileAtomicText(sideAnno, '{}')
+  await fs.writeFileAtomicText(sideLink, '{}')
+  await fs.writeFileAtomicText(backup, '{}')
+
+  const origRm = fs.rm
+  const failOnce = new Set([sideAnno, sideLink, backup])
+  fs.rm = async (p, opts) => {
+    if (failOnce.has(p)) { failOnce.delete(p); return false }
+    return origRm(p, opts)
+  }
+  const out = await lib.removeDoc(a.id, { keepNotes: false })
+  assert.ok(out.leftovers.includes(`${a.id}.json`), '侧车失败应如实进 leftovers')
+  assert.ok(await fs.exists('cleanup-queue.json'), '残留应持久化到清理队列')
+
+  fs.rm = origRm
+  const restarted = createHarness({ fs }).lib
+  await restarted.init()
+  assert.equal(await fs.exists(sideAnno), false, '重启应清掉注释侧车')
+  assert.equal(await fs.exists(sideLink), false, '重启应清掉链接侧车')
+  assert.equal(await fs.exists(backup), false, '重启应清掉 corrupt 备份')
+  assert.equal(await fs.exists('cleanup-queue.json'), false, '队列清空后应删除队列文件')
+})
+
+test('removeDoc 在文件清理前调用 beforeFileCleanup（迟到写收口）', async () => {
+  const fs = createMemFs()
+  let calls = 0
+  let aliveAtHook = null
+  const lib = createLibrary({
+    fs, sha256: realSha, randomUUID: nextUuid,
+    beforeFileCleanup: async (ids) => {
+      calls++
+      aliveAtHook = lib.hasDocument(ids[0])
+    }
+  })
+  await lib.init()
+  const a = await lib.importFile({ fileName: 'A.pdf', bytes: PDF_A })
+  await lib.removeDoc(a.id)
+  assert.equal(calls, 1, '删书应调用一次清理前钩子')
+  assert.equal(aliveAtHook, false, '钩子执行时逻辑删除必须已提交')
   assert.equal(await fs.exists(`files/${a.id}.pdf`), false)
 })
 

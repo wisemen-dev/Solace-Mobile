@@ -12,12 +12,13 @@ import { buildPageText, splitSentences, sentenceAt, normalizeText, offsetToItem,
 import { generateRecordMd, generateSummaryMd, parseRecordMd } from './link-md.mjs'
 import { jumpPage } from './page-jump.mjs'
 import { makeLru } from './lru-cache.mjs'
-import { groupRectsToBands } from './bands.mjs'
+import { groupRectsToBands, itemBandRects } from './bands.mjs'
 
 let host = null            // #previewBody（滚动容器，style.css 已 position:relative）
 let pdfCanvas = null
 let layer = null           // .ink-text-layer（懒建）
 let lastLayout = null      // 最近一次 layout detail（含 pageObj/viewport）
+let lastDocId = null       // 上一次 layout 的 docId（换书收口用）
 let buildSeq = 0
 // 每页 TextContent 数十 KB 级且无失效时机，LRU 封顶防长会话逐页翻多本书后
 // 只增不减（移动 WebView 内存压力 → OOM）
@@ -103,6 +104,8 @@ function applyLayout (d) {
   layer.style.top = pdfCanvas.offsetTop + 'px'
   layer.style.width = d.cssW + 'px'
   layer.style.height = d.cssH + 'px'
+  layer.style.transform = '' // 清掉沉浸过渡期间 follow 的临时缩放
+  layer.style.transformOrigin = '0 0'
   // span 的字号与定位是 calc(var(--scale-factor)*…)：必须给 CSS 尺度而非
   // 设备像素尺度（dpr=1 时两者相同，平板上差一倍、文字会大一圈且错位）
   layer.style.setProperty('--scale-factor', String(d.cssW / d.baseW))
@@ -123,6 +126,15 @@ function syncLayerToCanvas () {
   const cr = pdfCanvas.getBoundingClientRect()
   layer.style.left = (cr.left - hr.left + host.scrollLeft) + 'px'
   layer.style.top = (cr.top - hr.top + host.scrollTop) + 'px'
+  // 沉浸进出时 canvas 的 width/height 走 300ms 过渡，而文本层宽/字体比例
+  // 已跳到终值——只贴 left/top 会让摘录带右缘按终态比例绘制（真机可漂
+  // ~36px）。把整层按 canvas 当前/终态尺寸临时缩放，带与文字一起跟手；
+  // applyLayout 落地时清掉 transform
+  const baseW = layer.offsetWidth
+  if (baseW > 0 && cr.width > 0) {
+    const k = cr.width / baseW
+    layer.style.transform = Math.abs(k - 1) > 0.001 ? `scale(${k.toFixed(5)})` : ''
+  }
 }
 function followStep () {
   followRaf = 0
@@ -144,7 +156,7 @@ async function buildLayer (d) {
   // 拖选确认与进行中的拖选都是单页模态：翻页/换书即丢弃（§6.6）。dragSel
   // 不对账时旧页偏移会画进新页、抬手混出跨页选区（第四轮审查，同 ink 的
   // 翻页对账：拖选中另一手点底栏翻页钮或目录跳页都不经过本模块的指针链）
-  if (dragPending && String(dragPending.page) !== String(d.page)) {
+  if (dragPending && (dragPending.docId !== d.docId || String(dragPending.page) !== String(d.page))) {
     dragPending = null
     handleDrag = null
     if (dragBar) dragBar.hidden = true
@@ -178,8 +190,11 @@ async function buildLayer (d) {
   if (seq !== buildSeq) return
   // textDivs[i] 与 items[i] 一一对应（含 hasEOL 项；br 不在 textDivs 里）
   tl.textDivs.forEach((el, i) => { el.dataset.item = String(i) })
-  renderMarkers(d)
+  // 必须先显示再渲染标记：renderBands 用 getBoundingClientRect 量文本层，
+  // hidden（display:none）时拿到 0×0 会直接 return——首屏已有摘录时高亮带
+  // 整页不绘制（span 仍在、可点），要等下一次 layout 才突然出现
   layer.hidden = false
+  renderMarkers(d)
   // L10 降级：选词模式下遇到没有文字的页 → 提示并退出（无文字书不建层的
   // 懒建规则与选词强建冲突时：强建一次、发现无字即退）
   if (window.linkSelecting && !tl.textDivs.length) {
@@ -191,9 +206,18 @@ async function buildLayer (d) {
 window.addEventListener('solace-ink-layout', async (e) => {
   const d = e.detail
   if (!d || !d.docId || !d.pageObj) return
+  const docChanged = lastDocId != null && lastDocId !== d.docId
+  lastDocId = d.docId
   ensureLayer()
   lastLayout = d
   applyLayout(d)
+  // 换书（命令面板/其他不经 closePreview 的入口）：旧书的选集、追加目标、
+  // 待确认选区、选词模式必须先作废，否则会写进新书。closeSelection 的
+  // 重建交给本轮 buildLayer，避免重复建层
+  if (docChanged) {
+    pendingFlash = null
+    closeSelection(true, false)
+  }
   stopFollow() // 新布局已给权威位置，跟随循环退场（见 syncLayerToCanvas 注释）
   // catch 掉（全量审查 P3）：预览竞态关闭时 getTextContent 拒绝会成
   // unhandled rejection（纯噪音）；标记渲染失败下次翻页自然重试
@@ -207,6 +231,7 @@ window.addEventListener('solace-ink-close', () => {
   // 先断布局再收口：closeSelection 的重建分支（buildLayer）随之自然跳过
   pendingFlash = null
   lastLayout = null
+  lastDocId = null
   closeSelection(true)
   if (layer) { layer.textContent = ''; layer.hidden = true }
 })
@@ -310,14 +335,14 @@ function renderBands (groups) {
           range.setEnd(loc.e.node, loc.e.off)
           // pdf.js 文本项是「大字号 + transform 缩放」：Range 矩形的**高**按未缩放
           // 行盒计算（恒 ~39px 且不分字号），只有 X 是字符级可靠——X 取 Range、
-          // Y/高取元素视觉盒（getBoundingClientRect 已含 transform，真机实测）
+          // Y/高取元素视觉盒（getBoundingClientRect 已含 transform，真机实测）。
+          // 多行项由 itemBandRects 逐行分片，避免整盒并成跨行巨带
           const ir = el.getBoundingClientRect()
-          let x0 = Infinity; let x1 = -Infinity
-          for (const rr of range.getClientRects()) {
-            if (rr.width <= 0) continue
-            x0 = Math.min(x0, rr.x); x1 = Math.max(x1, rr.x + rr.width)
-          }
-          if (x1 > x0) rects.push({ x: x0 - layerRect.x, y: ir.y - layerRect.y, w: x1 - x0, h: ir.height })
+          const lineRects = typeof el.getClientRects === 'function' ? el.getClientRects() : null
+          rects.push(...itemBandRects(
+            [...range.getClientRects()], ir, lineRects ? lineRects.length : 1,
+            layerRect.x, layerRect.y
+          ))
         } catch { /* 端点落在非法节点边界：本项跳过，其余带照画 */ }
       }
     }
@@ -537,7 +562,13 @@ function trayUpdate () {
 }
 
 async function openSelection (opts = {}) {
+  // 已在选词：工具钮重复点按不应静默清空已选句集/追加目标；只有
+  // 「追加到记录」显式换目标时才允许重入
+  if (window.linkSelecting && !opts.appendTo) return
+  // 进选词先收表盘（表盘 z7 会压住选词托盘；两者不同时工作）
+  if (document.body.classList.contains('dial-open')) window.__dialClose?.()
   ensureDom(); ensureLayer(); ensureTray()
+  clearDragState() // 旧拖选/待确认小条/手柄不能带进新会话
   // §6.5：进选词自动收起目录/笔记面板（preview.js 的「点正文收面板」只覆盖
   // 正文点击，从顶栏按钮进选词不经过它；留着面板会压住选词区与点按）
   const toc = document.getElementById('tocPanel')
@@ -554,7 +585,7 @@ async function openSelection (opts = {}) {
   if (lastLayout) await buildLayer(lastLayout)
 }
 
-function closeSelection (clear) {
+function closeSelection (clear, rebuild = true) {
   if (clear) selections = []
   appendTarget = null // 会话结束（完成/取消/预览关闭/互斥退出）目标一并作废
   clearDragState() // 拖选/确认小条随模式退出一并清理（§6.6）
@@ -562,7 +593,7 @@ function closeSelection (clear) {
   document.body.classList.remove('link-selecting')
   if (tray) tray.hidden = true
   buildSeq++
-  if (lastLayout) buildLayer(lastLayout).catch(() => {})
+  if (rebuild && lastLayout) buildLayer(lastLayout).catch(() => {})
 }
 
 window.addEventListener('solace-link-cancel-request', () => { if (window.linkSelecting) closeSelection(true) })
@@ -760,7 +791,7 @@ function onLayerTap (e) {
   const hint = offsetToItem(entry.spans, r.start)
   // 整句预选（§6.6 修订）：与自由选区同一条确认链（小条 + 步进 + 手柄 +
   // 入选/取消），不再直接入集——选词模式下不存在「无确认入集」，误点可反悔
-  dragPending = { page: lastLayout.page, a: r.start, b: r.end, text, hint, color: pickColor }
+  dragPending = { docId: lastLayout.docId, page: lastLayout.page, a: r.start, b: r.end, text, hint, color: pickColor }
   ensureDragBar()
   ensureHandles()
   dragBar.hidden = false
@@ -1124,6 +1155,7 @@ bodyEl?.addEventListener('pointerup', (e) => {
     // 空/微选区（<2 字，拖回起点附近）静默丢弃，不出小条——「拖空即取消」
     if (!made || made.text.length < 2) { renderMarkers(lastLayout); return }
     dragPending = {
+      docId: lastLayout.docId,
       page: lastLayout.page,
       a: Math.min(sel.a, sel.b),
       b: Math.max(sel.a, sel.b),
@@ -1722,9 +1754,17 @@ function jumpToExcerpt (docId, file, k = 0) {
 // 点按监听绑在 #previewBody（静态 HTML，模块求值时已在）。文本层默认
 // pointer-events:none，选词模式下由 CSS 放开，事件冒泡到 body 层最稳
 document.getElementById('previewBody')?.addEventListener('pointerdown', (e) => {
-  layerDown = { id: e.pointerId, x: e.clientX, y: e.clientY, t: Date.now() }
+  // 单指仲裁：第二指落下不能覆盖起点（双指轻点/双指滚动收尾会误开
+  // 查看器或误生成整句预选）；超时兜底防 up 丢失后永久占位
+  if (layerDown) return
+  const down = { id: e.pointerId, x: e.clientX, y: e.clientY, t: Date.now() }
+  layerDown = down
+  setTimeout(() => { if (layerDown === down) layerDown = null }, 1000)
 }, { passive: true })
 document.getElementById('previewBody')?.addEventListener('pointercancel', (e) => {
+  if (layerDown && e.pointerId === layerDown.id) layerDown = null
+}, { passive: true })
+document.getElementById('previewBody')?.addEventListener('lostpointercapture', (e) => {
   if (layerDown && e.pointerId === layerDown.id) layerDown = null
 }, { passive: true })
 document.getElementById('previewBody')?.addEventListener('pointerup', onLayerTap)

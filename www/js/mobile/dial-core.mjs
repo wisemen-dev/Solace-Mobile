@@ -9,6 +9,25 @@ export function pageToDeg (page, total) {
   return 180 - ((page - 1) / (total - 1)) * 180
 }
 
+// 指针落点 → 极角。表盘是上半圆（平底 = 中心水平线）：
+// - 平底以下按左右半平面吸附到端点（左=180°/第1页，右=0°/末页）；
+//   中心附近留窄死区——旧实现直接 atan2 再 clamp，落到左下会得负角被钳成
+//   0°，「拖向起始页却反向跳到末页」（真机坐实）
+// - 中心死区（半径 < deadR）返回 null：atan2 奇点附近微移会扫过整圈
+// - 平底中心（|dx| < edgeDeadX）返回 null：左右半平面的 180°/0° 分界
+//   不连续，留死区避免从底部中央横穿时瞬间跳满全书
+// 调用方对 null 一律「不更新」，保持当前页/角度
+export function degAtPoint (cx, cy, x, y, deadR = 26, edgeDeadX = 18) {
+  const dx = x - cx
+  const dy = cy - y
+  if (dy < 0) {
+    if (Math.abs(dx) < edgeDeadX) return null
+    return dx < 0 ? 180 : 0
+  }
+  if (Math.hypot(dx, dy) < deadR) return null
+  return Math.max(0, Math.min(180, Math.atan2(dy, dx) * 180 / Math.PI))
+}
+
 // 极角 → 页码（角度与页码双向钳位取整）
 export function degToPage (deg, total) {
   if (total <= 1) return 1
@@ -28,6 +47,34 @@ export function tickSteps (total) {
   return total > 200 ? { micro: 5, mid: 10, major: 50 } : { micro: 2, mid: 10, major: 25 }
 }
 
+// 精调段内：落点角度 → 页码。把角度从段的两端角域
+// [pageToDeg(wa), pageToDeg(wb)] 线性映射回 [wa, wb] 再钳位取整。
+// 旧实现把整个 0–180° 拉伸到 [wa,wb]（180-deg 直接除以 180）——落指在
+// 段中部时会瞬间跳到段首附近（445 页书长按 137 落指即跳 115；0.11.0
+// 审查坐实），可视精调带也只对应其中约 20°。修法以段角域为分母。
+export function refinePageAt (deg, wa, wb, total) {
+  if (!Number.isFinite(deg) || !Number.isFinite(total) || total <= 0) return wa
+  if (wa === wb) return wa
+  const degA = pageToDeg(wa, total) // 段左界页的较大角
+  const degB = pageToDeg(wb, total) // 段右界页的较小角
+  const span = degA - degB
+  if (!(span > 0)) return wa
+  const p = wa + ((degA - deg) / span) * (wb - wa)
+  return Math.max(wa, Math.min(wb, Math.round(p)))
+}
+
+// 精调会话内：把落点角度钳到段的角域 [pageToDeg(wb), pageToDeg(wa)]。
+// 页码由 refinePageAt 钳位还不够——指针/读数弧/刻度点亮都以 needleDeg
+// 为准，手指滑出带外时若不钳，指针会跑到整盘另一侧（真机坐实：137 段
+// [100,150] 滑到 60° 时页码 150、指针却在 60°），带外刻度被误点亮。
+// 带内仍返回原角度，连续跟手与焦点渐隐不受影响。
+export function clampSegDeg (deg, wa, wb, total) {
+  if (!Number.isFinite(deg)) return deg
+  const degA = pageToDeg(wa, total)
+  const degB = pageToDeg(wb, total)
+  return Math.max(degB, Math.min(degA, deg))
+}
+
 // 第一层级大刻度段（第二层级的展开区间）：[k×major, k×major+major]（含
 // 两端、相邻段共享边界）——两边界页恰为大刻度线所在页，第二层级段界线
 // 与第一层级大刻度径向贯通对齐。注意不是 k×major+1 起段（那样左边界恒
@@ -43,9 +90,11 @@ export function majorSeg (page, total) {
 }
 
 // 基础刻度页集合：微刻度序列 ∪ 四等分页 ∪ 末页（升序去重）。
-// 四等分点通常不在微刻度步进序列上（445 页的 223/334 都不是 5 的倍数、
-// 160 页的 40/80/120 都不在 1+2k 奇数序列），必须显式并入——原型 v5.1
-// 坐实：只按步进循环时四等分标注从未渲染
+// · 四等分点必须显式并入（原型 v5.1 坐实）：445 页的 223/334 不是 5 的
+//   倍数、160 页的 40/80/120 不在 1+2k 奇数序列，只按步进循环会漏
+// · 主刻度倍数（50k/25k 的偶数倍）**不并入**——0.10.2 审查轮曾试并入
+//   （密集书主刻度从未渲染的预存缺陷 + 等角节奏），用户看过真机后拍板
+//   否决：「大刻度不要那么多，按原来的就行」。勿再自作主张加回
 export function tickPages (total) {
   const { micro } = tickSteps(total)
   const set = new Set()

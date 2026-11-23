@@ -21,20 +21,25 @@ const pending = new Map()
 // 时回复永不到来，无超时的进程会永久挂起（曾实际拖垮过 adb 会话）
 const send = (method, params = {}) => new Promise((resolve, reject) => {
   const id = ++seq
-  pending.set(id, resolve)
   const timer = setTimeout(() => {
     if (pending.has(id)) {
       pending.delete(id)
       reject(new Error(`CDP 超时（20s 无回复）：${method}——设备可能已断连`))
     }
   }, 20_000)
-  const wrapped = pending.get(id)
-  pending.set(id, (v) => { clearTimeout(timer); wrapped(v) })
+  pending.set(id, { resolve, reject, timer })
   ws.send(JSON.stringify({ id, method, params }))
 })
 ws.onmessage = ev => {
   const msg = JSON.parse(ev.data)
-  if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg.result); pending.delete(msg.id) }
+  const p = pending.get(msg.id)
+  if (!p) return
+  pending.delete(msg.id)
+  clearTimeout(p.timer)
+  // 协议级错误必须 reject：旧实现把 msg.result（undefined）当成功，后续
+  // 解引用抛 TypeError，错误信息丢失；求值异常也一并按失败退出
+  if (msg.error) p.reject(new Error(`CDP 错误：${msg.error.message || JSON.stringify(msg.error)}`))
+  else p.resolve(msg.result)
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
@@ -48,6 +53,10 @@ try {
       await send('Input.dispatchTouchEvent', { type: c.t === 'start' ? 'touchStart' : c.t === 'move' ? 'touchMove' : 'touchEnd', touchPoints: (c.t === 'end') ? [] : [{ x: c.x, y: c.y }] })
     } else if (c.t === 'eval') {
       const r = await send('Runtime.evaluate', { expression: `(async () => (${c.expr}))()`, awaitPromise: true, returnByValue: true })
+      if (r?.exceptionDetails) {
+        throw new Error('求值异常：' + (r.exceptionDetails.exception?.description ||
+          JSON.stringify(r.exceptionDetails).slice(0, 2000)))
+      }
       if (c.save) saved[c.save] = r.result?.value
       else console.log(JSON.stringify(r.result?.value ?? r, null, 1))
     }

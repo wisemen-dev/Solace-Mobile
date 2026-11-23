@@ -198,8 +198,10 @@ public class SolaceNativePlugin extends Plugin {
         return res;
     }
 
-    // 递归深度上限：下载目录通常是浅的，防环形引用/异常深目录拖死扫描
-    private static final int MAX_DEPTH = 6;
+    // 递归深度上限：下载目录通常是浅的，防环形引用/异常深目录拖死扫描。
+    // 12 层覆盖「下载器/作者/系列」这类常见嵌套；超过仍静默跳过（有上限
+    // 才能防环，Provider 不保证成树）
+    private static final int MAX_DEPTH = 12;
 
     private void walkTree(Uri tree, String docId, JSArray out, int depth) throws Exception {
         if (depth > MAX_DEPTH) return;
@@ -216,8 +218,10 @@ public class SolaceNativePlugin extends Plugin {
                 String id = c.getString(0);
                 String name = c.getString(1);
                 String mime = c.getString(2);
-                long size = c.getLong(3);
-                long mtime = c.getLong(4);
+                // Provider 不提供元数据时 getLong(null) 得 0，会让「两次枚举相同」
+                // 被误判为稳定；用 -1 显式表示未知，交给 JS 跳过/提示
+                long size = c.isNull(3) ? -1 : c.getLong(3);
+                long mtime = c.isNull(4) ? -1 : c.getLong(4);
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                     try {
                         walkTree(tree, id, out, depth + 1);
@@ -245,9 +249,12 @@ public class SolaceNativePlugin extends Plugin {
     public void pickPdfs(PluginCall call) {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        // 只留 application/pdf：加 octet-stream 会让选择器显示出各种二进制
-        // 文件，选择体验混乱（导入侧另有文件名防线）
+        // 只留 application/pdf 会让 MIME 标注不规范的 provider（下载器/部分
+// 文件管理器常把 PDF 报成 application/octet-stream）的书籍在选择器里
+// 不可见；EXTRA_MIME_TYPES 两种都放行。导入侧有 .pdf 文件名防线，
+// octet-stream 里的非 PDF 会被明确拒绝，不会入库
         intent.setType("application/pdf");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/pdf", "application/octet-stream"});
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         startActivityForResult(call, intent, "pickPdfsResult");
     }

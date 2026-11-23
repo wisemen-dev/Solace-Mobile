@@ -36,6 +36,7 @@
   var ExceptionCode, CapacitorException, getPlatformId, createCapacitor, initCapacitorGlobal, Capacitor, registerPlugin, WebPlugin, encode, decode, CapacitorCookiesPluginWeb, CapacitorCookies, readBlobAsBase64, normalizeHttpHeaders, buildUrlParams, buildRequestInit, CapacitorHttpPluginWeb, CapacitorHttp;
   var init_dist = __esm({
     "node_modules/@capacitor/core/dist/index.js"() {
+      /*! Capacitor: https://capacitorjs.com/ - MIT License */
       (function(ExceptionCode2) {
         ExceptionCode2["Unimplemented"] = "UNIMPLEMENTED";
         ExceptionCode2["Unavailable"] = "UNAVAILABLE";
@@ -1525,12 +1526,13 @@
 
   // bridge/library-core.mjs
   var import_library_shared = __toESM(require_library_shared(), 1);
-  function createLibrary({ fs: fs2, sha256, randomUUID: randomUUID2, hashStorageFile, now = () => /* @__PURE__ */ new Date() }) {
+  function createLibrary({ fs: fs2, sha256, randomUUID: randomUUID2, hashStorageFile, beforeFileCleanup, now = () => /* @__PURE__ */ new Date() }) {
     let data = null;
     let committedData = null;
     let startupNotice = null;
     let textIndexMeta = { version: 1, entries: {} };
     let legacyMigration = null;
+    let cleanupQueue = [];
     let docsById = /* @__PURE__ */ new Map();
     function rebuildDocIndex() {
       docsById = /* @__PURE__ */ new Map();
@@ -1576,6 +1578,12 @@
 \u539F\u6587\u4EF6\u4FDD\u7559\u4E3A\u8D44\u6599\u5E93\u5185 ${backup}\uFF0C\u5E93\u5185 PDF \u526F\u672C\u4E0E\u5168\u6587\u7D22\u5F15\u672A\u5220\u9664\uFF0C\u53EF\u624B\u52A8\u53D6\u56DE\u6216\u91CD\u65B0\u5BFC\u5165\u3002`;
         await loadRoot({ sweep: false });
       }
+      try {
+        cleanupQueue = await readCleanupQueue();
+      } catch {
+        cleanupQueue = [];
+      }
+      await retryCleanupQueue();
       committedData = structuredClone(data);
     }
     async function loadRoot(opts = {}) {
@@ -1648,6 +1656,87 @@
       if (typeof id !== "string" || !DOC_ID_RE.test(id)) throw new Error("\u975E\u6CD5\u6587\u6863\u6807\u8BC6");
       return id;
     }
+    const CUUID = DOC_ID_RE.source.slice(1, -1);
+    const CLEANUP_PATH_RE = new RegExp(
+      `^(?:files/${CUUID}\\.pdf|covers/${CUUID}\\.jpg|textindex/${CUUID}\\.json|annotations/${CUUID}(?:\\.corrupt-\\d+)?\\.json|links/${CUUID}(?:\\.corrupt-\\d+)?\\.json|notes/${CUUID})$`,
+      "i"
+    );
+    function normalizeCleanupQueue(arr) {
+      if (!Array.isArray(arr)) return null;
+      const out = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const e of arr) {
+        if (!e || typeof e.path !== "string" || !CLEANUP_PATH_RE.test(e.path)) continue;
+        if (seen.has(e.path)) continue;
+        seen.add(e.path);
+        out.push({ path: e.path, recursive: e.path.startsWith("notes/") });
+      }
+      return out;
+    }
+    async function readCleanupQueue() {
+      let raw;
+      try {
+        raw = await fs2.readFileText("cleanup-queue.json");
+      } catch (err) {
+        if (isNotFoundError(err)) return [];
+        throw err;
+      }
+      let arr = null;
+      try {
+        arr = normalizeCleanupQueue(JSON.parse(raw));
+      } catch {
+        arr = null;
+      }
+      if (arr) return arr;
+      try {
+        await fs2.rename("cleanup-queue.json", await nextCorruptName("cleanup-queue.json"));
+      } catch {
+      }
+      return [];
+    }
+    async function saveCleanupQueue() {
+      if (!cleanupQueue.length) {
+        if (await fs2.exists("cleanup-queue.json")) {
+          if (!await fs2.rm("cleanup-queue.json")) throw new Error("\u6E05\u7406\u961F\u5217\u5220\u9664\u5931\u8D25");
+        }
+        return;
+      }
+      await fs2.writeFileAtomicText("cleanup-queue.json", JSON.stringify(cleanupQueue));
+    }
+    async function enqueueCleanup(entries) {
+      if (!Array.isArray(entries) || !entries.length) return;
+      const seen = new Set(cleanupQueue.map((e) => e.path));
+      let added = false;
+      for (const e of entries) {
+        if (!e || !CLEANUP_PATH_RE.test(e.path) || seen.has(e.path)) continue;
+        cleanupQueue.push({ path: e.path, recursive: e.path.startsWith("notes/") });
+        seen.add(e.path);
+        added = true;
+      }
+      if (added) await saveCleanupQueue();
+    }
+    async function retryCleanupQueue() {
+      if (!cleanupQueue.length) return;
+      const remaining = [];
+      let changed = false;
+      for (const e of cleanupQueue) {
+        let ok = false;
+        try {
+          ok = await fs2.rm(e.path, { recursive: e.recursive });
+        } catch {
+          ok = false;
+        }
+        if (ok) changed = true;
+        else remaining.push(e);
+      }
+      cleanupQueue = remaining;
+      if (changed) {
+        try {
+          await saveCleanupQueue();
+        } catch {
+        }
+      }
+    }
     function assertLibraryShape(obj = data) {
       if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("\u4E0D\u662F\u5BF9\u8C61");
       for (const key of ["documents", "categories", "tags"]) {
@@ -1714,7 +1803,7 @@
       if (!name.toLowerCase().endsWith(".pdf")) throw new Error("\u4EC5\u652F\u6301 PDF \u6587\u4EF6");
       const size = Math.floor(Number(meta.size));
       const hash = String(meta.hash || "");
-      if (!Number.isFinite(size) || size < 0) throw new Error("\u65E0\u6548\u7684\u6587\u4EF6\u5927\u5C0F");
+      if (!Number.isFinite(size) || size <= 0) throw new Error("\u6587\u4EF6\u5185\u5BB9\u4E3A\u7A7A\u6216\u8BFB\u53D6\u5931\u8D25\uFF0C\u672A\u5BFC\u5165");
       if (!hash) throw new Error("\u7F3A\u5C11\u5185\u5BB9\u54C8\u5E0C");
       const dup = await findDuplicateAndBackfill(hash, size);
       if (dup) {
@@ -1791,7 +1880,7 @@
         }
         const size = Math.floor(Number(info.size));
         const hash = String(info.hash || "");
-        if (!Number.isFinite(size) || size < 0 || !hash) throw new Error("\u5BFC\u5165\u7ED3\u679C\u4E0D\u5B8C\u6574");
+        if (!Number.isFinite(size) || size <= 0 || !hash) throw new Error("\u6587\u4EF6\u5185\u5BB9\u4E3A\u7A7A\u6216\u8BFB\u53D6\u5931\u8D25\uFF0C\u672A\u5BFC\u5165");
         const dup = await findDuplicateAndBackfill(hash, size);
         if (dup) {
           const err = new Error(`\u4E0E\u5DF2\u5165\u5E93\u7684\u300A${dup.title}\u300B\u5185\u5BB9\u76F8\u540C`);
@@ -1869,9 +1958,27 @@
     }
     async function cleanupRemovedDoc(doc, opts) {
       const leftovers = [];
+      const cleanupPaths = [];
       const base = (p) => p.split("/").pop();
+      const fail = (p, recursive = false) => {
+        leftovers.push(base(p));
+        cleanupPaths.push({ path: p, recursive });
+      };
       for (const p of [`files/${doc.id}.pdf`, `covers/${doc.id}.jpg`, `textindex/${doc.id}.json`, `annotations/${doc.id}.json`, `links/${doc.id}.json`]) {
-        if (!await fs2.rm(p)) leftovers.push(base(p));
+        if (!await fs2.rm(p)) fail(p);
+      }
+      for (const dir of ["annotations", "links"]) {
+        let entries = [];
+        try {
+          entries = await fs2.readdir(dir);
+        } catch {
+        }
+        const re = new RegExp(`^${doc.id}\\.corrupt-\\d+\\.json$`, "i");
+        for (const e of entries) {
+          if (!re.test(e.name)) continue;
+          const p = `${dir}/${e.name}`;
+          if (!await fs2.rm(p)) fail(p);
+        }
       }
       let notesKeptTo = null;
       let notesPurged = false;
@@ -1880,7 +1987,8 @@
       try {
         hasNotes = await fs2.exists(notesDir);
       } catch {
-        leftovers.push(base(notesDir));
+        if (opts.keepNotes) leftovers.push(base(notesDir));
+        else fail(notesDir, true);
       }
       if (opts.keepNotes && hasNotes) {
         const safe = String(doc.title || "").replace(/[\\/:*?"<>|]/g, "_").trim().slice(0, 40).replace(/[\s.]+$/, "").trim() || "\u672A\u547D\u540D";
@@ -1898,9 +2006,9 @@
         }
       } else if (hasNotes) {
         if (await fs2.rm(notesDir, { recursive: true })) notesPurged = true;
-        else leftovers.push(base(notesDir));
+        else fail(notesDir, true);
       }
-      return { id: doc.id, title: doc.title, leftovers, notesKeptTo, notesPurged };
+      return { id: doc.id, title: doc.title, leftovers, cleanupPaths, notesKeptTo, notesPurged };
     }
     async function removeDocsLocked(docs, opts = {}) {
       if (!docs.length) return [];
@@ -1924,11 +2032,25 @@
           metaFailed = true;
         }
       }
+      if (beforeFileCleanup) {
+        try {
+          await beforeFileCleanup(docs.map((d) => d.id));
+        } catch {
+        }
+      }
       const results = [];
+      const cleanupPaths = [];
       for (const doc of docs) {
         const r = await cleanupRemovedDoc(doc, opts);
+        if (r.cleanupPaths) cleanupPaths.push(...r.cleanupPaths);
         if (metaFailed && results.length === 0) r.leftovers.push("textindex/index.json");
         results.push(r);
+      }
+      if (cleanupPaths.length) {
+        try {
+          await enqueueCleanup(cleanupPaths);
+        } catch {
+        }
       }
       return results;
     }
@@ -2000,18 +2122,26 @@
       return structuredClone(doc);
     }
     async function setCover(id, dataUrl) {
-      findDoc(id);
+      const doc = findDoc(id);
+      const hadCover = doc.hasCover === true;
       const m = /^data:image\/(png|jpeg);base64,(.+)$/.exec(String(dataUrl || ""));
       if (!m) throw new Error("\u65E0\u6548\u7684\u5C01\u9762\u6570\u636E");
       await fs2.writeFileAtomicB64(`covers/${id}.jpg`, m[2]);
-      findDoc(id).hasCover = true;
-      await save();
+      doc.hasCover = true;
+      try {
+        await save();
+      } catch (err) {
+        if (!hadCover) await fs2.rm(`covers/${id}.jpg`);
+        throw err;
+      }
       return true;
     }
     async function getCoverDataUrl(id) {
       findDoc(id);
       try {
-        return `data:image/jpeg;base64,${await fs2.readFileB64(`covers/${id}.jpg`)}`;
+        const b64 = await fs2.readFileB64(`covers/${id}.jpg`);
+        const mime = b64.startsWith("iVBORw0KGgo") ? "image/png" : "image/jpeg";
+        return `data:${mime};base64,${b64}`;
       } catch (err) {
         if (isNotFoundError(err)) return null;
         throw err;
@@ -2061,12 +2191,28 @@
         if (isNotFoundError(err)) return { version: 1, entries: {} };
         throw err;
       }
+      let obj = null;
       try {
-        const obj = JSON.parse(raw);
-        if (obj && obj.entries && typeof obj.entries === "object" && !Array.isArray(obj.entries)) {
-          return { version: 1, entries: obj.entries };
-        }
+        obj = JSON.parse(raw);
       } catch {
+        obj = null;
+      }
+      if (obj && obj.entries && typeof obj.entries === "object" && !Array.isArray(obj.entries)) {
+        const entries = {};
+        let invalid = false;
+        for (const [id, e] of Object.entries(obj.entries)) {
+          if (!DOC_ID_RE.test(id) || !e || typeof e !== "object" || Array.isArray(e)) {
+            invalid = true;
+            continue;
+          }
+          entries[id] = e;
+        }
+        if (!invalid) return { version: 1, entries };
+        try {
+          await fs2.rename("textindex/index.json", await nextCorruptName("textindex/index.json"));
+        } catch {
+        }
+        return { version: 1, entries };
       }
       try {
         await fs2.rename("textindex/index.json", await nextCorruptName("textindex/index.json"));
@@ -2106,7 +2252,7 @@
       } catch (err) {
         if (!(err instanceof SyntaxError)) throw err;
         try {
-          await fs2.rename("textindex.json", "textindex.json.corrupt");
+          await fs2.rename("textindex.json", await nextCorruptName("textindex.json"));
         } catch {
         }
         return;
@@ -2118,8 +2264,10 @@
           continue;
         }
         if (!e || !Array.isArray(e.pages)) continue;
-        await writeShard(id, e);
-        textIndexMeta.entries[id] = { ver: Number(e.ver) || void 0, failed: !!e.failed, at: e.at };
+        if (!await fs2.exists(`textindex/${id}.json`)) await writeShard(id, e);
+        if (!textIndexMeta.entries[id]) {
+          textIndexMeta.entries[id] = { ver: Number(e.ver) || void 0, failed: !!e.failed, at: e.at };
+        }
       }
       await saveTextIndexMeta();
       await fs2.rename("textindex.json", "textindex.json.migrated");
@@ -2164,6 +2312,7 @@
       const live = new Set(data.documents.map((d) => d.id));
       const hits = {};
       const stale = [];
+      const staleMeta = /* @__PURE__ */ new Map();
       const ids = Object.keys(textIndexMeta.entries).filter((id) => live.has(id) && !textIndexMeta.entries[id].failed);
       for (let i = 0; i < ids.length; i++) {
         if (token !== void 0 && token !== latestSearchToken) return {};
@@ -2184,6 +2333,7 @@
           }
         } else {
           stale.push(id);
+          staleMeta.set(id, textIndexMeta.entries[id]);
         }
         if ((i & 15) === 15) {
           await new Promise((r) => setTimeout(r, 0));
@@ -2191,9 +2341,17 @@
         }
       }
       if (stale.length) {
-        mutate(() => {
-          for (const id of stale) delete textIndexMeta.entries[id];
-          return saveTextIndexMeta();
+        mutate(async () => {
+          let changed = false;
+          for (const id of stale) {
+            if (textIndexMeta.entries[id] !== staleMeta.get(id)) continue;
+            if (await fs2.exists(`textindex/${id}.json`)) continue;
+            delete textIndexMeta.entries[id];
+            dropShardCache(id);
+            changed = true;
+          }
+          if (changed) await saveTextIndexMeta();
+          return true;
         }).catch(() => {
         });
       }
@@ -2220,6 +2378,7 @@
     async function sweepOrphans() {
       await fs2.rm("library.json.tmp");
       await fs2.rm("textindex/index.json.tmp");
+      await fs2.rm("cleanup-queue.json.tmp");
       for (const [dir, test] of [
         ["covers", (n) => n.endsWith(".jpg.tmp")],
         ["annotations", (n) => n.endsWith(".json.tmp")],
@@ -2234,6 +2393,23 @@
         }
         for (const e of entries) {
           if (test(e.name)) await fs2.rm(`${dir}/${e.name}`);
+        }
+      }
+      let noteDirs = [];
+      try {
+        noteDirs = await fs2.readdir("notes");
+      } catch {
+      }
+      for (const d of noteDirs) {
+        if (d.type !== "directory") continue;
+        let subs = [];
+        try {
+          subs = await fs2.readdir(`notes/${d.name}`);
+        } catch {
+          continue;
+        }
+        for (const f2 of subs) {
+          if (f2.name.endsWith(".md.tmp")) await fs2.rm(`notes/${d.name}/${f2.name}`);
         }
       }
       let staged = [];
@@ -2254,7 +2430,7 @@
       }
       if (!data.documents.length) return;
       const ids = new Set(data.documents.map((d) => d.id.toLowerCase()));
-      for (const sub of ["files", "covers"]) {
+      for (const sub of ["covers"]) {
         let entries;
         try {
           entries = await fs2.readdir(sub);
@@ -2417,11 +2593,13 @@
     function docDir(docId) {
       return `notes/${checkDocId(docId)}`;
     }
+    function noteNameOk(name) {
+      const s2 = String(name || "");
+      return !!s2 && s2.length <= 120 && s2 === s2.trim() && !/[\\/:*?"<>|]/.test(s2) && !s2.startsWith(".") && /\.md$/i.test(s2);
+    }
     function notePath(docId, file) {
       const name = String(file || "");
-      if (!name || name !== name.trim() || /[\\/:*?"<>|]/.test(name) || name.startsWith(".")) {
-        throw new Error("\u975E\u6CD5\u7B14\u8BB0\u6587\u4EF6\u540D");
-      }
+      if (!noteNameOk(name)) throw new Error("\u975E\u6CD5\u7B14\u8BB0\u6587\u4EF6\u540D");
       return `${docDir(docId)}/${name}`;
     }
     async function list(docId) {
@@ -2435,7 +2613,7 @@
       }
       const notes2 = [];
       for (const ent of entries) {
-        if (ent.type === "directory" || !ent.name.toLowerCase().endsWith(".md")) continue;
+        if (ent.type === "directory" || !noteNameOk(ent.name)) continue;
         let mtime = Number.isFinite(ent.mtime) ? ent.mtime : null;
         let ctime = Number.isFinite(ent.ctime) ? ent.ctime : null;
         let size = Number.isFinite(ent.size) ? ent.size : 0;
@@ -2491,21 +2669,25 @@
       if (!await fs2.exists(p)) throw new Error("\u7B14\u8BB0\u6587\u4EF6\u4E0D\u5B58\u5728");
       return fs2.readFileText(p);
     }
-    async function write(docId, file, text) {
-      if (isAlive && !isAlive(docId)) return false;
-      const p = notePath(docId, file);
-      if (!await fs2.exists(p)) throw new Error("\u7B14\u8BB0\u6587\u4EF6\u4E0D\u5B58\u5728");
-      await fs2.writeFileAtomicText(p, String(text ?? ""));
-      return true;
+    function write(docId, file, text) {
+      return createQ.run(async () => {
+        if (isAlive && !isAlive(docId)) return false;
+        const p = notePath(docId, file);
+        if (!await fs2.exists(p)) throw new Error("\u7B14\u8BB0\u6587\u4EF6\u4E0D\u5B58\u5728");
+        await fs2.writeFileAtomicText(p, String(text ?? ""));
+        return true;
+      });
     }
-    async function trash(docId, file) {
-      const p = notePath(docId, file);
-      if (await fs2.exists(p)) {
-        if (!await fs2.rm(p)) throw new Error("\u5220\u9664\u5931\u8D25\uFF08\u6587\u4EF6\u53EF\u80FD\u88AB\u5360\u7528\uFF09");
-      }
-      return true;
+    function trash(docId, file) {
+      return createQ.run(async () => {
+        const p = notePath(docId, file);
+        if (await fs2.exists(p)) {
+          if (!await fs2.rm(p)) throw new Error("\u5220\u9664\u5931\u8D25\uFF08\u6587\u4EF6\u53EF\u80FD\u88AB\u5360\u7528\uFF09");
+        }
+        return true;
+      });
     }
-    return { list, create, read, write, trash };
+    return { list, create, read, write, trash, settled: () => createQ.settled() };
   }
 
   // bridge/sidecar-json.mjs
@@ -2516,7 +2698,8 @@
       const data = JSON.parse(raw);
       validate(data);
       return data;
-    } catch {
+    } catch (err) {
+      if (err && err.futureVersion) throw err;
       let n = 1;
       while (await fs2.exists(`${dir}/${docId}.corrupt-${n}.json`)) n++;
       const archive = `${dir}/${docId}.corrupt-${n}.json`;
@@ -2546,7 +2729,14 @@
     }
     function validate(data) {
       if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("\u975E\u6CD5\u6807\u6CE8\u6570\u636E");
-      if (data.version !== 1) throw new Error("\u4E0D\u652F\u6301\u7684\u6807\u6CE8\u6570\u636E\u7248\u672C");
+      if (data.version !== 1) {
+        const err = new Error("\u4E0D\u652F\u6301\u7684\u6807\u6CE8\u6570\u636E\u7248\u672C");
+        if (Number.isInteger(data.version) && data.version > 1) {
+          err.futureVersion = true;
+          err.message = `\u6807\u6CE8\u6570\u636E\u7248\u672C ${data.version} \u9AD8\u4E8E\u672C\u5E94\u7528\u652F\u6301\uFF081\uFF09\uFF0C\u5DF2\u505C\u6B62\u8BFB\u5199\u4EE5\u4FDD\u62A4\u6570\u636E`;
+        }
+        throw err;
+      }
       if (!data.pages || typeof data.pages !== "object" || Array.isArray(data.pages)) throw new Error("\u975E\u6CD5\u6807\u6CE8\u9875\u8868");
       for (const key of Object.keys(data.pages)) {
         if (!/^\d{1,5}$/.test(key) || Number(key) < 1) throw new Error("\u975E\u6CD5\u9875\u7801\u952E");
@@ -2566,9 +2756,8 @@
     }
     const writeQ = createSerialQueue();
     const emptyData = () => ({ version: 1, pages: {} });
-    async function read(docId) {
-      await writeQ.settled();
-      return readSidecarJson({
+    function read(docId) {
+      return writeQ.run(() => readSidecarJson({
         fs: fs2,
         path: docFile(docId),
         dir: "annotations",
@@ -2576,7 +2765,7 @@
         label: "\u624B\u5199\u6807\u6CE8",
         empty: emptyData,
         validate
-      });
+      }));
     }
     async function write(docId, data) {
       validate(data);
@@ -2600,7 +2789,7 @@
       await fs2.writeFileAtomicText(p, JSON.stringify({ version: 1, pages }));
       return true;
     }
-    return { read, write };
+    return { read, write, settled: () => writeQ.settled() };
   }
 
   // bridge/links-core.mjs
@@ -2643,7 +2832,14 @@
     }
     function validate(data) {
       if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("\u975E\u6CD5\u94FE\u63A5\u6570\u636E");
-      if (data.version !== 1 && data.version !== 2) throw new Error("\u4E0D\u652F\u6301\u7684\u94FE\u63A5\u6570\u636E\u7248\u672C");
+      if (data.version !== 1 && data.version !== 2) {
+        const err = new Error("\u4E0D\u652F\u6301\u7684\u94FE\u63A5\u6570\u636E\u7248\u672C");
+        if (Number.isInteger(data.version) && data.version > 2) {
+          err.futureVersion = true;
+          err.message = `\u94FE\u63A5\u6570\u636E\u7248\u672C ${data.version} \u9AD8\u4E8E\u672C\u5E94\u7528\u652F\u6301\uFF082\uFF09\uFF0C\u5DF2\u505C\u6B62\u8BFB\u5199\u4EE5\u4FDD\u62A4\u6570\u636E`;
+        }
+        throw err;
+      }
       if (!data.records || typeof data.records !== "object" || Array.isArray(data.records)) throw new Error("\u975E\u6CD5\u8BB0\u5F55\u8868");
       for (const [file, entry] of Object.entries(data.records)) validateEntry(file, entry);
     }
@@ -2660,9 +2856,8 @@
       });
     }
     const writeQ = createSerialQueue();
-    async function read(docId) {
-      await writeQ.settled();
-      return loadValidated(docId);
+    function read(docId) {
+      return writeQ.run(() => loadValidated(docId));
     }
     const resolveValidFiles = async (v) => typeof v === "function" ? new Set(await v()) : v;
     function pruneOrphans(docId, validFiles) {
@@ -2718,7 +2913,7 @@
         delete d.records[file];
       });
     }
-    return { read, readPruned, pruneOrphans, setEntry, removeEntry };
+    return { read, readPruned, pruneOrphans, setEntry, removeEntry, settled: () => writeQ.settled() };
   }
 
   // bridge/sha256.mjs
@@ -2800,6 +2995,7 @@
     let rescanTimer = null;
     const RESCAN_THROTTLE_MS = 3e4;
     const failed = /* @__PURE__ */ new Map();
+    const warnedUnknown = /* @__PURE__ */ new Set();
     let notifyQueue = [];
     let notifyTimer = null;
     let state = null;
@@ -2886,7 +3082,7 @@
         scheduleDelayedRescan();
         return;
       }
-      if (scanning) {
+      while (scanning) {
         await scanningSettled;
         s2 = getSettings();
         if (!s2.watchTreeUri || s2.watchEnabled === false) {
@@ -2908,8 +3104,8 @@
         const current = getSettings();
         return gen === scanSeq && current.watchEnabled !== false && current.watchTreeUri === s2.watchTreeUri;
       };
-      const st = await loadState();
       try {
+        const st = await loadState();
         const files = await listFiles(s2.watchTreeUri);
         if (!isCurrent()) return;
         const seen = new Set(files.map((f2) => f2.uri));
@@ -2922,7 +3118,21 @@
         for (const k of [...failed.keys()]) {
           if (!seen.has(k)) failed.delete(k);
         }
-        const candidates = files.filter((f2) => {
+        const usable = [];
+        const unknown = [];
+        for (const f2 of files) {
+          if (Number.isFinite(f2.size) && f2.size > 0 && Number.isFinite(f2.mtime) && f2.mtime > 0) usable.push(f2);
+          else unknown.push(f2);
+        }
+        let freshUnknown = false;
+        for (const f2 of unknown) {
+          if (warnedUnknown.has(f2.uri)) continue;
+          warnedUnknown.add(f2.uri);
+          freshUnknown = true;
+        }
+        for (const f2 of usable) warnedUnknown.delete(f2.uri);
+        if (freshUnknown) reportError("\u76D1\u89C6\u76EE\u5F55\u6709\u6587\u4EF6\u7F3A\u5C11\u5927\u5C0F/\u4FEE\u6539\u65F6\u95F4\u5143\u6570\u636E\uFF0C\u672A\u81EA\u52A8\u5165\u5E93\uFF08\u53EF\u624B\u52A8\u5BFC\u5165\uFF09");
+        const candidates = usable.filter((f2) => {
           const seen2 = st[f2.uri];
           if (!seen2) return true;
           return seen2.size !== f2.size || seen2.mtime !== f2.mtime;
@@ -2962,7 +3172,17 @@
       return (c === "x" ? r : r & 3 | 8).toString(16);
     });
   };
-  var lib = createLibrary({ fs, sha256: sha256Hex, randomUUID, hashStorageFile: hashLibraryPath });
+  var lib = createLibrary({
+    fs,
+    sha256: sha256Hex,
+    randomUUID,
+    hashStorageFile: hashLibraryPath,
+    // 删书提交后、清文件前，等在途侧车/笔记写队列结算：它们可能已过
+    // isAlive 检查，仍在 await 的 rename 会把刚删的文件复活（TOCTOU）
+    beforeFileCleanup: async () => {
+      await Promise.all([notes.settled(), annotations.settled(), links.settled()]);
+    }
+  });
   var docAlive = (id) => lib.hasDocument(id);
   var notes = createNotes({ fs, isAlive: docAlive });
   var annotations = createAnnotations({ fs, isAlive: docAlive });
@@ -3063,6 +3283,9 @@
     pickDirectory: gate(async () => {
       try {
         const r = await pickFolder();
+        if (r && !r.canceled && r.persisted === false) {
+          window.toast?.("\u8BE5\u6587\u4EF6\u5939\u6388\u6743\u65E0\u6CD5\u6301\u4E45\u5316\uFF0C\u91CD\u542F\u5E94\u7528\u540E\u9700\u91CD\u65B0\u9009\u62E9", 5e3);
+        }
         return r && r.canceled ? null : r;
       } catch (err) {
         window.toast?.(`\u9009\u62E9\u6587\u4EF6\u5939\u5931\u8D25\uFF1A${err && err.message || err}`);
@@ -3181,8 +3404,13 @@
     // 无「在文件夹中查看」，按钮已隐藏
     // 移动端内置编辑器专用：读写笔记正文
     readNote: gate((id, file) => notes.read(id, file)),
-    writeNote: gate((id, file, text) => notes.write(id, file, text)),
-    // 迟到写防御在数据层任务内
+    // 数据层以 false 表达「书已不在库」；桥必须转成异常，渲染层才会走失败
+    // 提示而不是把编辑当已保存
+    writeNote: gate(async (id, file, text) => {
+      const r = await notes.write(id, file, text);
+      if (r === false) throw new Error("\u6587\u6863\u5DF2\u4E0D\u5728\u5E93\u4E2D\uFF0C\u7B14\u8BB0\u672A\u4FDD\u5B58");
+      return r;
+    }),
     // 摘录链接锚点（移动端专有；links/<docId>.json，与 notes/ 的 .md 解耦）。
     // 一次读改写：按现存 .md 剪除孤儿（仅发现孤儿时写回），保留损坏告示——读取
     // 失败（目录扫描真故障）会向上抛，不会谎报空表导致误剪
@@ -3192,12 +3420,18 @@
     // 迟到写防御（全量审查 P2-4；第四轮审查查活下沉进 links 队列任务内）：
     // 删书后 UI 层的防抖冲刷/重试队列可能仍持有旧书数据（ink.js retryWrites、
     // links setEntry 排队同理），任务执行时查书仍在库，不在则返回 false 拒绝
-    setNoteLinkEntry: gate((id, file, entry) => links.setEntry(id, file, entry)),
-    // entry=null → 删除
+    setNoteLinkEntry: gate(async (id, file, entry) => {
+      const r = await links.setEntry(id, file, entry);
+      if (r === false) throw new Error("\u6587\u6863\u5DF2\u4E0D\u5728\u5E93\u4E2D\uFF0C\u6458\u5F55\u951A\u70B9\u672A\u4FDD\u5B58");
+      return r;
+    }),
     // 手写标注（移动端专有；annotations/<docId>.json，与 notes/ 的 .md 解耦）
     readAnnotations: gate((id) => annotations.read(id)),
-    writeAnnotations: gate((id, data) => annotations.write(id, data)),
-    // 迟到写防御在数据层任务内
+    writeAnnotations: gate(async (id, data) => {
+      const r = await annotations.write(id, data);
+      if (r === false) throw new Error("\u6587\u6863\u5DF2\u4E0D\u5728\u5E93\u4E2D\uFF0C\u6807\u6CE8\u672A\u4FDD\u5B58");
+      return r;
+    }),
     // 桌面端经 webUtils 转换 File 路径；平板端不提供，渲染层据此禁用拖入导入
     getStartupNotice: () => lib.getStartupNotice()
   };
@@ -3248,11 +3482,11 @@
       lastBackAt = 0;
       return;
     }
-    if (window.__toolsClose?.()) {
+    if (window.__dialClose?.()) {
       lastBackAt = 0;
       return;
     }
-    if (window.__dialClose?.()) {
+    if (window.__toolsClose?.()) {
       lastBackAt = 0;
       return;
     }

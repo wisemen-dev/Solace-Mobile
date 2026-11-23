@@ -17,7 +17,16 @@ export function createAnnotations ({ fs, isAlive }) {
   // pts 的数值完整性由渲染层容错，这里不递归
   function validate (data) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('非法标注数据')
-    if (data.version !== 1) throw new Error('不支持的标注数据版本')
+    if (data.version !== 1) {
+      const err = new Error('不支持的标注数据版本')
+      // 未来版本 ≠ 损坏：标记后由 readSidecarJson 原样上抛（不归档/不重置），
+      // 旧版本降级打开时不覆写新版数据
+      if (Number.isInteger(data.version) && data.version > 1) {
+        err.futureVersion = true
+        err.message = `标注数据版本 ${data.version} 高于本应用支持（1），已停止读写以保护数据`
+      }
+      throw err
+    }
     if (!data.pages || typeof data.pages !== 'object' || Array.isArray(data.pages)) throw new Error('非法标注页表')
     for (const key of Object.keys(data.pages)) {
       // 页码 1 起（渲染层 lastLayout.page），"0" 是渲染 bug 的形状
@@ -49,9 +58,10 @@ export function createAnnotations ({ fs, isAlive }) {
   // 读：不存在 = 没画过（不预建空文件，零成本默认路径）；读取失败（磁盘/
   // 权限等瞬时错误）向上抛——吞成「没画过」会让渲染层用空书覆写盘上墨迹；
   // 损坏/结构非法走 sidecar-json 的留档 + 空回退（notice 随返回值携带）
-  async function read (docId) {
-    await writeQ.settled() // 等全部在途写结算，不读旧态
-    return readSidecarJson({
+  function read (docId) {
+    // 读也进写队列：损坏回档本身是 rename，若只 settled 后裸读，读可能
+    // 在并发写完成 rename 之后把刚写入的合法文件当损坏搬进 .corrupt
+    return writeQ.run(() => readSidecarJson({
       fs,
       path: docFile(docId),
       dir: 'annotations',
@@ -59,7 +69,7 @@ export function createAnnotations ({ fs, isAlive }) {
       label: '手写标注',
       empty: emptyData,
       validate
-    })
+    }))
   }
 
   // 校验失败在排队前就拒绝（async 函数内同步抛错 = Promise 拒绝，
@@ -95,5 +105,6 @@ export function createAnnotations ({ fs, isAlive }) {
     return true
   }
 
-  return { read, write }
+  // settled：删书前桥等待在途写完成（TOCTOU 收口），避免清理后文件复活
+  return { read, write, settled: () => writeQ.settled() }
 }

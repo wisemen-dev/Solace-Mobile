@@ -1,10 +1,11 @@
 // 把桌面端的真实资料库推到平板（整库迁移：元数据/副本/封面/索引/笔记）。
 // 数据格式两端一致，推过去即可续读；进度、分类、笔记全部保留。
 //
-// 用法：npm run push:library [-- --wipe]
-//   --wipe  整库替换（默认 adb push 只往里合并）；平板端专有的手写标注
-//           （annotations/）与摘录链接锚点（links/）随旧库一并移除，桌面端
-//           没有这两份数据，无从恢复
+// 用法：npm run push:library [-- --wipe] [--serial <设备序列号>]
+//   --wipe   整库替换（默认 adb push 只往里合并）；平板端专有的手写标注
+//            （annotations/）与摘录链接锚点（links/）随旧库一并移除，桌面端
+//            没有这两份数据，无从恢复
+//   --serial 多设备连接时指定目标（adb devices 查看）；缺省走 adb 默认设备
 //
 // 前提：平板已连 adb 且应用至少启动过一次（目录已建立）；
 // 目标路径是应用专属外部目录（debug 包可被 adb 写入）：
@@ -35,11 +36,20 @@ function run (cmd, args) {
   }
 }
 
+// 多设备时指定 --serial；其余情况保持原命令不变（单设备零行为差异）
+const serialIdx = process.argv.indexOf('--serial')
+const SERIAL = serialIdx < 0 ? '' : String(process.argv[serialIdx + 1] || '')
+if (serialIdx >= 0 && (!SERIAL || SERIAL.startsWith('--'))) {
+  console.error('--serial 需要一个设备序列号（adb devices 查看）')
+  process.exit(1)
+}
+function adb (args) { return SERIAL ? ['-s', SERIAL, ...args] : args }
+
 // 行列表版（计数与集合校验都用行级）；失败返回 null。注意不能用「剥掉非数字
 // 拼计数」的旧解法——find 输出是路径，files/<uuid>.pdf 的 UUID 数字会被拼进
 // 计数（第四轮真机验证实测：2 文件被数成 4e19，wipe 校验必假）
 function shellList (args) {
-  const r = spawnSync('adb', args, { encoding: 'utf8' })
+  const r = spawnSync('adb', adb(args), { encoding: 'utf8' })
   if (r.status !== 0) return null
   return String(r.stdout || '').split('\n').map(s => s.replace(/\r$/, '')).filter(Boolean)
 }
@@ -64,7 +74,7 @@ if (!existsSync(join(SRC, 'library.json'))) {
 // 先停止应用，防止旧内存的进度/封面/监视写入覆盖正在推送的资料库。
 // run 会在停止失败时结束脚本，目标目录尚未发生任何修改。
 console.log('停止平板端 Solace…')
-run('adb', ['shell', 'am', 'force-stop', ANDROID_PKG])
+run('adb', adb(['shell', 'am', 'force-stop', ANDROID_PKG]))
 
 const srcRel = listLocal(SRC)
 const srcFiles = srcRel.length
@@ -72,8 +82,8 @@ const srcFiles = srcRel.length
 if (process.argv.includes('--wipe')) {
   console.log(`整库替换模式（源 ${srcFiles} 个文件）：先推临时目录并校验，通过后才替换旧库——中断不会破坏旧库`)
   console.log('注意：旧库中的手写标注（annotations/）与摘录链接锚点（links/）将随替换移除，桌面端均无此数据，不可恢复')
-  run('adb', ['shell', 'rm', '-rf', INCOMING]) // 清理上次中断的残留
-  run('adb', ['push', SRC, INCOMING])
+  run('adb', adb(['shell', 'rm', '-rf', INCOMING])) // 清理上次中断的残留
+  run('adb', adb(['push', SRC, INCOMING]))
   const gotLines = shellList(['shell', `find ${INCOMING} -type f`])
   if (!gotLines) {
     console.error('推送后无法统计平板端文件数（adb 故障？）——为保护旧库不做替换；可重跑本命令')
@@ -87,7 +97,7 @@ if (process.argv.includes('--wipe')) {
   // 窗。改为先把旧库挪到 -old 再换入：换入失败时旧库在 -old、新库在
   // INCOMING，均完整可手工恢复；成功才清 -old（一条 shell 串保证顺序）
   const swap = spawnSync('adb',
-    ['shell', `mv ${DST} ${DST_OLD} 2>/dev/null; mv ${INCOMING} ${DST} && rm -rf ${DST_OLD}`],
+    adb(['shell', `mv ${DST} ${DST_OLD} 2>/dev/null; mv ${INCOMING} ${DST} && rm -rf ${DST_OLD}`]),
     { stdio: 'inherit' })
   if (swap.status !== 0) {
     console.error(`\n换入失败：旧库（若存在）已挪至 ${DST_OLD}、新库在 ${INCOMING}，两者均完整——排除故障后重跑本命令`)
@@ -96,7 +106,7 @@ if (process.argv.includes('--wipe')) {
   console.log(`\n完成（${srcFiles} 个文件校验通过，旧库已替换并清理）。重新打开平板端 Solace 即生效。`)
 } else {
   console.log(`合并模式（源 ${srcFiles} 个文件）：${SRC}\n  → ${DST}`)
-  run('adb', ['push', SRC, DST_PARENT + '/.'])
+  run('adb', adb(['push', SRC, DST_PARENT + '/.']))
   // 校验（第四轮审查）：按源相对路径精确比对平板库文件集合——旧实现拿全库
   // 计数与源数比大小（合并下恒真）且 adb 故障也打「校验通过」
   const dstLines = shellList(['shell', `find ${DST} -type f`])

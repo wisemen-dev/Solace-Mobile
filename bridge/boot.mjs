@@ -28,7 +28,17 @@ const randomUUID = () => {
   })
 }
 
-const lib = createLibrary({ fs, sha256: sha256Hex, randomUUID, hashStorageFile: hashLibraryPath })
+const lib = createLibrary({
+  fs,
+  sha256: sha256Hex,
+  randomUUID,
+  hashStorageFile: hashLibraryPath,
+  // 删书提交后、清文件前，等在途侧车/笔记写队列结算：它们可能已过
+  // isAlive 检查，仍在 await 的 rename 会把刚删的文件复活（TOCTOU）
+  beforeFileCleanup: async () => {
+    await Promise.all([notes.settled(), annotations.settled(), links.settled()])
+  }
+})
 // 侧车迟到写防御（全量审查 P2-4；第四轮审查下沉）：删书后 UI 层的防抖
 // 冲刷/重试队列可能仍持有旧书数据。查活注入各数据核、在**写任务执行时**
 // 复核（入队时查与任务执行之间仍有微窗口），书不在则拒绝——丢的只是死
@@ -152,6 +162,10 @@ const solace = {
   pickDirectory: gate(async () => {
     try {
       const r = await pickFolder()
+      if (r && !r.canceled && r.persisted === false) {
+        // ROM 拒绝持久化：本次会话能扫，重启后授权消失；必须让用户知道
+        window.toast?.('该文件夹授权无法持久化，重启应用后需重新选择', 5000)
+      }
       return r && r.canceled ? null : r
     } catch (err) {
       // SAF 启动异常按「取消」返回并提示——渲染层调用点无 catch，
@@ -277,7 +291,13 @@ const solace = {
   revealNote: gate(async () => true), // 无「在文件夹中查看」，按钮已隐藏
   // 移动端内置编辑器专用：读写笔记正文
   readNote: gate((id, file) => notes.read(id, file)),
-  writeNote: gate((id, file, text) => notes.write(id, file, text)), // 迟到写防御在数据层任务内
+  // 数据层以 false 表达「书已不在库」；桥必须转成异常，渲染层才会走失败
+// 提示而不是把编辑当已保存
+  writeNote: gate(async (id, file, text) => {
+    const r = await notes.write(id, file, text)
+    if (r === false) throw new Error('文档已不在库中，笔记未保存')
+    return r
+  }),
 
   // 摘录链接锚点（移动端专有；links/<docId>.json，与 notes/ 的 .md 解耦）。
   // 一次读改写：按现存 .md 剪除孤儿（仅发现孤儿时写回），保留损坏告示——读取
@@ -290,11 +310,19 @@ const solace = {
   // 迟到写防御（全量审查 P2-4；第四轮审查查活下沉进 links 队列任务内）：
   // 删书后 UI 层的防抖冲刷/重试队列可能仍持有旧书数据（ink.js retryWrites、
   // links setEntry 排队同理），任务执行时查书仍在库，不在则返回 false 拒绝
-  setNoteLinkEntry: gate((id, file, entry) => links.setEntry(id, file, entry)), // entry=null → 删除
+  setNoteLinkEntry: gate(async (id, file, entry) => {
+    const r = await links.setEntry(id, file, entry) // entry=null → 删除
+    if (r === false) throw new Error('文档已不在库中，摘录锚点未保存')
+    return r
+  }),
 
   // 手写标注（移动端专有；annotations/<docId>.json，与 notes/ 的 .md 解耦）
   readAnnotations: gate((id) => annotations.read(id)),
-  writeAnnotations: gate((id, data) => annotations.write(id, data)), // 迟到写防御在数据层任务内
+  writeAnnotations: gate(async (id, data) => {
+    const r = await annotations.write(id, data)
+    if (r === false) throw new Error('文档已不在库中，标注未保存')
+    return r
+  }),
 
   // 桌面端经 webUtils 转换 File 路径；平板端不提供，渲染层据此禁用拖入导入
   getStartupNotice: () => lib.getStartupNotice()
@@ -364,13 +392,14 @@ App.addListener('backButton', () => {
     lastBackAt = 0
     return
   }
-  // 阅读工具簇展开：先收簇，不关预览（TOOLS-CLUSTER-DESIGN §6 路径 6）
-  if (window.__toolsClose?.()) {
+  // 翻页表盘开着：先收表盘（dial.js 的 __dialClose 会冲刷在途跳页）。
+  // 表盘 z7 在工具簇之上，两者同时打开时它是更上层的浮层
+  if (window.__dialClose?.()) {
     lastBackAt = 0
     return
   }
-  // 翻页表盘开着：先收表盘（dial.js 的 __dialClose 会冲刷在途跳页）
-  if (window.__dialClose?.()) {
+  // 阅读工具簇展开：再收簇，不关预览（TOOLS-CLUSTER-DESIGN §6 路径 6）
+  if (window.__toolsClose?.()) {
     lastBackAt = 0
     return
   }

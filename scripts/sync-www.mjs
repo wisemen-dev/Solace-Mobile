@@ -3,7 +3,8 @@
 // 改动会显式报错，防止静默漂移）。
 //
 // 用法：node scripts/sync-www.mjs [--src <桌面仓库路径>]
-//   或设环境变量 SOLACE_DESKTOP
+//   或设环境变量 SOLACE_DESKTOP；缺省为 E:/Learning/pycharm/ExperProject/Solace_Rust
+//   （本机桌面仓库默认位置，换机器/迁移时用 --src 或环境变量覆盖）
 import { spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
@@ -215,6 +216,16 @@ patch('js/pdfjs.js', [
 
 
 
+
+/* ---- 4.6 桥/perfect-freehand 兜底拷贝 ----
+   build-bridge 在换入 www 之后才运行；staging 本身不含这两个 bundle。
+   先把当前 www 的产物复制进 staging：即使随后 esbuild 失败/依赖缺失，
+   新 www 也不会变成 window.solace 不存在的无桥树（旧桥可能陈旧，但脚本
+   会以非零退出明确报错）。首次构建无旧产物时仍由 build-bridge 负责。 */
+for (const f of ['solace-bridge.js', 'perfect-freehand.js']) {
+  const src = join(WWW, 'vendor', f)
+  if (existsSync(src)) cpSync(src, join(STAGING, 'vendor', f))
+}
 
 /* ---- 5. 全部补丁成功——staging 原子替换 www/ ----
    旧序「先删 www 再打补丁」在锚点失败时会留下半打补丁且桥缺失的毒化

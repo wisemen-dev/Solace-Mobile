@@ -10,15 +10,18 @@ const source = readFileSync(new URL('../scripts/push-library.mjs', import.meta.u
 
 // findOut：adb shell find 的回显（校验合并结果用）；findFails：find 退出非 0
 //（adb 故障）；swapFails：wipe 换入那条 shell 串失败
-function runScript ({ wipe = false, stopFails = false, findOut = '1', findFails = false, swapFails = false } = {}) {
+function runScript ({ wipe = false, stopFails = false, findOut = '1', findFails = false, swapFails = false, serial = '' } = {}) {
   const calls = []
   const errors = []
   let exited = false
+  const argv = ['node', 'push-library']
+  if (wipe) argv.push('--wipe')
+  if (serial) argv.push('--serial', serial)
   const context = {
     LIB_ROOT, ANDROID_PKG, join, homedir: () => 'desktop-user', existsSync: () => true,
     readdirSync: () => ['library.json'], statSync: () => ({ isDirectory: () => false }), // listLocal = ['library.json']
     console: { log () {}, error: (...a) => errors.push(a.join(' ')) },
-    process: { argv: wipe ? ['node', 'push-library', '--wipe'] : ['node', 'push-library'], exit: () => { exited = true; throw new Error('exit') } },
+    process: { argv, exit: () => { exited = true; throw new Error('exit') } },
     spawnSync: (cmd, args) => {
       calls.push([cmd, ...args])
       // find 有两种形态：分参（wipe 校验 INCOMING 计数，回显一行带 UUID 数字
@@ -83,4 +86,15 @@ test('wipe 换入失败：提示旧库在 -old 可恢复（第四轮审查）', 
   const { errors, exited } = runScript({ wipe: true, swapFails: true })
   assert.ok(exited)
   assert.ok(errors.some(m => m.includes('换入失败') && m.includes('-old')), `应提示恢复路径：${errors.join(' | ')}`)
+})
+
+test('--serial 透传到每一条 adb 命令（多设备场景）', () => {
+  for (const wipe of [false, true]) {
+    const { calls } = runScript({ wipe, serial: 'TAB123', findOut: `${DST}/library.json` })
+    assert.ok(calls.length > 0)
+    for (const c of calls) {
+      assert.equal(c[0], 'adb')
+      assert.deepEqual(c.slice(1, 3), ['-s', 'TAB123'], `missing serial in ${c.join(' ')}`)
+    }
+  }
 })

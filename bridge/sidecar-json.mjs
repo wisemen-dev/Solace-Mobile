@@ -10,7 +10,10 @@ export async function readSidecarJson ({ fs, path, dir, docId, label, empty, val
     const data = JSON.parse(raw)
     validate(data)
     return data
-  } catch {
+  } catch (err) {
+    // 未来版本不是损坏：拒绝读取（调用方不得拿空模型覆写），但绝不搬走/
+    // 重置文件——降级版本把新版侧车归档后写回空数据属不可逆丢数据
+    if (err && err.futureVersion) throw err
     let n = 1
     while (await fs.exists(`${dir}/${docId}.corrupt-${n}.json`)) n++
     const archive = `${dir}/${docId}.corrupt-${n}.json`

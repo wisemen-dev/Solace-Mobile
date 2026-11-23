@@ -36,3 +36,23 @@ export function groupRectsToBands (rects, pad = 0.12) {
     return { x, y: tall.cy - h / 2, w: right - x, h }
   })
 }
+
+/* 一次 Range 命中 → 高亮带输入片段（单/多行分开处理）。
+ * pdf.js 文本项的 Range 行盒高度不可靠（恒为行盒高、不随字号缩放），
+ * 单行项沿用元素视觉盒的 Y/高（既有真机口径）。
+ * 多行项若整盒套用，会把所有行并成一条跨行巨带：改为逐行取 Range 的 Y，
+ * 行高 = 元素盒高 / 元素行数（元素自身的 getClientRects 行盒数）。 */
+export function itemBandRects (rangeRects, elemRect, lineCount, originX, originY) {
+  const rrs = (rangeRects || []).filter(r => r.width > 0)
+  if (!rrs.length) return []
+  const distinct = new Set(rrs.map(r => Math.round(r.y))).size
+  const lines = Math.max(1, lineCount | 0, distinct)
+  if (lines === 1) {
+    const x0 = Math.min(...rrs.map(r => r.x))
+    const x1 = Math.max(...rrs.map(r => r.x + r.width))
+    if (!(x1 > x0)) return []
+    return [{ x: x0 - originX, y: elemRect.y - originY, w: x1 - x0, h: elemRect.height }]
+  }
+  const h = elemRect.height / lines
+  return rrs.map(r => ({ x: r.x - originX, y: r.y - originY, w: r.width, h }))
+}

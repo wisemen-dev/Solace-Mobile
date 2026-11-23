@@ -24,6 +24,10 @@ let litTimer = 0
 // 工作状态：创作模式 / 工具簇展开 / 表盘 / 面板 / 对话框任一在场即非
 // armed——沉浸既不进入也不保持
 function working () {
+  // 页码输入框聚焦（键盘开着）是工作态：否则 3s 后底栏收成 0 高，
+  // 用户打字时看不到输入框。textarea/contenteditable 一并收口
+  const ae = document.activeElement
+  if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return true
   return !!(window.inkActive || window.linkSelecting ||
     body.classList.contains('tools-open') ||
     body.classList.contains('dial-open') ||
@@ -171,13 +175,21 @@ window.addEventListener('resize', () => {
 // 与既有手势零冲突。创作模式（标注/选词）点按有自己的语义，直接让位
 let down = null
 host?.addEventListener('pointerdown', (e) => {
-  down = { x: e.clientX, y: e.clientY, t: Date.now() }
+  // 单指仲裁：第二指不覆盖起点（双指轻点/收尾不能误切沉浸）
+  if (down) return
+  down = { id: e.pointerId, x: e.clientX, y: e.clientY, t: Date.now() }
+}, { passive: true })
+host?.addEventListener('pointercancel', (e) => {
+  if (down && e.pointerId === down.id) down = null
 }, { passive: true })
 host?.addEventListener('pointerup', (e) => {
-  if (!down) return
+  if (!down || e.pointerId !== down.id) return
   const d = down
   down = null
   if (Date.now() - d.t >= 300 || Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 12) return
+  // 点已存摘录是查看器语义（link.js 的 onLayerTap），不要再切沉浸；
+  // 否则一次点按同时开 viewer + 进沉浸，关 viewer 后顶/底栏仍隐藏
+  if (e.target && e.target.closest && e.target.closest('.lnk')) return
   if (!previewOpen() || working()) return
   const r = host.getBoundingClientRect()
   const fx = (e.clientX - r.left) / r.width

@@ -15,6 +15,74 @@ import './dial.js'
 
 const $ = (sel) => document.querySelector(sel)
 
+/* ========== 模态内的 toast（dialog top layer 会盖住页面级 #toastBox） ========== */
+// 笔记/摘录编辑器保存失败时调 window.toast；此时 dialog 在 top layer，
+// 页面级 toast（z-index 99）在 backdrop 后面，用户看不到失败原因。
+// 有 dialog 打开时把 toast 挂进最上层 dialog，随它一起位于 top layer。
+const toastDialogStack = []
+if (typeof HTMLDialogElement !== 'undefined') {
+  const origShowModal = HTMLDialogElement.prototype.showModal
+  HTMLDialogElement.prototype.showModal = function (...args) {
+    origShowModal.apply(this, args)
+    if (!toastDialogStack.includes(this)) toastDialogStack.push(this)
+  }
+  document.addEventListener('close', (e) => {
+    const i = toastDialogStack.indexOf(e.target)
+    if (i >= 0) toastDialogStack.splice(i, 1)
+  }, true)
+}
+
+function dialogToastBox (dlg) {
+  let box = dlg.querySelector(':scope > .dialog-toast-box')
+  if (!box) {
+    box = document.createElement('div')
+    box.className = 'toast-box dialog-toast-box'
+    dlg.appendChild(box)
+  }
+  return box
+}
+
+function toastInDialog (dlg, text, ms) {
+  const box = dialogToastBox(dlg)
+  const el = document.createElement('div')
+  el.className = 'toast'
+  el.textContent = text
+  box.appendChild(el)
+  setTimeout(() => el.classList.add('out'), ms)
+  setTimeout(() => el.remove(), ms + 500)
+}
+
+// app.js 在 mobile.js 之后求值；等 window.toast 就位后包一层（只包一次）
+function installToastBridge () {
+  const orig = window.toast
+  if (typeof orig !== 'function') return false // app.js 尚未求值，继续轮询
+  if (orig.__mobileToast) return true // 已包装
+  const wrapped = function (text, ms = 2200) {
+    let dlg = null
+    for (let i = toastDialogStack.length - 1; i >= 0; i--) {
+      const d = toastDialogStack[i]
+      if (d && d.open && d.isConnected) { dlg = d; break }
+    }
+    if (!dlg) {
+      const open = typeof document.querySelectorAll === 'function'
+        ? [...document.querySelectorAll('dialog[open]')]
+        : []
+      dlg = open.pop() || null
+    }
+    if (dlg) { toastInDialog(dlg, text, ms); return }
+    return orig(text, ms)
+  }
+  wrapped.__mobileToast = true
+  window.toast = wrapped
+  return true
+}
+if (!installToastBridge()) {
+  let toastTries = 0
+  const timer = setInterval(() => {
+    if (installToastBridge() || ++toastTries > 50) clearInterval(timer)
+  }, 100)
+}
+
 /* ================= 侧栏抽屉 ================= */
 
 const sidebar = $('.sidebar')
@@ -171,6 +239,19 @@ previewBody.addEventListener('touchend', (e) => {
 }, { passive: true })
 previewBody.addEventListener('touchcancel', () => { panTouch = null }, { passive: true })
 
+// 预览关闭/指针捕获丢失：清掉全部手势状态。activePtrs 残留一枚会让
+// activePtrs.size>1，之后边缘点按/横滑翻页判定持续失效到重载
+function resetPreviewGesture () {
+  activePtrs.clear()
+  ptr = null
+  panTouch = null
+}
+window.addEventListener('solace-ink-close', resetPreviewGesture)
+previewBody.addEventListener('lostpointercapture', (e) => {
+  activePtrs.delete(e.pointerId)
+  if (ptr && ptr.id === e.pointerId) ptr = null
+})
+
 /* 翻页反馈（A2，2026-10-08 引入、2026-11-08 重做）：旧的 .page-fx 整层
    淡入已移除——它从 opacity 0 起步且 previewBody 背景透明，翻页瞬间把
    半透明页面叠在半透明 overlay 遮罩上，透出底下的封面墙（用户体感：
@@ -208,6 +289,9 @@ editorText.addEventListener('input', () => { editorDirty = true })
 // notespanel.openOne 的移动端分支调用；content 是 .md 全文
 window.openNoteEditor = function (docId, file, title, content) {
   if (editorSaving) return
+  // 迟到打开防御：notespanel 的移动分支在 await openNote 后不复核会话，
+  // 期间换书/关预览时旧书正文不能在这里弹出（保存会写回旧书）
+  if (!window.currentPreviewId || docId !== window.currentPreviewId) return
   // 摘录记录：不打开笔记编辑器，跳回原文定位（link.js 的钩子）
   if (window.__linkRecordTap?.(docId, file)) return
   editorCtx = { docId, file }

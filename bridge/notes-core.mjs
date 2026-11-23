@@ -13,12 +13,16 @@ export function createNotes ({ fs, now = () => new Date(), isAlive }) {
     return `notes/${checkDocId(docId)}`
   }
 
-  // file 必须是纯文件名（basename），禁止任何路径成分
+  // file 必须是纯文件名（basename），禁止任何路径成分。list 用同一判据过滤：
+// MTP/桌面同步来的 `笔记:1.md`、`.hidden.md` 若列出却打不开，只会变成死行
+  function noteNameOk (name) {
+    const s = String(name || '')
+    return !!s && s.length <= 120 && s === s.trim() &&
+      !/[\\/:*?"<>|]/.test(s) && !s.startsWith('.') && /\.md$/i.test(s)
+  }
   function notePath (docId, file) {
     const name = String(file || '')
-    if (!name || name !== name.trim() || /[\\/:*?"<>|]/.test(name) || name.startsWith('.')) {
-      throw new Error('非法笔记文件名')
-    }
+    if (!noteNameOk(name)) throw new Error('非法笔记文件名')
     return `${docDir(docId)}/${name}`
   }
 
@@ -40,7 +44,7 @@ export function createNotes ({ fs, now = () => new Date(), isAlive }) {
     }
     const notes = []
     for (const ent of entries) {
-      if (ent.type === 'directory' || !ent.name.toLowerCase().endsWith('.md')) continue
+      if (ent.type === 'directory' || !noteNameOk(ent.name)) continue
       // Capacitor Filesystem 7.1+ 的 readdir 已带 mtime/ctime/size：真机路径
       // 不再逐文件 stat（一条笔记一次桥往返，50 条就是 50 次）。内存 fs /
       // 旧版插件没有这些字段时才回退 stat；stat 失败仍保留条目（mtime=null），
@@ -109,22 +113,28 @@ export function createNotes ({ fs, now = () => new Date(), isAlive }) {
     return fs.readFileText(p)
   }
 
-  async function write (docId, file, text) {
-    if (isAlive && !isAlive(docId)) return false // 迟到写防御，见 createLocked
-    const p = notePath(docId, file)
-    if (!await fs.exists(p)) throw new Error('笔记文件不存在')
-    await fs.writeFileAtomicText(p, String(text ?? ''))
-    return true
+  function write (docId, file, text) {
+    // 写也进 createQ：删除前桥要等这条队列结算（beforeFileCleanup），
+    // 已过查活但仍在 await 的写在删书后可能复活 notes/<uuid>/
+    return createQ.run(async () => {
+      if (isAlive && !isAlive(docId)) return false // 迟到写防御，见 createLocked
+      const p = notePath(docId, file)
+      if (!await fs.exists(p)) throw new Error('笔记文件不存在')
+      await fs.writeFileAtomicText(p, String(text ?? ''))
+      return true
+    })
   }
 
   // 平板端没有回收站：删除即永久（界面文案已如实标注）
-  async function trash (docId, file) {
-    const p = notePath(docId, file)
-    if (await fs.exists(p)) {
-      if (!await fs.rm(p)) throw new Error('删除失败（文件可能被占用）')
-    }
-    return true
+  function trash (docId, file) {
+    return createQ.run(async () => {
+      const p = notePath(docId, file)
+      if (await fs.exists(p)) {
+        if (!await fs.rm(p)) throw new Error('删除失败（文件可能被占用）')
+      }
+      return true
+    })
   }
 
-  return { list, create, read, write, trash }
+  return { list, create, read, write, trash, settled: () => createQ.settled() }
 }

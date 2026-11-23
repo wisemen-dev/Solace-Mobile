@@ -8,6 +8,12 @@ import { ANDROID_PKG } from '../bridge/constants.mjs'
 // 返回 { port, serialIdx }；任何一步失败直接打错误并退出（工具脚本的惯例）。
 // port 供 cdpPage() 与调用方自行 fetch/debuggerUrl 使用
 export function cdpBootstrap ({ argv = [] } = {}) {
+  // 两脚本都直接用全局 WebSocket 连 DevTools；Node 22 之前没有该内建，
+  // 与其在 await new WebSocket 处抛 ReferenceError，不如给出明确结论
+  if (typeof WebSocket !== 'function') {
+    console.error(`需要 Node 22+（内置 WebSocket）；当前 ${process.version}`)
+    process.exit(1)
+  }
   // --serial <s> 优先，其次 ANDROID_SERIAL；都没有则交给 adb 自己决定
   const serialIdx = argv.indexOf('--serial')
   const SERIAL = serialIdx >= 0 ? argv[serialIdx + 1] : process.env.ANDROID_SERIAL

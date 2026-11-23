@@ -129,6 +129,16 @@ test('损坏：留档 corrupt-1 + 空回退 + notice', async () => {
   assert.equal(await fs.exists(`links/${ID}.json`), false)
 })
 
+test('未来版本不按损坏处理：拒绝读取、原文件原地保留（防降级覆写）', async () => {
+  const { fs, links } = harness()
+  const raw = JSON.stringify({ version: 3, records: {} })
+  await fs.writeText(`links/${ID}.json`, raw)
+  await assert.rejects(() => links.read(ID), /高于本应用支持/)
+  assert.equal(await fs.exists(`links/${ID}.json`), true)
+  assert.equal(await fs.readFileText(`links/${ID}.json`), raw)
+  assert.equal(await fs.exists(`links/${ID}.corrupt-1.json`), false)
+})
+
 test('setEntry 在损坏文件上：先留档再写新数据，不丢原文件', async () => {
   const { fs, links } = harness()
   await fs.mkdirp('links')

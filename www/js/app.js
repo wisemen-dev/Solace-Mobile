@@ -531,8 +531,9 @@ function renderSpineShelves (docs, entrance) {
   const cache = coverCache()
   // 分组口径钩子（补丁上游化）：平板端 mobile.js 先于 app.js 注册
   // window.__spineGroups（顶级归并/搜索与单组平铺/悬空 id 归未分类，设计书
-  // SPINE-GROUP-DESIGN）；桌面无钩子走以下既有口径。钩子缺席于平板属异常
-  // 时序，退化为空陈列：显式暴露问题优于按桌面口径静默错排
+  // SPINE-GROUP-DESIGN）；桌面无钩子走以下既有口径。平板端钩子缺席属异常
+  // 时序，此时同样落到桌面口径（不会空陈列丢书）；正常时序由 index.html
+  // 的模块顺序保证（mobile.js 先于 app.js 执行并注册钩子）
   const spine = window.__spineGroups
     ? window.__spineGroups(docs, data.categories, normText(filters.keyword) || '')
     : { flat: false, groups: spineGroupsByCategory(docs) }

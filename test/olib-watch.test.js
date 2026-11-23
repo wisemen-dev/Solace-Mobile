@@ -71,11 +71,57 @@ test('force 补扫不与在途扫描并发：等它结算后再进（第四轮�
   await settle() // 首轮已枚举完，正等 1.5s 稳定窗（在途未结算）
   assert.equal(listCalls, 1)
   const second = watch.scan({ force: true }) // 旧实现：force 直接放行，与在途并发
+  const third = watch.scan({ force: true }) // 两个 force 同时等同一轮：必须继续串行
   await settle()
   assert.equal(listCalls, 1, 'force 不得在在途扫描结算前进入枚举')
   t.mock.timers.tick(1500)
   await settle()
-  await Promise.all([first, second])
-  assert.ok(listCalls >= 2, '结算后第二轮照常执行')
+  await Promise.all([first, second, third])
+  assert.ok(listCalls >= 3, '结算后两个 force 都应照常执行')
   assert.ok(maxInList <= 1, `listFiles 不得并发重入（实测峰值 ${maxInList}）——并发会互相 ++scanSeq 作废对方、掐断导入批次`)
+})
+
+test('loadState 异常不会让 scanning 永久卡死', async () => {
+  const base = createMemFs()
+  let fail = true
+  const fs = {
+    ...base,
+    async rm (p, opts) {
+      if (fail && p === 'watch-state.json.tmp') { fail = false; throw new Error('EIO') }
+      return base.rm(p, opts)
+    }
+  }
+  let listCalls = 0
+  const errors = []
+  const watch = createWatch({
+    fs,
+    getSettings: () => ({ watchTreeUri: 'content://tree', watchEnabled: true }),
+    listFiles: async () => { listCalls++; return [] },
+    lib: { importVia: async () => {} }
+  })
+  watch.init({ onError: m => errors.push(m) })
+  await watch.scan({ force: true })
+  assert.equal(errors.length, 1, 'loadState 异常应被报告')
+  assert.equal(listCalls, 0)
+  await watch.scan({ force: true })
+  assert.equal(listCalls, 1, 'finally 必须复位 scanning，下一次扫描可进入')
+})
+
+test('元数据缺失（size/mtime≤0）不自动入库，同一文件只提示一次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let imports = 0
+  const errors = []
+  const unknown = { uri: 'content://unknown', name: 'unknown.pdf', size: 0, mtime: 0 }
+  const watch = createWatch({
+    fs: createMemFs(),
+    getSettings: () => ({ watchTreeUri: 'content://tree', watchEnabled: true }),
+    listFiles: async () => [unknown],
+    lib: { importVia: async () => { imports++ } }
+  })
+  watch.init({ onError: m => errors.push(m) })
+  await watch.scan({ force: true })
+  assert.equal(imports, 0, '元数据缺失不得当稳定文件导入')
+  assert.equal(errors.length, 1, '应提示一次')
+  await watch.scan({ force: true })
+  assert.equal(errors.length, 1, '同一文件不重复提示')
 })

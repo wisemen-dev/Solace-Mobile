@@ -18,20 +18,41 @@ function hideBar () {
   clearTimeout(hideTimer)
 }
 
+// 表盘（翻页临时工作态）打开即收起小条，且 dial.js 在打开期间派发的事件
+// 会让下面的 suppressed() 持续挡住新提示——两者不同屏
+window.addEventListener('solace-dial-open', hideBar)
+// 表盘跳页不算「读」：关闭时 dial.js 在 detail.page 里告知表盘指针页。
+// 若该页还没落地（节流已冲刷但渲染未完成），随后那次 layout 只更新基线，
+// 不为被跳过的章补弹小条；指针页与最近 layout 相同（只开关表盘、无跳页）
+// 则不设守卫——旧实现无条件置 prevPage=null，会让下一次真实翻页被当作
+// 首帧而漏掉一次跨章提示。
+let pendingJumpPage = 0
+let jumpGuardTimer = 0
+window.addEventListener('solace-dial-close', (e) => {
+  const p = e.detail && e.detail.page
+  if (!Number.isFinite(p) || p === lastPage) return
+  pendingJumpPage = p
+  clearTimeout(jumpGuardTimer)
+  jumpGuardTimer = setTimeout(() => { pendingJumpPage = 0 }, 1500) // 跳页 layout 迟迟不来的兜底
+})
+
 function resetBook () {
   chapters = []
   prompted = new Set()
   prevPage = null
   lastPage = null
   lastDocId = null
+  pendingJumpPage = 0
+  clearTimeout(jumpGuardTimer)
   hideBar()
   const btn = document.getElementById('btnNoteSummary')
   if (btn) btn.hidden = true
 }
 
-// 守卫（§5.1）：创作模式中、对话框开着、预览没开——都不打扰
+// 守卫（§5.1）：创作模式中、表盘拖动中、对话框开着、预览没开——都不打扰
 function suppressed () {
   return window.inkActive || window.linkSelecting ||
+    document.body.classList.contains('dial-open') ||
     !!document.querySelector('dialog[open]') || !overlay || overlay.hidden
 }
 
@@ -81,11 +102,27 @@ window.addEventListener('solace-ink-layout', (e) => {
   const d = e.detail
   if (!d || !d.docId || d.page == null) return
   if (d.docId !== lastDocId) {
-    // 开书/换书：清去重与页码轨迹（chapters 等下一次大纲派发重置）
+    // 开书/换书：必须立刻清空旧书章表——无大纲的新书不会派发 solace-outline，
+    // 保留旧 chapters 会按旧书章名 detectCross/建错误章总结
+    chapters = []
     prompted = new Set()
     prevPage = null
+    pendingJumpPage = 0
+    clearTimeout(jumpGuardTimer)
     lastDocId = d.docId
     hideBar()
+    const btn = document.getElementById('btnNoteSummary')
+    if (btn) btn.hidden = true
+  }
+  // 表盘跳页落地的 layout：只更新基线，不按跨章提示。仅在页码吻合时吞；
+  // 若来的是真实翻页（页码不同），照常检测，守卫留给超时清理
+  if (pendingJumpPage && d.page === pendingJumpPage) {
+    pendingJumpPage = 0
+    clearTimeout(jumpGuardTimer)
+    prevPage = d.page
+    lastPage = d.page
+    hideBar()
+    return
   }
   const from = prevPage
   prevPage = d.page
