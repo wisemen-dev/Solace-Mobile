@@ -343,8 +343,14 @@ async function renderPage () {
     // 保留旧帧直接重画：PDF 页自带白底绘制会覆盖旧内容，无残留
     if (canvas.width !== fitted.width) canvas.width = fitted.width
     if (canvas.height !== fitted.height) canvas.height = fitted.height
-    canvas.style.width = (fitted.viewport.width / dpr) + 'px'
-    canvas.style.height = (fitted.viewport.height / dpr) + 'px'
+    // 显示尺寸：桌面 = 栅格尺寸 ÷ dpr（受像素上限约束，原行为不变）；平板
+    // （补丁上游化，isMobile 分支）= 按期望比例显示——像素上限之后文字变软
+    // 但页面继续变大，标注模式内的捏合缩放才不会被上限截停
+    const mobileScale = window.solace?.isMobile ? Math.max(0.2, zoom) : 0
+    const cssW = mobileScale ? base.width * mobileScale : fitted.viewport.width / dpr
+    const cssH = mobileScale ? base.height * mobileScale : fitted.viewport.height / dpr
+    canvas.style.width = cssW + 'px'
+    canvas.style.height = cssH + 'px'
     // 页面布局尺寸设定后通知墨迹层与文本层（补丁上游化，平板端消费；桌面
     // 无监听者派发为 no-op）：w/h 设备像素尺寸，cssW/cssH 显示尺寸，
     // baseW/baseH 是存储坐标系（scale=1 视口）尺寸——kx 由两者相除得出；
@@ -353,7 +359,7 @@ async function renderPage () {
       docId: currentDoc && currentDoc.id,
       page: targetPage,
       w: fitted.width, h: fitted.height,
-      cssW: fitted.viewport.width / dpr, cssH: fitted.viewport.height / dpr,
+      cssW, cssH,
       baseW: base.width, baseH: base.height,
       pageObj: page, viewport: fitted.viewport
     })
@@ -388,6 +394,10 @@ async function renderPage () {
       void canvas.offsetWidth
       canvas.classList.add('page-in')
     }
+    // 新内容已上屏（补丁上游化；平板端落定捏合缩放时据此撤快照，桌面无
+    // 监听者）。detail 带本次上屏的显示尺寸。在途的旧渲染完成时也会发本
+    // 事件：渲染在本函数内串行，新布局之后的第一个本事件必是新布局自己的
+    fireWin('solace-page-rendered', { page: targetPage, ok: true, cssW, cssH })
   } catch (err) {
     // 关闭预览时 pdf.destroy() 会打断在途渲染，这里报的「失败」并不是真失败：
     // 只在仍属于当前会话时才写错误浮层
@@ -396,6 +406,7 @@ async function renderPage () {
     errText.textContent = `第 ${targetPage} 页渲染失败（${String(err.message || err)}）。` +
       '可能是内置预览引擎（pdf.js）对此文件的兼容性限制，可点顶栏「外部打开」阅读本书。'
     errBox.hidden = false
+    fireWin('solace-page-rendered', { page: targetPage, ok: false })
   } finally {
     if (canvasTask === state.task) canvasTask = null
     if (renderState === state) {
@@ -634,3 +645,11 @@ window.addEventListener('resize', () => {
 
 // 供 app.js 挂到 window 上的关闭函数
 window.closePreview = closePreview
+
+// 供平板端标注层调用（补丁上游化，桌面无调用方）：按绝对比例重渲染，与
+// ＋/− 按钮共用同一缩放状态与本机偏好。无文档时返回 false
+window.__previewZoomTo = (scale) => {
+  if (!pdf) return false
+  setZoom('auto', scale)
+  return true
+}

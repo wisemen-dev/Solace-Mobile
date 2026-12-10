@@ -10,6 +10,8 @@ import { makeFreeSelection, findRangeByText } from '../mobile-web/js/mobile/link
 import { splitStroke } from '../mobile-web/js/mobile/ink-erase.mjs'
 import { makeLru } from '../mobile-web/js/mobile/lru-cache.mjs'
 import { groupRectsToBands } from '../mobile-web/js/mobile/bands.mjs'
+import * as inkLive from '../mobile-web/js/mobile/ink-live.mjs'
+import * as inkZoom from '../mobile-web/js/mobile/ink-zoom.mjs'
 
 const ID = '00000000-0000-4000-8000-000000000001'
 const layout = { docId: ID, page: 1, w: 100, h: 100, cssW: 100, cssH: 100, baseW: 100, baseH: 100 }
@@ -20,20 +22,45 @@ const deferred = () => {
   return { promise, resolve, reject }
 }
 
+// 桩上的 classList / style：真实语义的最小实现（类名集合、属性表），双指导航
+// 的类与 CSS 变量断言靠它
+const stubClassList = () => {
+  const set = new Set()
+  return {
+    add: (...names) => names.forEach(n => set.add(n)),
+    remove: (...names) => names.forEach(n => set.delete(n)),
+    toggle: (n, force) => { const on = force === undefined ? !set.has(n) : !!force; on ? set.add(n) : set.delete(n); return on },
+    contains: n => set.has(n)
+  }
+}
+const stubStyle = () => {
+  const props = {}
+  return {
+    setProperty: (k, v) => { props[k] = String(v) },
+    removeProperty: (k) => { delete props[k] },
+    getPropertyValue: (k) => props[k] || ''
+  }
+}
+
 function uiHarness (name, expose, solace) {
   const elements = new Map()
   class Element {
     constructor (id = '') {
       this.id = id
-      this.style = { setProperty () {} }
+      this.style = stubStyle()
       this.dataset = {}
       this.value = ''
       this.hidden = false
       this.disabled = false
       this.open = false
       this.listeners = new Map()
-      this.classList = { add () {}, remove () {}, toggle () {}, contains: () => false }
+      this.classList = stubClassList()
+      // 滚动窗口与布局属性的默认值（ink 的视口化/导航会读；业务桩此前是 undefined）
+      this.scrollLeft = 0; this.scrollTop = 0; this.scrollWidth = 1000; this.scrollHeight = 1000
+      this.clientWidth = 100; this.clientHeight = 100; this.clientLeft = 0; this.clientTop = 0
+      this.offsetLeft = 0; this.offsetTop = 0
     }
+    remove () {}
     addEventListener (type, fn) {
       const list = this.listeners.get(type) || []
       list.push(fn)
@@ -92,7 +119,7 @@ function uiHarness (name, expose, solace) {
   const timers = new Map()
   const context = {
     window, document, console, generateRecordMd, parseRecordMd, splitStroke, makeLru, groupRectsToBands,
-    makeFreeSelection, findRangeByText,
+    makeFreeSelection, findRangeByText, ...inkLive, ...inkZoom,
     getStroke: () => [], askConfirm: async () => true, jumpPage () {}, closeNotes () {},
     esc: text => String(text), localStorage: { getItem: () => null, setItem () {} },
     setTimeout: fn => { timers.set(++timerSeq, fn); return timerSeq },
@@ -107,7 +134,7 @@ function uiHarness (name, expose, solace) {
   const source = readFileSync(new URL(`../mobile-web/js/mobile/${name}.js`, import.meta.url), 'utf8')
     .replace(/^import .+\r?\n/gm, '')
   const api = runInNewContext(`${source}\n;(${expose})`, context)
-  return { api, element, context }
+  return { api, element, context, timers }
 }
 
 function inkHarness (solace) {
@@ -115,8 +142,14 @@ function inkHarness (solace) {
     setup(d) {
       lastLayout = d; active = true;
       layer = document.createElement('div');
-      pdfCanvas = staticCv = liveCv = document.createElement('canvas');
+      host = document.getElementById('previewBody');
+      pdfCanvas = document.createElement('canvas');
+      pdfCanvas.offsetLeft = 18; pdfCanvas.offsetTop = 18; // .preview-body 的内距
+      staticCv = document.createElement('canvas');
+      liveCv = document.createElement('canvas');
+      gestureCv = document.createElement('canvas');
       toolbar = document.createElement('div');
+      applyLayout(d);
       syncBookToDoc(d.docId);
     },
     draw() {
@@ -129,6 +162,13 @@ function inkHarness (solace) {
     stack() { return [undoStack.length, redoStack.length] },
     strokes(p = 1) { return ((book.pages[p] || {}).strokes || []) },
     turn(d) { lastLayout = d },
+    live() { return liveCv }, scratch() { return scratchCv }, layerEl() { return layer }, place() { placeLayer(inkMetrics()) }, stroke() { return drawing }, window() { return window },
+    jump() { return document.getElementById('pageJump') },
+    host() { return host }, body: document.body, region() { return region },
+    nav() { return nav && { mode: nav.mode, r: nav.r, dx: nav.dx, dy: nav.dy, scale: nav.scale, anchor: nav.anchor } },
+    settling() { return settling }, settle() { return settle }, snap() { return snapCv }, layout() { return lastLayout },
+    gesture() { return gestureCv }, canvas() { return pdfCanvas }, staticCv() { return staticCv },
+    relayout() { applyLayout(lastLayout); redrawStatic() }, scrolled() { onScroll() }, fire(type, detail) { window.dispatchEvent(new CustomEvent(type, { detail })) },
     flushSave, retry() {syncBookToDoc(lastLayout.docId)},
     state() { return {book, dirty, pendingWrite, loadedDoc} }
   })`, solace)
@@ -205,6 +245,701 @@ test('落笔后未抬手翻页：该笔作废，不得把旧页坐标提交进�
   const st = api.state()
   assert.ok(!st.book.pages[2] || st.book.pages[2].strokes.length === 0)
   assert.ok(!st.dirty) // 作废的笔画不触发保存
+})
+
+test('活动笔画（INK-V2 §4）：落笔即有墨点画布、合并采样逐个进笔画、按屏幕半像素抽稀、活动画布只盖包围盒、抬手释放', async () => {
+  const { api } = inkHarness({
+    readAnnotations: async () => ({ version: 1, pages: {} }),
+    writeAnnotations: async () => {}
+  })
+  api.setup(layout) // 100×100：1 页面单位 = 1 设备像素 = 1 CSS 像素
+  await settle()
+  const touch = (x, y) => ({ pointerId: 1, pointerType: 'touch', button: 0, clientX: x, clientY: y, pressure: 0.5, preventDefault () {} })
+  api.pick('hl')
+  api.down(touch(10, 10))
+  const live = api.live()
+  assert.ok(live.width > 0 && live.height > 0, '落笔即铺活动画布（首点墨点）')
+  // 这张测试页只有 100 设备像素宽高：余量下限（96）直接铺满整页。
+  // 「只盖笔画」见下一个用例（真实尺寸的页面）
+  assert.deepEqual([live.width, live.height], [100, 100])
+  assert.equal(api.stroke().model, null) // 荧光笔不用线宽模型
+  // 「装得下就不重铺」在这张测试页上看不出区别（只有 100 设备像素宽高，重铺也
+  // 被裁回同一尺寸）——数 width 的赋值次数才看得出来
+  let lays = 0
+  let liveW = live.width
+  Object.defineProperty(live, 'width', { get: () => liveW, set: (v) => { liveW = v; lays++ }, configurable: true })
+  // 一次 pointermove 带回两个子采样 + 事件自身：三个都进笔画
+  const ev = touch(40, 30)
+  ev.getCoalescedEvents = () => [touch(20, 14), touch(30, 22)]
+  api.move(ev)
+  const xy = () => [...api.stroke().pts].flatMap(p => [p.x, p.y].map(v => Math.round(v * 1e6) / 1e6)) // 矩形换算有浮点尾差；展开成测试域数组（vm 里的数组原型不同）
+  assert.deepEqual(xy(), [10, 10, 20, 14, 30, 22, 40, 30])
+  assert.equal(lays, 0, '装得下就不重铺')
+  // 抽稀：屏上移动不足半个 CSS 像素的不采
+  api.move(touch(40.2, 30.1))
+  assert.equal(api.stroke().pts.length, 4)
+  api.move(touch(45, 30))
+  assert.equal(api.stroke().pts.length, 5)
+  api.up(touch(45, 30))
+  assert.equal(live.width, 0, '抬手即释放活动画布')
+  assert.deepEqual([...api.strokes()[0].pts].map(v => Math.round(v * 1e6) / 1e6), [10, 10, 20, 14, 30, 22, 40, 30, 45, 30])
+  // 手指的笔：有线宽模型；首点压感已定
+  api.pick('pen')
+  api.down(touch(10, 10))
+  assert.ok(api.stroke().model)
+  assert.equal(typeof api.stroke().pts[0].sp, 'number')
+  api.up(touch(10, 10))
+  assert.equal(api.strokes().length, 2)
+})
+
+// 同一份设备像素下的盒子（100×100 的页面、栅格 1200×1200、每单位 12 设备像素），两种
+// 显示尺寸：u = cssW / W 是每个设备像素占的 CSS 尺寸，画布的位置与尺寸都要乘上它
+for (const [name, cssW, dpr, u] of [['u = 1', 1200, 1, 1], ['u = 0.4（dpr 2.5）', 480, 2.5, 0.4]]) {
+  test(`活动画布的盒子按设备像素算（${name}）：画布位置与尺寸都按设备像素定、按 CSS 尺寸显示`, async () => {
+    // 笔宽 2.5 → 半线宽 1.25 单位 = 15 像素
+    const { api } = inkHarness({ readAnnotations: async () => ({ version: 1, pages: {} }), writeAnnotations: async () => {} })
+    api.window().devicePixelRatio = dpr // 墨迹栅格 W = round(cssW × dpr) = 1200
+    api.setup({ ...layout, w: 1200, h: 1200, cssW, cssH: cssW })
+    await settle()
+    // 桩的画布矩形宽高恒为 100，客户端坐标即页面单位：页面 (30,30)→(60,45) 单位 = 设备 (360,360)→(720,540)
+    const t = (x, y) => ({ pointerId: 1, pointerType: 'touch', button: 0, clientX: x, clientY: y, pressure: 0.5, preventDefault () {} })
+    api.down(t(30, 30))
+    api.move(t(60, 45))
+    const live = api.live()
+    // 外扩 ceil(1.25×12)+2 = 17 像素：需求 (343,343) 起、394×214；
+    // 首点时的盒子装不下 → 按需求重铺：横向余量 394×25% = 98.5、纵向取下限 96
+    // → 左缘 floor(343 − 98.5) = 244、右缘 ceil(343 + 394 + 98.5) = 836；上缘 343 − 96 = 247、下缘 ceil(343 + 214 + 96) = 653
+    assert.equal(live.width, 592)
+    assert.equal(live.height, 406)
+    const px = (v) => parseFloat(v)
+    assert.ok(Math.abs(px(live.style.left) - 244 * u) < 1e-9, live.style.left)
+    assert.ok(Math.abs(px(live.style.top) - 247 * u) < 1e-9, live.style.top)
+    assert.ok(Math.abs(px(live.style.width) - 592 * u) < 1e-9, live.style.width)
+    assert.ok(Math.abs(px(live.style.height) - 406 * u) < 1e-9, live.style.height)
+    api.up(t(60, 45))
+  })
+}
+
+test('活动画布重铺：旧位图搬进新盒子、不清空、只补画新段；盒子不超出页面；抬笔释放暂存画布', async () => {
+  // 100×100 的页面显示成 1000×1000（每单位 10 设备像素）；荧光笔宽 12 → 半线宽 6 单位 = 60 像素
+  const { api } = inkHarness({ readAnnotations: async () => ({ version: 1, pages: {} }), writeAnnotations: async () => {} })
+  api.setup({ ...layout, w: 1000, h: 1000, cssW: 1000, cssH: 1000 })
+  await settle()
+  api.pick('hl')
+  const calls = []
+  const record = tag => new Proxy({}, { get: (_, name) => (...args) => { calls.push([tag, name, ...args]) } })
+  const mute = () => new Proxy({}, { get: () => () => {} })
+  let recording = false
+  const live = api.live()
+  live.getContext = () => (recording ? record('live') : mute())
+  const t = (x, y) => ({ pointerId: 1, pointerType: 'touch', button: 0, clientX: x, clientY: y, pressure: 0.5, preventDefault () {} })
+  const boxOf = () => [live.style.left, live.style.top, live.width, live.height]
+  api.down(t(30, 30))
+  // 落笔：首点 + 半线宽 62 像素，余量取下限 96 → (142,142) 起 316×316
+  assert.deepEqual(boxOf(), ['142px', '142px', 316, 316])
+  api.move(t(60, 30))
+  // 第一次重铺：需求 (238,238) 起 424×124；横向余量 424×25% = 106、纵向取下限 96 → (132,142) 起 636×316
+  assert.deepEqual(boxOf(), ['132px', '142px', 636, 316])
+  const scratch = api.scratch()
+  assert.ok(scratch, '重铺用了暂存画布')
+  scratch.getContext = () => (recording ? record('scratch') : mute())
+  recording = true
+  api.move(t(90, 30))
+  recording = false
+  // 第二次重铺：需求 (238,238) 起 724×124，右缘探出页边 → 裁到 1000：横向余量 724×25% = 181
+  // → 左缘 238 − 181 = 57；纵向不变
+  assert.deepEqual(boxOf(), ['57px', '142px', 943, 316])
+  const pick = tag => calls.filter(c => c[0] === tag).map(c => [c[1], ...c.slice(2)])
+  // 暂存画布：收下旧位图（先清出自己的区域）
+  assert.ok(pick('scratch').some(c => c[0] === 'clearRect' && c.slice(1).join() === '0,0,636,316'), '暂存画布先清空')
+  assert.ok(pick('scratch').some(c => c[0] === 'drawImage' && c[1] === live && c[2] === 0 && c[3] === 0), '旧位图挪到暂存画布')
+  // 新画布：按两个盒子的原点差把旧位图搬回来（132 − 57 = 75）；不清空、只补画新增的一段
+  const liveCalls = pick('live')
+  assert.ok(liveCalls.some(c => c[0] === 'drawImage' && c[1] === scratch && c.slice(2).join() === '0,0,636,316,75,0,636,316'), '旧位图按原点差平移搬进新盒子')
+  assert.ok(!liveCalls.some(c => c[0] === 'clearRect'), '不清空（从头补画才会清空）')
+  assert.equal(liveCalls.filter(c => c[0] === 'stroke').length, 1, '只补画新增的一段')
+  api.up(t(90, 30))
+  assert.equal(scratch.width, 0, '抬笔释放暂存画布')
+  // 手指的笔：起笔阶段压感链还会整条改写（dirty），重铺只能从头补画，不搬位图
+  api.pick('pen')
+  calls.length = 0
+  api.down(t(10, 50))
+  calls.length = 0
+  recording = true
+  api.move(t(46, 50))
+  recording = false
+  const penCalls = pick('live')
+  assert.ok(penCalls.some(c => c[0] === 'clearRect' && c[3] > 300), '从头补画：先清空新画布')
+  assert.ok(!penCalls.some(c => c[0] === 'drawImage'), '不搬位图')
+  api.up(t(46, 50))
+})
+
+test('页面位置取亚像素精确值：居中在半像素上的页面，墨迹层按「内距 + auto 外边距」摆，不用取整的 offsetLeft', async () => {
+  const h = inkHarness({ readAnnotations: async () => ({ version: 1, pages: {} }), writeAnnotations: async () => {} })
+  h.api.setup({ ...layout, w: 400, h: 400, cssW: 400, cssH: 400 }) // 400×400 的页面在 100 宽的滚动窗口里（桩）
+  await settle()
+  // 没有 getComputedStyle（替身环境）：退回 offsetLeft（setup 里设的 18）
+  assert.equal(h.api.layerEl().style.left, '18px')
+  // 页面比窗口窄、靠 auto 外边距居中在半像素上：offsetLeft 取整成 141，精确值是 140.512
+  h.api.canvas().offsetLeft = 141
+  h.context.getComputedStyle = el => el === h.api.host()
+    ? { paddingLeft: '18px', paddingTop: '18px', paddingRight: '18px', paddingBottom: '18px' }
+    : { marginLeft: '122.512px', marginTop: '0px', marginRight: '122.512px', marginBottom: '0px' }
+  h.api.place()
+  assert.equal(h.api.layerEl().style.left, '140.512px')
+  assert.equal(h.api.layerEl().style.top, '18px')
+})
+
+/* ---- 双指导航：平移 + 捏合缩放（INK-V2 §6）、静态层视口化（§7） ---- */
+
+const finger = (id, x, y) => ({ pointerId: id, pointerType: 'touch', button: 0, clientX: x, clientY: y, pressure: 0.5, preventDefault () {} })
+
+// 桩上的画布矩形：跟着滚动走（真实布局里滚动就是这样一个效果）；变换模式的手势
+// 期间再套上 CSS 变换——真实浏览器里 getBoundingClientRect 给的是变换后的盒子
+function canvasRectOf (api, host) {
+  const d = api.layout()
+  const n = api.nav()
+  const st = api.body.style
+  const num = (k) => parseFloat(st.getPropertyValue(k)) || 0
+  const zooming = !!n && n.mode === 'transform'
+  const r = zooming ? num('--pz-r') || 1 : 1
+  const o = zooming && n.anchor ? n.anchor : { x: 0, y: 0 } // 切换的那一瞬间锚点还没写入
+  return {
+    left: 18 - host.scrollLeft + num('--pz-dx') + (1 - r) * o.x,
+    top: 18 - host.scrollTop + num('--pz-dy') + (1 - r) * o.y,
+    width: d.cssW * r, height: d.cssH * r
+  }
+}
+
+// 导航用例的环境。两件事按真实浏览器来：
+// ① rAF 排队、手动「过帧」——两指的指针事件在同一帧内逐个派发完才轮到 rAF，
+//    捏合判定在帧末做。同步执行的 rAF 会让它退化成逐事件判定（决策 17 之前的
+//    语义），用例锁住的就是替身时序而不是真机时序
+// ② 滚动位置被钳在滚动范围内——浏览器就是这样，「折算成滚动不出界才免重渲染」
+//    与「快照按想要的位置摆」都依赖它
+async function navHarness (opts = {}) {
+  const zooms = []
+  const h = inkHarness({ readAnnotations: async () => ({ version: 1, pages: {} }), writeAnnotations: async () => {} })
+  h.context.window.__previewZoomTo = (scale) => { zooms.push(scale); return true }
+  h.api.setup(layout) // 100×100：1 页面单位 = 1 设备像素 = 1 CSS 像素，当前比例 1
+  await settle()
+  const host = h.api.host()
+  let sx = 0
+  let sy = 0
+  const clamp = (v, size, client) => Math.max(0, Math.min(Math.max(0, size - client), v))
+  Object.defineProperty(host, 'scrollLeft', { get: () => sx, set: (v) => { sx = clamp(v, host.scrollWidth, host.clientWidth) }, configurable: true })
+  Object.defineProperty(host, 'scrollTop', { get: () => sy, set: (v) => { sy = clamp(v, host.scrollHeight, host.clientHeight) }, configurable: true })
+  h.api.canvas().getBoundingClientRect = () => canvasRectOf(h.api, host)
+  const frames = []
+  let seq = 0
+  h.context.requestAnimationFrame = (fn) => { frames.push({ id: ++seq, fn }); return seq }
+  h.context.cancelAnimationFrame = (id) => { const i = frames.findIndex(f => f.id === id); if (i >= 0) frames.splice(i, 1) }
+  const frame = () => { const due = frames.splice(0); for (const f of due) f.fn() }
+  if (!opts.blank) {
+    // 先画一笔，让页面有墨迹（手势画布要建）。抬笔即提交，不依赖过帧
+    h.api.pick('pen')
+    h.api.down(finger(1, 10, 10)); h.api.move(finger(1, 60, 60)); h.api.up(finger(1, 60, 60))
+    frame() // 活动层排着的帧在这里空转掉（笔画已提交）
+    assert.equal(h.api.strokes().length, 1)
+  }
+  return { api: h.api, zooms, host, context: h.context, frame, timers: h.timers }
+}
+
+test('双指纯平移：直接改滚动（横竖都能走），不进变换模式、不触发重渲染', async () => {
+  const { api, zooms, host, frame } = await navHarness()
+  host.scrollLeft = 100
+  host.scrollTop = 300
+  api.down(finger(1, 300, 300))
+  api.down(finger(2, 500, 300)) // 第二指落下：进入导航（间距 200）
+  frame()
+  assert.equal(api.nav().mode, 'pan')
+  api.move(finger(1, 310, 280))
+  api.move(finger(2, 510, 280)) // 两指同帧同向上移 20、右移 10：间距仍是 200
+  frame()
+  assert.equal(api.nav().mode, 'pan')
+  assert.equal(host.scrollTop, 320) // 内容跟着手指走：上移 20 → 滚动增大 20
+  assert.equal(host.scrollLeft, 90)
+  assert.ok(!api.body.classList.contains('ink-zooming'))
+  api.up(finger(1, 310, 280)) // 任一指抬起即结束
+  assert.equal(api.nav(), null)
+  assert.equal(api.settling(), false)
+  assert.equal(zooms.length, 0)
+})
+
+test('双指捏合：帧末切到变换模式；抬指后按比例重渲染，新布局按锚点恢复滚动，首次渲染后撤快照', async () => {
+  const { api, zooms, host, frame } = await navHarness()
+  host.scrollLeft = 40
+  api.down(finger(1, 30, 50))
+  api.down(finger(2, 70, 50)) // 间距 40，中点 (50, 50)
+  // 平移阶段：两指同帧左移 10，间距不变 → 帧末仍是平移；内容跟着手指走（滚动 40 → 50）
+  api.move(finger(1, 20, 50))
+  api.move(finger(2, 60, 50))
+  frame()
+  assert.equal(api.nav().mode, 'pan')
+  assert.equal(host.scrollLeft, 50)
+  // 同帧张开到间距 100（越过阈值 max(16px, 5%)）且中点右移 20：这一帧先按平移滚了
+  // （50 → 30，切换前的滚动保留），帧末才切到变换模式，基线取帧末位置
+  api.move(finger(1, 10, 50))
+  api.move(finger(2, 110, 50))
+  assert.equal(api.nav().mode, 'pan', '帧末之前不切')
+  frame()
+  assert.equal(api.nav().mode, 'transform')
+  assert.equal(api.body.style.getPropertyValue('--pz-r'), '1') // 切换瞬间变换是恒等
+  assert.equal(host.scrollLeft, 30)
+  // 张到间距 200（×2），中点右移 30、下移 10
+  api.move(finger(1, -10, 60))
+  api.move(finger(2, 190, 60))
+  const n = api.nav()
+  assert.ok(Math.abs(n.r - 2) < 1e-9)
+  assert.ok(Math.abs(n.scale - 2) < 1e-9)
+  assert.ok(api.body.classList.contains('ink-zooming'))
+  assert.ok(Math.abs(Number(api.body.style.getPropertyValue('--pz-r')) - 2) < 1e-9)
+  // 锚点 = 切换时中点相对画布 (60 + 12, 50 − 18) = (72, 32)，页面盒子 (18 − 30, 18) = (−12, 18)：
+  // 前缘 = −12 + 30 − 72 = −54，在可滚范围 [−118, 18] 内 → 不约束
+  assert.equal(n.dx, 30)
+  assert.equal(n.dy, 10)
+  assert.equal(api.body.style.getPropertyValue('--pz-dx'), '30px')
+  assert.equal(api.body.style.getPropertyValue('--pz-dy'), '10px')
+  assert.ok(api.gesture().width > 0, '有墨迹的页建整页手势画布')
+  assert.equal(host.scrollTop, 0, '变换模式不再动滚动条')
+  // 抬指：提交
+  api.up(finger(1, -10, 60))
+  assert.equal(api.nav(), null)
+  assert.equal(zooms.length, 1) // __previewZoomTo(起始比例 × 倍率)
+  assert.ok(Math.abs(zooms[0] - 2) < 1e-9)
+  assert.equal(api.settling(), true)
+  assert.ok(api.snap(), '快照盖住滚动窗口')
+  assert.ok(!api.body.classList.contains('ink-zooming'))
+  assert.equal(api.body.style.getPropertyValue('--pz-r'), '')
+  assert.equal(api.gesture().width, 0, '手势画布已释放')
+  // 新布局到达（×2）：锚点此刻在滚动窗口 (−12 + 72 + 30, 18 + 32 + 10) = (90, 60)；
+  // 新布局下 2 × (72, 32) 仍要落在那里 → 滚动 = (18 + 144 − 90, 18 + 64 − 60) = (72, 22)。
+  // 手势期间的页面左缘 −12 + 30 − 72 = −54，落定后 18 − 72 = −54：不跳
+  api.fire('solace-ink-layout', { ...layout, w: 200, h: 200, cssW: 200, cssH: 200 })
+  assert.equal(host.scrollLeft, 72)
+  assert.equal(host.scrollTop, 22)
+  assert.equal(api.settling(), true, '首次渲染前快照继续盖着')
+  assert.equal(api.staticCv().width, 200, '放大后整页仍在预算内：静态层是整页')
+  api.fire('solace-page-rendered', { page: 1, ok: true, cssW: 200 })
+  assert.equal(api.settling(), false)
+  assert.equal(api.snap(), null, '渲染完成即撤快照')
+})
+
+test('捏合后比例回到切换时的值：只算平移，折算成滚动、不重渲染', async () => {
+  const { api, zooms, host, frame } = await navHarness()
+  host.scrollLeft = 20
+  host.scrollTop = 30
+  api.down(finger(1, 130, 50))
+  api.down(finger(2, 170, 50)) // 间距 40
+  api.move(finger(1, 100, 50))
+  api.move(finger(2, 200, 50)) // 同帧张开到间距 100，中点不动：帧末切到变换模式
+  frame()
+  assert.equal(api.nav().mode, 'transform')
+  api.move(finger(1, 95, 50))
+  api.move(finger(2, 245, 50)) // 间距 150（×1.5），中点右移 20
+  api.move(finger(1, 120, 60))
+  api.move(finger(2, 220, 60)) // 间距合回 100（×1），相对切换时右移 20、下移 10
+  assert.ok(Math.abs(api.nav().r - 1) < 1e-9)
+  api.up(finger(1, 120, 60))
+  assert.equal(zooms.length, 0)
+  assert.equal(api.settling(), false)
+  assert.equal(api.snap(), null)
+  assert.ok(!api.body.classList.contains('ink-zooming'))
+  assert.equal(host.scrollLeft, 0) // 切换时在 20；内容跟着手指右移 20 → 0
+  assert.equal(host.scrollTop, 20) // 跟着下移 10 → 滚动减小 10
+})
+
+test('捏合判定在帧末：两指逐个到达造成的间距瞬变不算捏合；帧末间距仍变才切换；没等到帧末就抬指不再判', async () => {
+  const { api, zooms, host, frame } = await navHarness()
+  host.scrollLeft = 200
+  api.down(finger(1, 300, 300))
+  api.down(finger(2, 600, 300)) // 间距 300，两指横向排开
+  // 沿两指连线方向的快速平移：第一指先到（间距瞬时 270，越过阈值 max(16, 15)）……
+  api.move(finger(1, 330, 300))
+  assert.equal(api.nav().mode, 'pan', '逐事件不判定')
+  // ……第二指同帧跟上，间距回到 300
+  api.move(finger(2, 630, 300))
+  assert.equal(api.nav().mode, 'pan', '帧末之前不切')
+  frame()
+  assert.equal(api.nav().mode, 'pan', '帧末间距没变：仍是平移，不是捏合')
+  assert.equal(host.scrollLeft, 170) // 内容跟着手指右移 30
+  assert.ok(!api.body.classList.contains('ink-zooming'))
+  // 真捏合：两指同帧张开到 460，帧末间距变了才切；基线取帧末位置
+  api.move(finger(1, 250, 300))
+  api.move(finger(2, 710, 300))
+  assert.equal(api.nav().mode, 'pan', '帧末之前不切')
+  frame()
+  assert.equal(api.nav().mode, 'transform')
+  assert.ok(Math.abs(api.nav().r - 1) < 1e-9, '切换瞬间变换是恒等')
+  assert.equal(host.scrollLeft, 170, '切换不动滚动')
+  api.up(finger(1, 250, 300)) // 比例没变：折算成滚动，不重渲染
+  assert.equal(zooms.length, 0)
+  assert.equal(api.nav(), null)
+  assert.ok(!api.body.classList.contains('ink-zooming'))
+  // 没等到帧末就抬指：平移模式直接结束，排队的检查作废（不切换、不报错）
+  host.scrollLeft = 200
+  api.down(finger(1, 300, 300))
+  api.down(finger(2, 600, 300))
+  api.move(finger(1, 0, 300)) // 一指张开 300
+  assert.equal(api.nav().mode, 'pan')
+  api.up(finger(2, 600, 300))
+  assert.equal(api.nav(), null)
+  frame()
+  assert.ok(!api.body.classList.contains('ink-zooming'))
+  assert.equal(zooms.length, 0)
+})
+
+test('导航被取消（退出标注）：还原到手势前——摘类、清变量、释放手势画布、滚回原位，不提交缩放', async () => {
+  const { api, zooms, host, frame } = await navHarness()
+  host.scrollTop = 200
+  api.down(finger(1, 30, 50))
+  api.down(finger(2, 70, 50))
+  api.move(finger(1, 10, 50))
+  api.move(finger(2, 110, 50)) // 同帧张开到间距 100
+  frame()
+  api.move(finger(1, -40, 50))
+  api.move(finger(2, 160, 50)) // ×2
+  assert.equal(api.nav().mode, 'transform')
+  host.scrollTop = 260 // 手势期间任何滚动改动都不算数
+  api.fire('solace-ink-exit-request', {}) // 返回键：退出标注
+  assert.equal(api.nav(), null)
+  assert.equal(api.settling(), false)
+  assert.equal(zooms.length, 0)
+  assert.ok(!api.body.classList.contains('ink-zooming'))
+  assert.equal(api.body.style.getPropertyValue('--pz-r'), '')
+  assert.equal(api.gesture().width, 0)
+  assert.equal(host.scrollTop, 200)
+})
+
+test('手写笔落下：导航立即结束并提交；落定期间不起笔、不进入新的导航', async () => {
+  const { api, zooms, frame } = await navHarness()
+  api.down(finger(1, 30, 50))
+  api.down(finger(2, 70, 50))
+  api.move(finger(1, 10, 50))
+  api.move(finger(2, 110, 50)) // 同帧张开到间距 100
+  frame()
+  api.move(finger(1, -40, 50))
+  api.move(finger(2, 160, 50)) // ×2
+  assert.equal(api.nav().mode, 'transform')
+  const pen = { pointerId: 9, pointerType: 'pen', button: 0, clientX: 10, clientY: 10, pressure: 0.5, preventDefault () {} }
+  api.down(pen)
+  assert.equal(api.nav(), null)
+  assert.equal(zooms.length, 1) // 捏合已提交
+  assert.equal(api.settling(), true)
+  // 落定期间：新的双指不进入导航，落笔也不起
+  api.up(pen)
+  api.down(finger(3, 100, 100))
+  api.down(finger(4, 300, 300))
+  assert.equal(api.nav(), null)
+  assert.equal(api.stroke(), null)
+})
+
+test('缩放钩子缺席：按取消处理（撤快照、滚回手势前）', async () => {
+  const { api, host, frame } = await navHarness()
+  api.window().__previewZoomTo = undefined
+  host.scrollTop = 200
+  api.down(finger(1, 30, 50))
+  api.down(finger(2, 70, 50))
+  api.move(finger(1, 10, 50))
+  api.move(finger(2, 110, 50)) // 同帧张开到间距 100
+  frame()
+  api.move(finger(1, -40, 50))
+  api.move(finger(2, 160, 50)) // ×2
+  api.up(finger(1, -40, 50))
+  assert.equal(api.settling(), false)
+  assert.equal(api.snap(), null)
+  assert.ok(!api.body.classList.contains('ink-zooming'))
+  assert.equal(host.scrollTop, 200)
+})
+
+test('静态层视口化：放大后只画可见区域加余量；滚动进到余量内半区时帧末重铺区域', async () => {
+  const { api, host, frame } = await navHarness()
+  // 放大到整页 6000×8000（4800 万像素，远超 1000 万预算）
+  api.turn({ ...layout, w: 6000, h: 8000, cssW: 6000, cssH: 8000, baseW: 600, baseH: 800 })
+  api.relayout()
+  let r = api.region()
+  // 可见区域在页面局部 −18..82（页面左上有 18 的内距），裁到页边 0..82，四周余量 25 → 0..107
+  assert.deepEqual([r.x, r.y, r.w, r.h], [0, 0, 107, 107])
+  assert.equal(api.staticCv().width, 107)
+  // 滚到离区域下缘不足一半余量：帧末重铺（区域随新的可见区域下移）
+  host.scrollTop = 30
+  api.scrolled()
+  assert.deepEqual([api.region().y, api.region().h], [0, 107], '帧末之前不重铺')
+  frame()
+  r = api.region()
+  assert.deepEqual([r.x, r.y, r.w, r.h], [0, 0, 107, 137]) // 可见 12..112，余量 25 → 0..137
+  assert.equal(api.staticCv().height, 137)
+})
+
+// 视口化的静态层（整页 6000×8000，超预算）停在滚动 (300, 500)：可见区域在页面局部
+// 282..382 × 482..582，区域 = 可见区域 + 四周 25 的余量 = (257, 457) 起 150×150
+const BIG = { ...layout, w: 6000, h: 8000, cssW: 6000, cssH: 8000, baseW: 600, baseH: 800 }
+const layerBox = (api) => [api.layerEl().style.left, api.layerEl().style.top, api.layerEl().style.width, api.layerEl().style.height]
+const WINDOWED_BOX = ['275px', '475px', '150px', '150px']
+const WHOLE_PAGE_BOX = ['18px', '18px', '6000px', '8000px']
+async function windowedHarness () {
+  const h = await navHarness()
+  h.api.turn(BIG)
+  h.host.scrollLeft = 300
+  h.host.scrollTop = 500
+  h.api.relayout()
+  assert.deepEqual([h.api.region().x, h.api.region().y], [257, 457])
+  assert.deepEqual(layerBox(h.api), WINDOWED_BOX)
+  // 记录静态画布上的调用。桩里的 getStroke 给空轮廓、画不出笔画，所以「补画过」
+  // 以整幅重画的清空动作为准（redrawStatic 先清后画）
+  const calls = []
+  h.api.staticCv().getContext = () => new Proxy({}, { get: (_, name) => (...args) => { calls.push(name) } })
+  return { ...h, calls, repainted: () => calls.includes('clearRect') }
+}
+
+// 两指同帧张开（间距 40 → 60），帧末切到变换模式
+function enterTransform (api, frame, second = finger(2, 110, 60)) {
+  api.down(finger(1, 60, 60))
+  api.down(finger(2, 100, 60)) // 间距 40
+  api.move(finger(1, 50, 60))
+  api.move(second)
+  frame()
+  assert.equal(api.nav().mode, 'transform')
+}
+
+test('视口化的静态层：平移途中带一次捏合又合回——收尾时换了区域，必须补画（否则整层空白）', async () => {
+  const { api, host, frame, calls, repainted } = await windowedHarness()
+  api.down(finger(1, 60, 60))
+  api.down(finger(2, 100, 60)) // 间距 40
+  // 平移阶段：两指同帧左上移 (200, 300) → 滚动到 (500, 800)，间距不变
+  api.move(finger(1, -140, -240))
+  api.move(finger(2, -100, -240))
+  frame()
+  assert.equal(api.nav().mode, 'pan')
+  assert.deepEqual([host.scrollLeft, host.scrollTop], [500, 800])
+  // 同帧张开到间距 60：切到变换模式（图层盒子被撑成整页）
+  api.move(finger(1, -150, -240))
+  api.move(finger(2, -90, -240))
+  frame()
+  assert.equal(api.nav().mode, 'transform')
+  assert.deepEqual(layerBox(api), WHOLE_PAGE_BOX)
+  calls.length = 0
+  api.up(finger(1, -150, -240)) // 比例没变：折算成滚动，不重渲染
+  assert.equal(api.settling(), false)
+  assert.deepEqual([host.scrollLeft, host.scrollTop], [500, 800])
+  // 可见区域挪到了 482..582 × 782..882，区域跟着换：画布被重设过（位图清空），必须补画
+  assert.deepEqual([api.region().x, api.region().y], [457, 757])
+  assert.deepEqual(layerBox(api), ['475px', '775px', '150px', '150px'], '图层盒子回到区域盒子')
+  assert.ok(repainted(), '收尾补画静态层')
+})
+
+test('视口化的静态层：导航被取消——区域没换，图层盒子也要摆回区域盒子', async () => {
+  const { api, host, frame, repainted } = await windowedHarness()
+  enterTransform(api, frame)
+  assert.deepEqual(layerBox(api), WHOLE_PAGE_BOX, '手势期间盒子是整页')
+  api.fire('solace-ink-exit-request', {}) // 返回键：取消
+  assert.equal(api.nav(), null)
+  assert.deepEqual(layerBox(api), WINDOWED_BOX)
+  assert.deepEqual([host.scrollLeft, host.scrollTop], [300, 500])
+  assert.equal(api.staticCv().style.visibility, '')
+  assert.ok(repainted(), '收尾补画，静态层可见且带着墨迹')
+})
+
+test('变换手势进行中来了新布局（在途渲染这时才开始、旋转）：只记下，不碰图层；收尾时按最新布局铺', async () => {
+  const { api, host, frame, calls, repainted } = await windowedHarness()
+  enterTransform(api, frame)
+  api.move(finger(1, -40, 60))
+  api.move(finger(2, 200, 60)) // ×3：画布此刻带着手势变换
+  calls.length = 0
+  api.fire('solace-ink-layout', { ...BIG, w: 3000, h: 4000, cssW: 3000, cssH: 4000 })
+  assert.deepEqual(layerBox(api), WHOLE_PAGE_BOX, '手势期间图层盒子不动（按变换后的画布矩形算出来的区域是错的）')
+  assert.equal(calls.length, 0, '不白画')
+  assert.equal(api.layout().cssW, 3000, '新布局已记下')
+  api.up(finger(1, -40, 60)) // 比例没变 → 折算成滚动；收尾按最新布局铺
+  assert.deepEqual(layerBox(api), WINDOWED_BOX)
+  assert.ok(repainted(), '收尾补画')
+})
+
+test('布局事件落在沉浸过渡窗口里：画布盒子还在变，按它算的区域不作数——盒子稳定后按终态重铺', async () => {
+  const { api, host, timers, calls } = await windowedHarness()
+  // 进/出沉浸后的 900ms 里画布尺寸走 CSS 过渡：布局事件那一刻读到的是旧盒子
+  let transitional = true
+  api.canvas().getBoundingClientRect = () => (transitional ? { left: 326, top: 72, width: 459, height: 594 } : canvasRectOf(api, host))
+  calls.length = 0
+  api.fire('solace-ink-layout', { ...BIG })
+  assert.deepEqual([api.region().x, api.region().w], [0, 25], '过渡中的盒子把区域算成了窄条')
+  transitional = false // 过渡结束：画布到了终态位置
+  for (const fn of [...timers.values()]) fn() // 400ms 后的复查
+  assert.deepEqual([api.region().x, api.region().y], [257, 457], '稳定后按终态盒子重算区域')
+  assert.deepEqual(layerBox(api), WINDOWED_BOX)
+  assert.equal(calls.filter((c) => c === 'clearRect').length, 2, '布局时画一遍，稳定后重铺一遍')
+})
+
+test('画布盒子没变过的布局不重铺：400ms 后的复查是空操作', async () => {
+  const { api, timers, calls } = await windowedHarness()
+  calls.length = 0
+  api.fire('solace-ink-layout', { ...BIG })
+  assert.equal(calls.filter((c) => c === 'clearRect').length, 1)
+  for (const fn of [...timers.values()]) fn()
+  assert.equal(calls.filter((c) => c === 'clearRect').length, 1)
+})
+
+test('布局事件落在沉浸过渡窗口里：跟随循环不退场，墨迹层继续贴着过渡中的画布走', async () => {
+  const { api, frame } = await navHarness()
+  let rect = { left: 18, top: 18, width: 100, height: 100 }
+  api.canvas().getBoundingClientRect = () => rect
+  api.body.classList.add('imm-resize') // 进/出沉浸后的 900ms 窗口
+  api.fire('solace-preview-follow', {}) // immersive.js 的过渡跟随脉冲：ink.js 起一段逐帧跟随
+  api.fire('solace-ink-layout', { ...layout })
+  assert.equal(api.layerEl().style.top, '18px')
+  rect = { left: 18, top: 0, width: 100, height: 100 } // 内距过渡中：画布上移 18
+  frame()
+  frame()
+  assert.equal(api.layerEl().style.top, '0px', '跟随循环还在：图层贴着画布')
+})
+
+test('平移约束：缩到比滚动窗口窄时，页面按落定后的摆法（横向居中、纵向贴顶）走，落定后位置不变', async () => {
+  const { api, zooms, host, frame } = await navHarness()
+  host.scrollWidth = 136 // 桩的滚动范围跟着布局走：100×100 的页面 + 两侧内距
+  host.scrollHeight = 136
+  api.down(finger(1, 30, 50))
+  api.down(finger(2, 70, 50)) // 间距 40，中点 (50, 50)
+  api.move(finger(1, 40, 50))
+  api.move(finger(2, 60, 50)) // 同帧合拢到间距 20
+  frame()
+  assert.equal(api.nav().mode, 'transform') // 锚点 = 中点相对画布 (32, 32)
+  // 合到一半（×0.5），中点想往右下走 (30, 20)：页面比窗口的可用区（100 − 2×18）窄了，
+  // 落定后只能横向居中、纵向贴顶——手势期间就按那个位置摆
+  api.move(finger(1, 75, 70))
+  api.move(finger(2, 85, 70))
+  const n = api.nav()
+  assert.ok(Math.abs(n.r - 0.5) < 1e-9)
+  assert.ok(Math.abs(n.dx + 9) < 1e-9) // 想走 +30，被约束到 −9：页面左缘 = 18 + (64 − 50) / 2 = 25
+  assert.ok(Math.abs(n.dy + 16) < 1e-9) // 想走 +20，被约束到 −16：页面上缘 = 18
+  const edgeDuring = [18 + n.dx + (1 - n.r) * 32, 18 + n.dy + (1 - n.r) * 32]
+  api.up(finger(1, 75, 70))
+  assert.ok(Math.abs(zooms[0] - 0.5) < 1e-9)
+  // 新布局（50×50）装进窗口：滚动被钳到 0，页面横向居中在 25、纵向贴顶 18
+  host.scrollWidth = 86
+  host.scrollHeight = 86
+  api.canvas().offsetLeft = 25
+  api.fire('solace-ink-layout', { ...layout, w: 50, h: 50, cssW: 50, cssH: 50 })
+  assert.deepEqual([host.scrollLeft, host.scrollTop], [0, 0])
+  assert.deepEqual([25 - host.scrollLeft, 18 - host.scrollTop], edgeDuring, '落定不跳：页面左上角与手势中重合')
+})
+
+test('页面居中在半像素上：合回基线后图层按精确位置摆；放大到上限落定，页面位置与手势中一致（不跳）', async () => {
+  const { api, zooms, host, frame, context } = await navHarness()
+  // 1001×301 的滚动窗口（内距 18）：400×400 的页面横向靠 auto 外边距居中在
+  // 18 + (965 − 400) / 2 = 300.5（offsetLeft 把它取整成 301），纵向高出窗口、可滚 135
+  api.turn({ ...layout, w: 400, h: 400, cssW: 400, cssH: 400 })
+  host.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1001, height: 301 })
+  host.clientWidth = 1001
+  host.clientHeight = 301
+  const pageLeft = () => 18 + Math.max(0, (965 - api.layout().cssW) / 2) // 溢出时 auto 外边距为 0
+  context.getComputedStyle = (el) => el !== host
+    ? { marginLeft: (pageLeft() - 18) + 'px', marginTop: '0px', marginRight: '0px', marginBottom: '0px' }
+    : { paddingLeft: '18px', paddingTop: '18px', paddingRight: '18px', paddingBottom: '18px' }
+  api.canvas().offsetLeft = 301 // 浏览器给的取整值，不该被用到
+  api.canvas().getBoundingClientRect = () => ({ left: pageLeft() - host.scrollLeft, top: 18 - host.scrollTop, width: api.layout().cssW, height: api.layout().cssH })
+  host.scrollWidth = 1001 // 横向装得下（scrollWidth 不小于 clientWidth）
+  host.scrollHeight = 436 // 纵向：页面 + 两侧内距
+  // 合回基线：折算成滚动，收尾时图层盒子按精确位置摆回
+  api.down(finger(1, 400, 150))
+  api.down(finger(2, 440, 150)) // 间距 40
+  api.move(finger(1, 390, 150))
+  api.move(finger(2, 450, 150)) // 同帧张开到间距 60，中点 (420, 150)
+  frame()
+  api.move(finger(1, 390, 140))
+  api.move(finger(2, 450, 140)) // 间距不变，中点上移 10
+  api.up(finger(1, 390, 140))
+  api.up(finger(2, 450, 140))
+  assert.equal(zooms.length, 0)
+  assert.deepEqual([host.scrollLeft, host.scrollTop], [0, 10])
+  assert.equal(api.layerEl().style.left, '300.5px')
+  // 放大到上限（400% × 1.5 = 600%）：落定。锚点 = 切换时中点相对画布 (420 − 300.5, 150 − 8) = (119.5, 142)
+  api.down(finger(1, 400, 150))
+  api.down(finger(2, 440, 150))
+  api.move(finger(1, 390, 150))
+  api.move(finger(2, 450, 150)) // 同帧张开到间距 60
+  frame()
+  api.move(finger(1, 375, 140))
+  api.move(finger(2, 465, 140)) // 间距 90（×1.5），中点上移 10
+  const n = api.nav()
+  // 横向：放大后仍装得进可用区，按落定后的居中位置摆（页面左缘 = 18 + (965 − 600) / 2 = 200.5）；纵向跟手
+  assert.ok(Math.abs(n.dx + 40.25) < 1e-9)
+  assert.equal(n.dy, -10)
+  const edgeDuring = [300.5 + n.dx + (1 - n.r) * 119.5, 8 + n.dy + (1 - n.r) * 142]
+  api.up(finger(1, 375, 140))
+  assert.equal(zooms[0], 6) // 绝对比例 600%
+  host.scrollWidth = 636
+  host.scrollHeight = 636
+  api.fire('solace-ink-layout', { ...layout, w: 600, h: 600, cssW: 600, cssH: 600 })
+  // 1.5 × 锚点仍落在手势结束时的位置 (379.75, 140) → 滚动 = (0, 18 + 213 − 140) = (0, 91)
+  assert.deepEqual([host.scrollLeft, host.scrollTop], [0, 91])
+  assert.deepEqual([pageLeft() - host.scrollLeft, 18 - host.scrollTop], edgeDuring, '落定不跳')
+  assert.equal(api.snap().style.top, '91px', '快照按想要的滚动位置摆')
+})
+
+test('落定期间翻了页：旧页的帧不按锚点恢复滚动、也不算渲染完成；目标页渲染完成才撤快照', async () => {
+  const { api, host, frame } = await navHarness()
+  enterTransform(api, frame)
+  api.move(finger(1, -40, 60))
+  api.move(finger(2, 200, 60)) // ×3
+  api.up(finger(1, -40, 60))
+  assert.equal(api.settling(), true)
+  const snap = api.snap()
+  // 抬指后 0.5 秒内点了下一页：页码指示同步更新为目标页，翻页链路把滚动归零
+  api.jump().value = '2'
+  host.scrollTop = 0
+  // 时序一：缩放那一帧（旧页）的渲染先完成。页码对得上，但用户已经翻走了
+  api.fire('solace-ink-layout', { ...layout, w: 300, h: 300, cssW: 300, cssH: 300 })
+  assert.deepEqual([host.scrollLeft, host.scrollTop], [0, 0], '旧页的帧不按锚点恢复滚动')
+  api.fire('solace-page-rendered', { page: 1, ok: true, cssW: 300 })
+  assert.equal(api.settling(), true, '旧页的帧不算渲染完成：快照继续盖着')
+  assert.equal(api.snap(), snap)
+  // 时序二：目标页的帧到了，渲染完成即撤
+  api.fire('solace-ink-layout', { ...layout, page: 2, w: 300, h: 300, cssW: 300, cssH: 300 })
+  assert.deepEqual([host.scrollLeft, host.scrollTop], [0, 0], '不拿旧页的锚点盖掉新页的滚动位置')
+  api.fire('solace-page-rendered', { page: 2, ok: true, cssW: 300 })
+  assert.equal(api.settling(), false)
+  assert.equal(api.snap(), null)
+})
+
+test('落定后新布局迟迟不到：1.5 秒超时也撤快照，不留永久遮罩；关闭预览时同样立即撤', async () => {
+  let h = await navHarness()
+  enterTransform(h.api, h.frame)
+  h.api.move(finger(1, -40, 60))
+  h.api.move(finger(2, 200, 60)) // ×3
+  h.api.up(finger(1, -40, 60))
+  const snap = h.api.snap()
+  assert.ok(snap, '快照盖住滚动窗口')
+  for (const fn of [...h.timers.values()]) fn() // 定时器到点
+  assert.equal(h.api.settling(), false)
+  assert.equal(h.api.snap(), null)
+  assert.ok(snap.classList.contains('ink-snap-out'), '淡出后才移除')
+  h = await navHarness()
+  enterTransform(h.api, h.frame)
+  h.api.move(finger(1, -40, 60))
+  h.api.move(finger(2, 200, 60))
+  h.api.up(finger(1, -40, 60))
+  assert.ok(h.api.snap())
+  h.api.fire('solace-ink-close', {})
+  assert.equal(h.api.settling(), false)
+  assert.equal(h.api.snap(), null, '快照不残留到下一本')
+})
+
+test('手写笔在屏期间触摸不进入导航（防手掌误触）；没有笔迹的页不建手势画布', async () => {
+  const { api, frame } = await navHarness()
+  const pen = { pointerId: 9, pointerType: 'pen', button: 0, clientX: 10, clientY: 10, pressure: 0.5, preventDefault () {} }
+  api.down(pen) // 笔尖在屏：本会话后续的触摸一律忽略
+  api.down(finger(1, 30, 50))
+  api.down(finger(2, 70, 50))
+  api.move(finger(1, 10, 50))
+  api.move(finger(2, 110, 50))
+  frame()
+  assert.equal(api.nav(), null)
+  api.up(pen) // 抬笔后恢复
+  api.up(finger(1, 10, 50))
+  api.up(finger(2, 110, 50))
+  const blank = await navHarness({ blank: true })
+  enterTransform(blank.api, blank.frame)
+  assert.ok(!blank.api.gesture().width, '没有笔迹的页不建手势画布')
 })
 
 /* ---- 橡皮局部擦拭（矢量切割，拍板 2026-10-07） ---- */

@@ -358,6 +358,13 @@ body,
    已滚到边界后的继续横滑浏览器不消费、回落给 JS 滑动判定翻页。状态类由
    mobile.js 在每页渲染/resize 后按 scrollWidth 核算 */
 #previewBody.pan-x { touch-action: pan-x pan-y; }
+/* 左侧溢出要能滚到（INK-V2 决策 16）：桌面 style.css 的 .preview-body 用
+   justify-content: center 居中，页面宽于视口时溢出部分左右各一半，而滚动
+   条到不了负方向——左侧永远滚不到（真机实测 221% 缺 122px、277% 缺 164px）。
+   改为起点对齐 + 画布自动外边距：窄时照样居中，宽时两侧都可滚。
+   只限直接子级画布（墨迹层画布是绝对定位的孙级，不受影响） */
+#previewBody { justify-content: flex-start; }
+#previewBody > canvas { margin-inline: auto; }
 /* 预览正文区铺不透明底（2026-11-08 频闪修复）：overlay 是半透明遮罩
    （rgba 0.5）、body 原本全透明——页面元素任何半透明瞬间（翻页脉冲/
    动效）都会叠着遮罩透出主界面封面墙。铺 var(--bg) 后半透明期透出的
@@ -690,8 +697,9 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
 .chapter-prompt button.cp-write { background: var(--action); border-color: var(--action); color: #fff; font-size: 13px; }
 .chapter-prompt button:active { transform: scale(0.94); }
 
-/* 标注工具栏：浮在预览底栏上方居中。半透明深底不依赖主题变量，
-   深浅色主题下都可读 */
+/* 标注工具栏：浮在预览底栏上方居中。纯图标（INK-V2 §5）：视觉圆钮 34px，
+   ::after 外扩 5px 把命中区补到 44px（工具簇触发器同法）；九个入口与 ID
+   不变。半透明深底不依赖主题变量，深浅色主题下都可读 */
 .ink-toolbar {
   position: absolute;
   left: 50%;
@@ -701,49 +709,59 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
      下暂开面板时工具栏不得浮在面板上遮挡 */
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
+  gap: 10px;
+  padding: 3px 6px;
   background: var(--overlay-dark);
   border: 1px solid var(--overlay-dark-line);
-  border-radius: 14px;
+  border-radius: 16px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
 }
 .ink-toolbar[hidden] { display: none; }
 .ink-btn {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
   background: transparent;
   color: var(--on-dark);
-  font-size: 14px;
-  font-family: inherit;
-  padding: 8px 12px;
-  border-radius: 9px;
+  padding: 0;
+  border-radius: 50%;
   cursor: pointer;
-  white-space: nowrap;
+  touch-action: manipulation;
 }
+.ink-btn::after { content: ''; position: absolute; inset: -5px; border-radius: 50%; }
+.ink-btn svg { display: block; pointer-events: none; }
 .ink-btn:active { background: rgba(255, 255, 255, 0.12); }
 .ink-btn.active {
   background: var(--accent, var(--ink-red));
   color: #fff;
 }
-.ink-btn + .ink-btn { margin-left: 2px; }
 .ink-btn:disabled { opacity: 0.35; cursor: default; }
 .ink-btn:disabled:active { background: transparent; }
 .ink-sep {
   width: 1px;
-  height: 20px;
+  height: 28px;
   background: rgba(255, 255, 255, 0.16);
-  margin: 0 4px;
 }
+/* 颜色钮：当前色圆点 */
 .ink-dot {
-  display: inline-block;
+  display: block;
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  vertical-align: -2px;
   border: 2px solid rgba(255, 255, 255, 0.85);
   background: var(--ink-red);
 }
-/* 色板/粗细弹层：浮在工具栏上方 */
+/* 粗细钮：与当前档位等比的横线（橡皮为圆点），高度/直径由 ink.js 按档给 */
+.ink-wl { display: block; width: 18px; height: 3px; border-radius: 2px; background: currentColor; }
+.ink-wl.ink-erase-dot { border-radius: 50%; }
+/* 色板/粗细弹层：浮在工具栏上方。命中区同样外扩到 44px，间距取「命中区
+   减视觉尺寸」让相邻命中区相接而不重叠（重叠区的点击会归到后者）。
+   ::after 相对内边距盒定位，边框宽度要算进去：色钮 26px 含 2px 边框 →
+   内边距盒 22，外扩 11；粗细钮 30px 含 1px 边框 → 竖向外扩 8、横向 7 */
 .ink-pop {
   position: absolute;
   bottom: calc(100% + 8px);
@@ -751,8 +769,7 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
   transform: translateX(-50%);
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
+  padding: 6px 8px;
   background: var(--overlay-dark);
   border: 1px solid var(--overlay-dark-line);
   border-radius: 12px;
@@ -760,6 +777,7 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
 }
 .ink-pop[hidden] { display: none; }
 .ink-color {
+  position: relative;
   width: 26px;
   height: 26px;
   border-radius: 50%;
@@ -767,10 +785,13 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
   cursor: pointer;
   padding: 0;
 }
+.ink-color::after { content: ''; position: absolute; inset: -11px; border-radius: 50%; }
+#inkPalette { gap: 18px; }
 .ink-color.on { border-color: #fff; }
 .ink-width {
-  width: 42px;
-  height: 28px;
+  position: relative;
+  width: 40px;
+  height: 30px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -779,6 +800,8 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
   border-radius: 8px;
   cursor: pointer;
 }
+.ink-width::after { content: ''; position: absolute; inset: -8px -7px; border-radius: 12px; }
+#inkWidths { gap: 12px; }
 .ink-width.on { border-color: #fff; background: rgba(255, 255, 255, 0.12); }
 .ink-width i { display: block; width: 22px; background: var(--on-dark); border-radius: 3px; }
 /* 橡皮尺寸档：圆点（vs 笔粗细的横条），宽高由内联样式按档给出 */
@@ -810,6 +833,30 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
 
 /* 阅读模式：墨迹常显但手势穿透（滚动/翻页照常走 previewBody） */
 .ink-layer.ink-passive { pointer-events: none; }
+
+/* 双指导航（INK-V2 §6.2）：比例与平移写进 body 的 CSS 变量，一条规则同时变换
+   PDF 画布、墨迹层、摘录文本层；transform-origin 由 ink.js 在切到变换模式时
+   按各图层盒子内联写入。手势期间不动滚动条；变换交给合成器，主线程每帧只写
+   变量、算平移约束，没有布局与绘制。
+   !important：压过沉浸跟随循环可能留下的内联 transform（导航期间两个跟随
+   循环都停，见 link.js / ink.js 的守卫，这里是第二道保险） */
+body.ink-zooming #previewCanvas,
+body.ink-zooming .ink-layer,
+body.ink-zooming .ink-text-layer {
+  transform: translate(var(--pz-dx, 0px), var(--pz-dy, 0px)) scale(var(--pz-r, 1)) !important;
+}
+/* 落定快照：盖住滚动窗口（绝对定位在滚动原点），在墨迹层(2)与摘录文本层(1)
+   之上、标注工具栏(4)之下；新布局的首次渲染完成后 160ms 淡出 */
+.ink-snap {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+}
+.preview-body .ink-snap { background: transparent; box-shadow: none; border-radius: 0; }
+.ink-snap-out { opacity: 0; transition: opacity 160ms var(--ease-in-expo); }
+@media (prefers-reduced-motion: reduce) {
+  .ink-snap-out { transition: none; }
+}
 
 /* ---------- 图书简介卡（doc-info.js，设计书 DOC-INFO-DESIGN） ----------
    点封面 = 先看后开；三个动作收进卡内（打开=大主钮，编辑/删除=图标圆钮

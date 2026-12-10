@@ -122,6 +122,9 @@ let followRaf = 0
 let followUntil = 0
 function syncLayerToCanvas () {
   if (!layer || !pdfCanvas || !host) return
+  // 双指捏合导航期间（ink.js 维护 body.ink-zooming）：文本层由手势变换接管，
+  // 这里的内联 transform 会盖掉它——不跟（新 layout 落地时 applyLayout 归位）
+  if (document.body.classList.contains('ink-zooming')) return
   const hr = host.getBoundingClientRect()
   const cr = pdfCanvas.getBoundingClientRect()
   layer.style.left = (cr.left - hr.left + host.scrollLeft) + 'px'

@@ -7,6 +7,17 @@
 // P3：工具栏（笔/荧光笔/橡皮/撤销重做/色板/粗细/清页）、荧光笔「不叠深不
 // 盖字」（离屏并集 + multiply）、会话级撤销栈、双指滚动、返回键退出。
 //
+// 活动笔画（INK-V2 §4）：只覆盖笔画包围盒的小画布 + 增量折线，画的是原始
+// 采样（零滞后）；收笔后换成 perfect-freehand 的轮廓进静态层，折线的线宽
+// 规则与库逐点对齐，收笔瞬间看不出变化。线宽模型、抽稀门限、盒子运算在
+// ink-live.mjs（可单测）。
+//
+// 双指导航（INK-V2 §6/§7）：第二根手指落下进入导航——先按纯平移直接改滚动，
+// 两指间距一变即切到 CSS 变换（PDF 画布、墨迹层、摘录文本层同一条规则）；
+// 抬指后抓快照、按比例重渲染、按锚点恢复滚动、首次渲染完成淡出。静态层只画
+// 「可见区域 + 余量」（整页在预算内时仍是整页），导航期间换成整页低分辨率
+// 手势画布。纯函数在 ink-zoom.mjs（可单测）。
+//
 // 生命周期：preview.js 每次页面布局完成 dispatch 'solace-ink-layout'
 // （detail 携带 docId/页码/尺寸/变换系数），关闭预览 dispatch
 // 'solace-ink-close'。本模块惰性建 DOM：首次进入标注模式才挂墨迹层。
@@ -14,6 +25,8 @@ import { getStroke } from '../../vendor/perfect-freehand.js'
 import { askConfirm } from '../dialog.js'
 import { jumpPage } from './page-jump.mjs'
 import { splitStroke } from './ink-erase.mjs'
+import { STREAMLINE, streamlineFor, newModel, feed, liveWidth, sampleMinDist, boxFor, boxContains, clipBox, growBox } from './ink-live.mjs'
+import { pinchFrame, clampFrame, settleScroll, computeRegion, needShift, gestureK, MARGIN_RATIO } from './ink-zoom.mjs'
 
 // 工具配置：色板与粗细按工具独立（荧光笔 5 色、笔 5 色、粗细三档；
 // 橡皮无色板（colors 恒空——各弹层/按钮逻辑按「有无色板」统一判定，不特判
@@ -49,8 +62,10 @@ function curTool () { return toolMemo[tool] }
 let host = null          // #previewBody（滚动容器，已 position:relative）
 let pdfCanvas = null     // #previewCanvas（定位锚，尺寸锚）
 let layer = null         // 墨迹容器（absolute 对齐 pdfCanvas）
-let staticCv = null      // 已提交墨迹：提交/翻页/布局变化时重绘
-let liveCv = null        // 正在画的这一笔：每 rAF 清空重画
+let staticCv = null      // 已提交墨迹：提交/翻页/布局变化时重绘；只覆盖「可见区域 + 余量」（见 ensureRegion）
+let liveCv = null        // 正在画的这一笔：只覆盖笔画包围盒的小画布，每 rAF 补画新采样
+let scratchCv = null     // 活动画布重铺时暂存旧位图（不进 DOM），抬笔即释放
+let gestureCv = null     // 导航期间的整页低分辨率墨迹（缩小会露出区域之外的内容，不能让笔迹消失）
 let toolbar = null
 
 let active = false
@@ -73,13 +88,18 @@ const retryWrites = []   // 换书时写失败的旧书快照（docId 已换不�
 let switchFlush = Promise.resolve()
 let failToastAt = 0      // 写失败 toast 节流（持续失败时不刷屏）
 
-let drawing = null       // 活动笔画 { ptr, docId, pts:[{x,y,p}], tool, color, width }
+let drawing = null       // 活动笔画 { ptr, docId, page, pts:[{x,y,p}], tool, color, width, …见 startStroke }
 let rafPending = false
 let penDown = false      // 手写笔在屏期间忽略 touch：防手掌误触（已确认用笔）
 let erasing = null       // 橡皮手势 { ptr, page, docId, origins:Map<原笔,首切下标>, segOrigin:Map<段,原笔> }
 let cursorEl = null      // 橡皮光圈（尺寸预览，随指针移动）
-const pointers = new Map() // 活动指针（双指滚动仲裁）：pointerId → { x, y }
-let scrolling = null     // 双指滚动中：两指中点（页面 client 坐标）
+const pointers = new Map() // 活动指针（双指导航仲裁）：pointerId → { x, y, touch }
+let region = null        // 静态层当前覆盖的区域（设备像素，页面局部；整页时 {0,0,W,H}，见 ensureRegion）
+let nav = null           // 双指导航会话 { ids, mode: 'pan' | 'transform', …见 startNav }
+let settling = false     // 落定中：快照已盖住视口，等新布局与首次渲染；期间不起笔、不导航
+let settle = null        // 落定上下文 { anchor, target, r, scroll, awaitRender, timer }
+let snapCv = null        // 落定快照（盖住滚动窗口）
+let scrollRaf = 0
 const undoStack = []     // 会话级操作栈（关预览/换书清空）；op：add / remove
 const redoStack = []
 let hlOff = null         // 荧光笔离屏并集层（重绘时用）
@@ -99,9 +119,11 @@ function ensureDom () {
   staticCv.className = 'ink-canvas'
   liveCv = document.createElement('canvas')
   liveCv.className = 'ink-canvas'
+  gestureCv = document.createElement('canvas')
+  gestureCv.className = 'ink-canvas ink-gesture'
   cursorEl = document.createElement('div')
   cursorEl.className = 'ink-cursor'
-  layer.append(staticCv, liveCv, cursorEl)
+  layer.append(staticCv, liveCv, gestureCv, cursorEl)
   host.appendChild(layer)
   layer.addEventListener('pointerdown', onDown)
   layer.addEventListener('pointermove', onMove)
@@ -111,23 +133,28 @@ function ensureDom () {
   // 复用 onUp 收尾，避免 pointers 残留一枚幽灵指
   layer.addEventListener('lostpointercapture', onUp)
   layer.addEventListener('pointerleave', () => { if (cursorEl) cursorEl.style.display = 'none' })
+  // 静态层视口化后，滚动让可见区域走出余量的外半区时重算区域（rAF 节流）
+  host.addEventListener('scroll', onScroll, { passive: true })
 
   toolbar = document.createElement('div')
   toolbar.className = 'ink-toolbar'
   toolbar.hidden = true
+  // 纯图标（INK-V2 §5）：与阅读工具簇同一套线性 SVG（viewBox 20、描边 1.7）。
+  // 九个入口的 ID / data-tool 不变，绑定与状态逻辑照旧；文字说明进 title 与 aria-label
+  const icon = paths => `<svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`
   toolbar.innerHTML = `
-    <button class="ink-btn ink-tool" data-tool="pen" title="画笔">✏️ 笔</button>
-    <button class="ink-btn ink-tool" data-tool="hl" title="荧光笔">🖍️ 荧光</button>
-    <button class="ink-btn ink-tool" data-tool="eraser" title="橡皮（按大小局部擦拭）">🧽 橡皮</button>
+    <button class="ink-btn ink-tool" data-tool="pen" title="画笔" aria-label="画笔">${icon('<path d="M13.2 3.4l3.4 3.4L7.4 16H4v-3.4z"/><path d="M11.4 5.2l3.4 3.4"/>')}</button>
+    <button class="ink-btn ink-tool" data-tool="hl" title="荧光笔" aria-label="荧光笔">${icon('<path d="M12.3 2.8l4.9 4.9-6 6-4.9-4.9z"/><path d="M6.3 8.8l-1.9 3.9 2.9 2.9 3.9-1.9"/><path d="M3.6 17.6h8.8"/>')}</button>
+    <button class="ink-btn ink-tool" data-tool="eraser" title="橡皮（按大小局部擦拭）" aria-label="橡皮">${icon('<rect x="5.6" y="6.9" width="8.8" height="6.2" rx="1.5" transform="rotate(-45 9.3 9.3)"/><path d="M7.1 6.9v6.2" transform="rotate(-45 9.3 9.3)"/><path d="M3.4 16.6h13.2"/>')}</button>
     <span class="ink-sep"></span>
-    <button class="ink-btn" id="btnInkUndo" title="撤销">↶</button>
-    <button class="ink-btn" id="btnInkRedo" title="重做">↷</button>
+    <button class="ink-btn" id="btnInkUndo" title="撤销" aria-label="撤销">${icon('<path d="M7.6 4L4 7.6l3.6 3.6"/><path d="M4 7.6h7.6a4.4 4.4 0 0 1 0 8.8H9.6"/>')}</button>
+    <button class="ink-btn" id="btnInkRedo" title="重做" aria-label="重做">${icon('<path d="M12.4 4L16 7.6l-3.6 3.6"/><path d="M16 7.6H8.4a4.4 4.4 0 0 0 0 8.8h2"/>')}</button>
     <span class="ink-sep"></span>
-    <button class="ink-btn" id="btnInkPalette" title="颜色"><i class="ink-dot" id="inkDot"></i></button>
-    <button class="ink-btn" id="btnInkWidth" title="粗细">━</button>
+    <button class="ink-btn" id="btnInkPalette" title="颜色" aria-label="颜色"><i class="ink-dot" id="inkDot"></i></button>
+    <button class="ink-btn" id="btnInkWidth" title="粗细" aria-label="粗细"><i class="ink-wl" id="inkWl"></i></button>
     <span class="ink-sep"></span>
-    <button class="ink-btn" id="btnInkClear" title="清空本页">🗑 清页</button>
-    <button class="ink-btn" id="btnInkDone" title="退出标注并保存">✓ 完成</button>
+    <button class="ink-btn" id="btnInkClear" title="清空本页" aria-label="清空本页">${icon('<path d="M3.6 5.8h12.8"/><path d="M7.8 5.8V4.2a1.1 1.1 0 0 1 1.1-1.1h2.2a1.1 1.1 0 0 1 1.1 1.1v1.6"/><path d="M5.2 5.8l.7 10a1.4 1.4 0 0 0 1.4 1.3h5.4a1.4 1.4 0 0 0 1.4-1.3l.7-10"/><path d="M8.3 9v4.6M11.7 9v4.6"/>')}</button>
+    <button class="ink-btn" id="btnInkDone" title="退出标注并保存" aria-label="完成">${icon('<path d="M4 10.6l4 4L16 5.6"/>')}</button>
     <div class="ink-pop" id="inkPalette" hidden></div>
     <div class="ink-pop" id="inkWidths" hidden></div>`
   document.getElementById('previewOverlay')?.appendChild(toolbar)
@@ -226,6 +253,19 @@ function syncToolbarUI () {
   toolbar.querySelectorAll('.ink-tool').forEach((b) => b.classList.toggle('active', b.dataset.tool === tool))
   const dot = document.getElementById('inkDot')
   if (dot) dot.style.background = tool === 'eraser' ? 'transparent' : curTool().color
+  // 粗细钮随当前工具：橡皮是与档位等比的圆点，笔与荧光笔是与档位等比的横线
+  const wl = document.getElementById('inkWl')
+  if (wl) {
+    if (TOOLS[tool].sizes) {
+      wl.className = 'ink-wl ink-erase-dot'
+      const d = [6, 9, 12, 15][TOOLS[tool].sizes.indexOf(curTool().r)] || 9
+      wl.style.width = wl.style.height = d + 'px'
+    } else {
+      wl.className = 'ink-wl'
+      wl.style.width = ''
+      wl.style.height = ([2, 3.5, 5][TOOLS[tool].widths.indexOf(curTool().width)] || 3) + 'px'
+    }
+  }
   const palBtn = document.getElementById('btnInkPalette')
   if (palBtn) palBtn.disabled = !TOOLS[tool].colors.length // 橡皮无颜色；尺寸走粗细弹层
   syncCursorSize()
@@ -239,10 +279,10 @@ function syncToolbarUI () {
 // 或跨会话残留（否则单指落笔会被幽灵指判成双指滚动）
 function resetGestures () {
   pointers.clear()
-  scrolling = null
   penDown = false
   drawing = null
   erasing = null
+  cancelNav()
   clearLive()
   closePops() // 色板/粗细弹层不跨模式残留
 }
@@ -285,20 +325,73 @@ window.addEventListener('solace-ink-layout', (e) => {
   ensureDom()
   if (!layer) return
   lastLayout = d
+  if (settling && settle) {
+    // 落定中：新布局已定下画布在滚动内容里的位置，先按锚点恢复滚动——静态层
+    // 区域跟着滚动位置算，必须排在 applyLayout 之前。落定期间翻了页的除外：
+    // 旧页的帧既不恢复滚动（滚动由翻页链路定），也不算「渲染完成」——快照
+    // 继续盖着，等目标页自己的帧
+    const own = d.page === settle.page && d.docId === settle.docId // 缩放触发的那一帧
+    const gone = own && currentPage() !== settle.page // 但用户已经翻走了
+    if (own && !gone) restoreSettleScroll()
+    if (!gone) settle.awaitRender = true
+  }
+  // 变换模式的手势进行中来了新布局（在途的渲染这时才开始、旋转）：画布此刻
+  // 带着手势变换，按它的矩形算出来的区域是错的。只记下新布局，图层留给收尾
+  //（teardownTransform → applyLayout）按它铺
+  if (nav && nav.mode === 'transform') return
   // 先按新尺寸铺画布，再归位书模型；同书路径由这里唯一一次 redraw 收尾
   // （syncBookToDoc 不再自行重绘，避免旧尺寸上多画一遍）
   applyLayout(d)
-  stopFollow() // 新布局已给权威位置，跟随循环退场（见 follow 注释）
+  // 新布局已给权威位置，跟随循环退场（见 follow 注释）——沉浸过渡窗口里除外：
+  // 那时画布盒子还在变，循环得继续把墨迹层贴上去（见 probeLayoutSettle）
+  if (!document.body.classList.contains('imm-resize')) stopFollow()
   syncBookToDoc(d.docId)
   redrawStatic()
   updateLayerVisibility()
+  probeLayoutSettle()
 })
+
+// 目标页：页码指示由翻页链路（preview.js 的 jumpTo）同步更新，比最近一帧布局
+// 的页码更及时。读不到（测试替身）时退回最近一帧布局的页码
+function currentPage () {
+  const v = Number(document.getElementById('pageJump')?.value)
+  return Number.isFinite(v) && v >= 1 ? v : lastLayout && lastLayout.page
+}
+
+// 布局事件落在沉浸过渡窗口里（进/出沉浸后的 900ms，immersive.js 挂 body.imm-resize：
+// 内距与画布尺寸走 CSS 过渡）时，事件那一刻读到的画布盒子还在变——按它算出来的
+// 区域是错的。真机坐实（2026-12-10）：从沉浸的阅读态点进标注、300ms 后放大，
+// 画布矩形还是旧尺寸旧位置，静态层被截窄 30px，到下一次滚动才补上。补救：
+// 布局 400ms 后（各过渡都已结束）再比对一次画布盒子，变过就按终态重铺；
+// 没变什么都不做
+let layoutBox = ''
+let layoutProbe = 0
+
+function probeLayoutSettle () {
+  const box = () => {
+    const c = pdfCanvas.getBoundingClientRect()
+    return c.left + ',' + c.top + ',' + c.width + ',' + c.height
+  }
+  layoutBox = box()
+  clearTimeout(layoutProbe)
+  layoutProbe = setTimeout(() => {
+    layoutProbe = 0
+    if (!lastLayout || !layer || (nav && nav.mode === 'transform') || settling) return
+    if (box() === layoutBox) return
+    applyLayout(lastLayout)
+    redrawStatic()
+  }, 400)
+}
 
 window.addEventListener('solace-ink-close', async () => {
   if (!layer) return
   // 先同步收手势状态，再 await 冲刷：活动笔画未提交，直接丢弃活层；
-  // 冲刷只负责已提交模型的落盘/重试。这样关预览/重开不会带幽灵指
+  // 冲刷只负责已提交模型的落盘/重试。这样关预览/重开不会带幽灵指。
+  // 落定中的缩放已经提交，快照直接撤（预览即将隐藏，留着会盖住下一本）
   resetGestures()
+  if (settling) finishSettle()
+  clearTimeout(layoutProbe) // 迟到的布局复查不在关掉的预览上铺画布
+  layoutProbe = 0
   active = false
   document.body.classList.remove('ink-active') // setActive 之外的直排复位，光环类不能漏同步
   layer.hidden = true
@@ -582,24 +675,17 @@ async function clearPage () {
   scheduleSave()
 }
 
-/* ================= 指针绘制 / 擦除 / 双指滚动 ================= */
+/* ================= 指针绘制 / 擦除 / 双指导航 ================= */
 
-function toPageXY (e, t = tool) {
-  // 显示矩形换算（rect 是实际渲染盒，天然兼容 css 尺寸与滚动）；
+// rect 是 pdfCanvas 的显示矩形（实际渲染盒，天然兼容 css 尺寸与滚动）。
+// 一次 pointermove 的全部子采样共用同一个（见 onMove），不必逐采样读
+function toPageXY (e, t = tool, r = pdfCanvas.getBoundingClientRect()) {
   // 荧光笔恒无压感（恒定宽度），只有真笔的笔工具才记压感
-  const r = pdfCanvas.getBoundingClientRect()
   return {
     x: (e.clientX - r.left) / r.width * lastLayout.baseW,
     y: (e.clientY - r.top) / r.height * lastLayout.baseH,
     p: (t === 'pen' && e.pointerType === 'pen') ? (e.pressure || 0.5) : 0.5
   }
-}
-
-function twoMid () {
-  const it = pointers.values()
-  const a = it.next().value
-  const b = it.next().value
-  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
 }
 
 // 面板（目录/笔记）或对话框打开期间不起笔（关闭后恢复）
@@ -616,16 +702,23 @@ function onDown (e) {
   }
   if (e.button !== undefined && e.button !== 0) return
   if (suspendDrawing()) return
-  if (e.pointerType === 'pen') penDown = true
-  else if (e.pointerType === 'touch' && penDown) return // 手掌：笔在屏，绘制与滚动都让位
-  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+  const touch = e.pointerType === 'touch'
+  if (e.pointerType === 'pen') {
+    penDown = true
+    if (nav) endNav(true) // 手写笔落下：导航立即结束并提交（抬笔后捏合恢复可用）
+  } else if (touch && penDown) return // 手掌：笔在屏，绘制与导航都让位
+  if (settling) return // 落定期间不起笔、不进入新的导航
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, touch })
   if (pointers.size >= 2) {
-    // 第二指落下：进行中的笔画作废，进入双指滚动（单指手势在本层已全部让位）
+    // 第二指落下：进行中的笔画作废、擦除结算，进入双指导航（单指手势在本层
+    // 已全部让位）。只跟踪最先的两根触摸指，第三指忽略
     if (drawing) { drawing = null; clearLive() }
     settleErase(erasing)
     erasing = null
+    if (cursorEl) cursorEl.style.display = 'none'
     e.preventDefault()
-    if (pointers.size === 2) scrolling = twoMid()
+    const ids = [...pointers].filter(([, p]) => p.touch).map(([id]) => id)
+    if (pointers.size === 2 && ids.length === 2) startNav(ids)
     return
   }
   e.preventDefault()
@@ -635,27 +728,43 @@ function onDown (e) {
     eraseAt(toPageXY(e))
     return
   }
-  drawing = {
+  drawing = startStroke(e, pdfCanvas.getBoundingClientRect())
+  scheduleLive() // 首点即出墨点（点按也有墨）
+}
+
+// 起笔。pts 就是收笔后喂给 perfect-freehand 的那串点：之后不足 minD（屏上
+// 半个 CSS 像素）的移动不采
+function startStroke (e, r) {
+  const pt = toPageXY(e, tool, r)
+  const simPressure = e.pointerType !== 'pen'
+  const d = {
     ptr: e.pointerId,
     docId: lastLayout.docId, // 提交时对账：画到一半换书则这笔作废（坐标系已变）
     page: String(lastLayout.page), // 同理翻页作废（与橡皮的中途放弃同款对账）
-    pts: [toPageXY(e)],
+    pts: [pt],
     tool,
     color: curTool().color,
     width: curTool().width,
-    simPressure: e.pointerType !== 'pen'
+    simPressure,
+    minD: sampleMinDist(lastLayout.cssW / lastLayout.baseW), // 抽稀门限（页面单位）
+    bb: { x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y }, // 采样包围盒（页面单位）
+    hw: 0, // 最大半线宽（页面单位）
+    drawn: 0, // 折线已画到的采样数
+    liveBox: null // 活动画布盒子（设备像素，原点 = 页面左上角）
   }
+  // 人造压感的笔线宽随速度变：按 perfect-freehand 的规则逐采样算（真压感的
+  // 笔与荧光笔的线宽只看采样自身，不需要模型）
+  d.model = simPressure && tool === 'pen' ? newModel(d.pts, d.width, STREAMLINE.other) : null
+  d.hw = liveWidth(d, pt) / 2
+  return d
 }
 
 function onMove (e) {
-  if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+  const p = pointers.get(e.pointerId)
+  if (p) { p.x = e.clientX; p.y = e.clientY }
   moveCursor(e)
-  if (scrolling) {
-    if (pointers.size >= 2) {
-      const m = twoMid()
-      host.scrollTop -= m.y - scrolling.y // 双指拖动滚页（自然方向）
-      scrolling = m
-    }
+  if (nav) {
+    if (nav.ids.includes(e.pointerId)) onNavMove()
     return
   }
   if (erasing) {
@@ -683,25 +792,48 @@ function onMove (e) {
     clearLive()
     return
   }
-  const pt = toPageXY(e, drawing.tool)
-  const last = drawing.pts[drawing.pts.length - 1]
-  // 抽稀：<1 页面单位的移动不采（2 秒笔画约省一半点）
-  if (last && Math.hypot(pt.x - last.x, pt.y - last.y) < 1) return
-  drawing.pts.push(pt)
-  if (!rafPending) {
-    rafPending = true
-    requestAnimationFrame(() => {
-      rafPending = false
-      drawLive()
-    })
+  // 合并采样：一次 pointermove 带回这一帧内的全部子采样，逐个进笔画——
+  // 快笔不丢拐点。子采样共用一次矩形读取；末尾再喂事件自身（合并列表
+  // 不含最新位置的环境也不丢点，重合点由抽稀挡掉）
+  const d = drawing
+  const r = pdfCanvas.getBoundingClientRect()
+  const list = samplesOf(e)
+  for (let i = 0; i <= list.length; i++) {
+    const pt = toPageXY(list[i] ?? e, d.tool, r)
+    const last = d.pts[d.pts.length - 1]
+    // 抽稀：屏上移动不足半个 CSS 像素的不采
+    if (Math.hypot(pt.x - last.x, pt.y - last.y) < d.minD) continue
+    pushSample(d, pt)
   }
+  scheduleLive()
+}
+
+// 一次 pointermove 的全部子采样（不支持合并事件的环境只有事件自身）
+function samplesOf (e) {
+  const list = e.getCoalescedEvents?.()
+  return list && list.length ? list : [e]
+}
+
+// 采一个点：进数据、更线宽模型、扩包围盒。模型必须与收笔后的 getStroke 吃
+// 同一串点，有效采样与压感才对得上
+function pushSample (d, pt) {
+  d.pts.push(pt)
+  if (d.model) feed(d.model, d.pts)
+  const hw = liveWidth(d, pt) / 2
+  if (hw > d.hw) d.hw = hw
+  const bb = d.bb
+  if (pt.x < bb.x0) bb.x0 = pt.x
+  else if (pt.x > bb.x1) bb.x1 = pt.x
+  if (pt.y < bb.y0) bb.y0 = pt.y
+  else if (pt.y > bb.y1) bb.y1 = pt.y
 }
 
 function onUp (e) {
   if (e.pointerType === 'pen') penDown = false
   pointers.delete(e.pointerId)
-  if (scrolling) {
-    if (pointers.size < 2) scrolling = null
+  // 任一导航指抬起 / pointercancel / capture 丢失：导航结束并提交
+  if (nav) {
+    if (nav.ids.includes(e.pointerId)) endNav(true)
     return
   }
   if (erasing) {
@@ -812,13 +944,14 @@ function commitStroke () {
   pushOp({ type: 'add', page: key, index: pageObj.strokes.length - 1, stroke })
   // 笔迹增量落 canvas：页内无荧光笔时静态层就是普通叠加，直接把新笔迹
   // 补画上去即可，不必重绘整页。有荧光笔（multiply 合成层）或橡皮/撤销
-  // 路径仍走全量重绘，保证叠色与层级正确。
+  // 路径仍走全量重绘，保证叠色与层级正确；新笔迹伸出当前区域时也走全量
+  // （区域随视口，重绘会按新可见区域重算）
   const hasHl = pageObj.strokes.some(s => s.tool === 'hl')
-  if (d.tool === 'pen' && !hasHl && staticCv && staticCv.width && staticCv.height) {
+  if (d.tool === 'pen' && !hasHl && staticCv && staticCv.width && staticCv.height && regionHas(d.bb, d.hw)) {
     const ctx = staticCv.getContext('2d')
-    const k = pageKx()
-    ctx.setTransform(k, 0, 0, k, 0, 0)
-    paintStroke(ctx, stroke, false)
+    const m = inkMetrics()
+    ctx.setTransform(m.k, 0, 0, m.k, -region.x, -region.y)
+    paintStroke(ctx, stroke)
   } else {
     redrawStatic()
   }
@@ -827,25 +960,135 @@ function commitStroke () {
 
 /* ================= 渲染 ================= */
 
-function pageKx () {
-  return lastLayout ? lastLayout.w / lastLayout.baseW : 1
+// 墨迹层的分辨率跟随显示尺寸，而不是 PDF 栅格——栅格在像素上限之后不再增长，
+// 墨迹在上限之后仍应清晰（INK-V2 §7.1）。W/H 是整页的墨迹栅格尺寸，k 是每
+// 页面单位的设备像素数，u 是每设备像素的 CSS 尺寸（三者自洽：k × u = cssW / baseW）
+function inkMetrics () {
+  const dpr = window.devicePixelRatio || 1
+  const W = Math.max(1, Math.round(lastLayout.cssW * dpr))
+  const H = Math.max(1, Math.round(lastLayout.cssH * dpr))
+  return { dpr, W, H, k: W / lastLayout.baseW, u: lastLayout.cssW / W }
+}
+
+// 页面画布在滚动内容里的位置（布局值：不含变换、不含滚动）。取「容器内距 +
+// 画布外边距」：页面比滚动窗口窄时靠 auto 外边距居中（mobile.css 的
+// #previewBody），计算值是浏览器解析后的像素。offsetLeft 是取整的——页面落在
+// 半像素上时（实测 140.51 对 141）墨迹层按它定位会偏出半个 CSS 像素，落定
+// 折算也会差出同样的量。读不到计算样式（替身环境）退回 offsetLeft
+function pageOffset (axis) {
+  try {
+    const pad = parseFloat(getComputedStyle(host)[axis === 'x' ? 'paddingLeft' : 'paddingTop'])
+    const margin = parseFloat(getComputedStyle(pdfCanvas)[axis === 'x' ? 'marginLeft' : 'marginTop'])
+    if (Number.isFinite(pad) && Number.isFinite(margin)) return pad + margin
+  } catch { /* 替身环境 */ }
+  const o = axis === 'x' ? pdfCanvas.offsetLeft : pdfCanvas.offsetTop
+  return Number.isFinite(o) ? o : 0
+}
+function pageLeft () { return pageOffset('x') }
+function pageTop () { return pageOffset('y') }
+
+// 滚动窗口（host 的可视区，client 坐标）
+function portRect () {
+  const hr = host.getBoundingClientRect()
+  return {
+    left: hr.left + (host.clientLeft || 0),
+    top: hr.top + (host.clientTop || 0),
+    width: host.clientWidth || hr.width,
+    height: host.clientHeight || hr.height
+  }
+}
+
+// 滚动窗口里可见的页面矩形（页面局部的设备像素；可能伸到页外，由 computeRegion 裁）
+function viewRect (m) {
+  const p = portRect()
+  const c = pdfCanvas.getBoundingClientRect()
+  const s = 1 / m.u
+  const x0 = (p.left - c.left) * s
+  const y0 = (p.top - c.top) * s
+  return { x0, y0, x1: x0 + p.width * s, y1: y0 + p.height * s }
+}
+
+// 可见区域四周的余量（设备像素）：滚动窗口宽高的 25%
+function marginOf (m) {
+  const p = portRect()
+  return { x: p.width / m.u * MARGIN_RATIO, y: p.height / m.u * MARGIN_RATIO }
+}
+
+// 滚动窗口的内距读不到计算样式时（测试替身）的兜底值，与 .preview-body 常态一致
+const PORT_PAD_FALLBACK = 18
+
+// 滚动窗口尺寸与内距（CSS px），手势平移的约束按它算
+function portMetrics () {
+  let padL = PORT_PAD_FALLBACK
+  let padR = PORT_PAD_FALLBACK
+  let padT = PORT_PAD_FALLBACK
+  let padB = PORT_PAD_FALLBACK
+  try {
+    const cs = getComputedStyle(host)
+    const v = (k) => { const n = parseFloat(cs[k]); return Number.isFinite(n) ? n : PORT_PAD_FALLBACK }
+    padL = v('paddingLeft')
+    padR = v('paddingRight')
+    padT = v('paddingTop')
+    padB = v('paddingBottom')
+  } catch { /* 替身环境 */ }
+  const p = portRect()
+  return { w: p.width, h: p.height, padL, padR, padT, padB }
+}
+
+// 静态层区域（INK-V2 §7.1）：整页在预算内就是整页（永不重算）；否则 =
+// 可见区域 + 余量。区域变了才重设画布（设 width/height 会清空位图——同页
+// 重复 layout 不该擦掉墨迹），重画由调用方负责
+function ensureRegion (m) {
+  const next = computeRegion({ pageW: m.W, pageH: m.H, view: viewRect(m), margin: marginOf(m) })
+  if (region && region.x === next.x && region.y === next.y && region.w === next.w && region.h === next.h) return
+  region = next
+  staticCv.width = next.w
+  staticCv.height = next.h
+  staticCv.style.width = next.w * m.u + 'px'
+  staticCv.style.height = next.h * m.u + 'px'
+  placeLayer(m)
+}
+
+// 墨迹层盒子 = 页面盒子 + 区域原点，随内容一起滚动
+function placeLayer (m) {
+  const u = m.u
+  layer.style.left = (pageLeft() + region.x * u) + 'px'
+  layer.style.top = (pageTop() + region.y * u) + 'px'
+  layer.style.width = region.w * u + 'px'
+  layer.style.height = region.h * u + 'px'
+}
+
+// 采样的包围盒（页面单位，不含线宽；这里外扩半线宽 hw）是否整体落在当前区域内
+function regionHas (bb, hw) {
+  if (!region || !lastLayout) return false
+  const k = inkMetrics().k
+  return (bb.x0 - hw) * k >= region.x && (bb.x1 + hw) * k <= region.x + region.w &&
+    (bb.y0 - hw) * k >= region.y && (bb.y1 + hw) * k <= region.y + region.h
 }
 
 function applyLayout (d) {
   if (!d || !layer) return
-  layer.style.left = pdfCanvas.offsetLeft + 'px'
-  layer.style.top = pdfCanvas.offsetTop + 'px'
-  layer.style.width = d.cssW + 'px'
-  layer.style.height = d.cssH + 'px'
-  for (const cv of [staticCv, liveCv]) {
-    // 只有尺寸真的变了才重设 canvas：设 width/height 会清空位图，同页
-    // 重复 layout（滚动/同一页重派发）不应无条件擦掉已画内容
-    if (cv.width !== d.w) cv.width = d.w
-    if (cv.height !== d.h) cv.height = d.h
-    cv.style.width = d.cssW + 'px'
-    cv.style.height = d.cssH + 'px'
-  }
+  const m = inkMetrics()
+  ensureRegion(m)
+  placeLayer(m) // 区域没变时 ensureRegion 不摆；而变换模式的手势把盒子撑成过整页，必须摆回
+  // 画到一半换布局（转屏/沉浸后的重渲染）：页面单位与设备像素的换算可能
+  // 变了，活动画布作废重铺（尺寸由 ensureLiveBox 按笔画包围盒定）
+  if (drawing) { drawing.liveBox = null; scheduleLive() }
   syncCursorSize() // 布局尺寸变了，光圈直径跟随重算
+}
+
+// 滚动让可见区域走进余量的内半区：区域重新铺满（rAF 节流）。整页区域的
+// 位置不随滚动变；变换模式导航与落定期间区域由会话接管——都不重算
+function onScroll () {
+  if (scrollRaf) return
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0
+    if (!lastLayout || !region || settling) return
+    if (nav && nav.mode === 'transform') return
+    const m = inkMetrics()
+    if (region.w >= m.W && region.h >= m.H) return
+    if (needShift(region, viewRect(m), marginOf(m), m.W, m.H)) redrawStatic()
+  })
 }
 
 /* ---- 沉浸/resize 过渡跟随（2026-11-13 bug1） ----
@@ -858,10 +1101,16 @@ let followRaf = 0
 let followUntil = 0
 function syncLayerToCanvas () {
   if (!layer || !pdfCanvas || !host) return
+  // 变换模式导航期间图层盒子是整页且带手势变换，不跟（新 layout 落地会归位）
+  if (nav && nav.mode === 'transform') return
   const hr = host.getBoundingClientRect()
   const cr = pdfCanvas.getBoundingClientRect()
-  layer.style.left = (cr.left - hr.left + host.scrollLeft) + 'px'
-  layer.style.top = (cr.top - hr.top + host.scrollTop) + 'px'
+  // 区域原点（图层盒子 = 页面盒子 + 区域原点）
+  const m = region && lastLayout ? inkMetrics() : null
+  const rx = m ? region.x * m.u : 0
+  const ry = m ? region.y * m.u : 0
+  layer.style.left = (cr.left - hr.left + host.scrollLeft + rx) + 'px'
+  layer.style.top = (cr.top - hr.top + host.scrollTop + ry) + 'px'
 }
 function followStep () {
   followRaf = 0
@@ -890,15 +1139,16 @@ function decodePts (s) {
   return out
 }
 
-function strokeOpts (s, live) {
+function strokeOpts (s) {
   const hl = s.tool === 'hl'
   return {
     size: s.width,
     thinning: hl ? 0 : 0.5, // 荧光笔恒定宽度（不随速度/压感粗细）
     smoothing: 0.5,
-    streamline: 0.5,
+    // 只管收笔后的轮廓：中心线相对采样的滞后不超过最细笔宽（见 ink-live.mjs）
+    streamline: streamlineFor(s),
     simulatePressure: hl ? false : !s.pressure, // 无真压感：按速度模拟（重绘结果一致）
-    last: !live // 活动笔画不算收尾（末端不 taper）
+    last: true // 末端落在真实终点
   }
 }
 
@@ -910,7 +1160,7 @@ const outlineCache = new WeakMap()
 function strokeOutline (s) {
   if (outlineCache.has(s)) return outlineCache.get(s)
   const pts = decodePts(s)
-  const poly = pts.length ? getStroke(pts, strokeOpts(s, false)) : []
+  const poly = pts.length ? getStroke(pts, strokeOpts(s)) : []
   let outline = null
   if (poly.length) {
     if (typeof Path2D === 'function') {
@@ -934,16 +1184,7 @@ function fillPoly (ctx, poly) {
   ctx.fill()
 }
 
-function paintStroke (ctx, s, live) {
-  if (live) {
-    // 活动笔画每帧都在变，不能缓存
-    if (!s.pts.length) return
-    const poly = getStroke(s.pts, strokeOpts(s, true))
-    if (!poly.length) return
-    ctx.fillStyle = s.color
-    fillPoly(ctx, poly)
-    return
-  }
+function paintStroke (ctx, s) {
   const outline = strokeOutline(s)
   if (!outline) return
   ctx.fillStyle = s.color
@@ -959,30 +1200,57 @@ function resetCanvas (cv) {
   return ctx
 }
 
-function redrawStatic () {
-  if (!staticCv || !lastLayout) return
-  const ctx = resetCanvas(staticCv)
-  const k = pageKx()
-  ctx.setTransform(k, 0, 0, k, 0, 0) // 之后一律页面坐标空间
-  const pageObj = book.pages[String(lastLayout.page)]
-  if (!pageObj) return
+// 笔迹包围盒缓存（页面坐标，已外扩半个笔宽）：静态层视口化后剔除区域外的
+// 笔迹。笔迹对象不可变（切割产生新对象），以对象为键
+const bboxCache = new WeakMap()
+function strokeBox (s) {
+  if (bboxCache.has(s)) return bboxCache.get(s)
+  let b = null
+  for (const pt of decodePts(s)) {
+    if (!b) b = { x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y }
+    else {
+      if (pt.x < b.x0) b.x0 = pt.x
+      if (pt.x > b.x1) b.x1 = pt.x
+      if (pt.y < b.y0) b.y0 = pt.y
+      if (pt.y > b.y1) b.y1 = pt.y
+    }
+  }
+  if (b) { const h = s.width / 2 + 1; b.x0 -= h; b.y0 -= h; b.x1 += h; b.y1 += h }
+  bboxCache.set(s, b)
+  return b
+}
+
+function pageStrokes () {
+  const pageObj = lastLayout && book.pages[String(lastLayout.page)]
+  return (pageObj && pageObj.strokes) || []
+}
+
+// 把一页笔迹画进「以 rg（设备像素，页面局部）为视口」的上下文，k 是每页面
+// 单位的设备像素数。whole 为真（视口就是整页）不必剔除；否则区域外的笔迹跳过
+function paintStrokes (ctx, k, rg, strokes, whole) {
+  ctx.setTransform(k, 0, 0, k, -rg.x, -rg.y) // 之后一律页面坐标空间
+  const visible = (s) => {
+    if (whole) return true
+    const b = strokeBox(s)
+    return !!b && b.x1 * k >= rg.x && b.x0 * k <= rg.x + rg.w && b.y1 * k >= rg.y && b.y0 * k <= rg.y + rg.h
+  }
   let hasHl = false
-  for (const s of pageObj.strokes) {
+  for (const s of strokes) {
     if (s.tool === 'hl') { hasHl = true; continue }
-    paintStroke(ctx, s, false)
+    if (visible(s)) paintStroke(ctx, s)
   }
   if (!hasHl) return
   // 荧光笔「不叠深」：同页荧光先在不透明离屏层并集（重叠颜色恒定），再以
   // multiply 一次性合成（压在其下的笔迹透出）；与 PDF 的相乘由 .ink-layer
   // 的 mix-blend-mode 负责（见 mobile.css）——合起来即「不叠深、不盖字」
   if (!hlOff) hlOff = document.createElement('canvas')
-  if (hlOff.width !== staticCv.width) hlOff.width = staticCv.width
-  if (hlOff.height !== staticCv.height) hlOff.height = staticCv.height
+  if (hlOff.width !== rg.w) hlOff.width = rg.w
+  if (hlOff.height !== rg.h) hlOff.height = rg.h
   const octx = hlOff.getContext('2d')
   octx.setTransform(1, 0, 0, 1, 0, 0)
-  octx.clearRect(0, 0, hlOff.width, hlOff.height)
-  octx.setTransform(k, 0, 0, k, 0, 0)
-  for (const s of pageObj.strokes) if (s.tool === 'hl') paintStroke(octx, s, false)
+  octx.clearRect(0, 0, rg.w, rg.h)
+  octx.setTransform(k, 0, 0, k, -rg.x, -rg.y)
+  for (const s of strokes) if (s.tool === 'hl' && visible(s)) paintStroke(octx, s)
   ctx.save()
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   ctx.globalCompositeOperation = 'multiply'
@@ -990,15 +1258,389 @@ function redrawStatic () {
   ctx.restore()
 }
 
+function redrawStatic () {
+  if (!staticCv || !lastLayout) return
+  const m = inkMetrics()
+  ensureRegion(m) // 滚动/缩放后可见区域变了，先按它定区域（变了会重设画布）
+  paintStrokes(resetCanvas(staticCv), m.k, region, pageStrokes(), region.w >= m.W && region.h >= m.H)
+}
+
+/* ================= 双指导航：平移 + 捏合缩放（INK-V2 §6） ================= */
+
+// 第二根触摸指落下：进入导航会话。先按「纯平移」直接改滚动（横竖都能走，仍是
+// 手动调滚动、无惯性）；两指间距一变就切到「变换」模式（见 beginTransform /
+// pinchCheck）
+function startNav (ids) {
+  const [a, b] = ids.map(id => pointers.get(id))
+  nav = {
+    ids,
+    mode: 'pan',
+    scroll0: { left: host.scrollLeft, top: host.scrollTop }, // 手势前的滚动（取消时还原）
+    mid0: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+    dist0: Math.hypot(a.x - b.x, a.y - b.y),
+    r: 1, dx: 0, dy: 0, scale: 1,
+    raf: 0 // 帧末捏合检查的句柄（见 pinchCheck）
+  }
+}
+
+function onNavMove () {
+  const [a, b] = nav.ids.map(id => pointers.get(id))
+  const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+  if (nav.mode === 'pan') {
+    host.scrollLeft = nav.scroll0.left - (mid.x - nav.mid0.x) // 内容跟着手指走（自然方向）
+    host.scrollTop = nav.scroll0.top - (mid.y - nav.mid0.y)
+    // 是不是捏合推到本帧末尾判（pinchCheck）：两指的指针事件逐个到达，一指先动、
+    // 另一指的事件还没到时，间距会瞬时变化（差一指的一步）。逐事件判定的话，
+    // 沿两指连线方向的快速平移每帧超过阈值就会被误判成捏合，而且基线记在失真
+    // 的那一刻、抬指时按错误的倍率提交缩放（真机实测 190%）
+    if (!nav.raf) nav.raf = requestAnimationFrame(() => pinchCheck(nav))
+    return
+  }
+  const f = pinchFrame(nav.s0, nav.dist1, nav.mid1, a, b)
+  // 平移约束在落定后布局能给的位置内（页面到边 / 窄到居中时锚点不再严格跟手），
+  // 手势结束的位置就是落定后的布局，快照撤掉时不会跳
+  const c = clampFrame({
+    dx: f.dx,
+    dy: f.dy,
+    r: f.r,
+    box: { x: pageLeft() - nav.scroll1.left, y: pageTop() - nav.scroll1.top },
+    origin: nav.anchor,
+    pageW: lastLayout.cssW,
+    pageH: lastLayout.cssH,
+    port: portMetrics()
+  })
+  nav.r = f.r
+  nav.dx = c.dx
+  nav.dy = c.dy
+  nav.scale = f.scale
+  const st = document.body.style
+  st.setProperty('--pz-r', String(f.r))
+  st.setProperty('--pz-dx', c.dx + 'px')
+  st.setProperty('--pz-dy', c.dy + 'px')
+}
+
+// 帧末的捏合检查：此时本帧两指的事件都已派发，两指位置都是最新的。间距变化
+// 超过 16px 或 5% 才算捏合——刻意的捏合很快越过阈值，切换前那几像素按平移
+// 处理，切换瞬间变换是恒等、画面不动
+function pinchCheck (n) {
+  if (nav !== n) return // 这一帧里手势已经结束（或换了一个）
+  n.raf = 0
+  if (n.mode !== 'pan') return
+  const [a, b] = n.ids.map(id => pointers.get(id))
+  const dist = Math.hypot(a.x - b.x, a.y - b.y)
+  if (Math.abs(dist - n.dist0) > Math.max(16, n.dist0 * 0.05)) beginTransform({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, dist)
+}
+
+// 切到变换模式：从此不再动滚动条。比例与平移写进 CSS 变量，PDF 画布、墨迹层、
+// 摘录文本层由同一条规则变换（mobile.css 的 body.ink-zooming）。基线取切换
+// 这一刻，所以切换瞬间变换是恒等、画面不动
+function beginTransform (mid, dist) {
+  const m = inkMetrics()
+  nav.mode = 'transform'
+  nav.mid1 = mid
+  nav.dist1 = dist
+  nav.scroll1 = { left: host.scrollLeft, top: host.scrollTop }
+  nav.s0 = lastLayout.cssW / lastLayout.baseW // 当前绝对比例（CSS px / 页面单位）
+  showGesture(m) // 图层盒子先变成整页，再按盒子量 origin
+  // 切换时中点下的页面内容点（页面局部 CSS px）：落定时按它恢复滚动
+  const c = pdfCanvas.getBoundingClientRect()
+  nav.anchor = { x: mid.x - c.left, y: mid.y - c.top }
+  // 各图层的 transform-origin = 中点相对本图层盒子的位置（变换前的盒子）
+  for (const el of [pdfCanvas, layer, textLayer()]) {
+    if (!el) continue
+    const r = el.getBoundingClientRect()
+    el.style.transformOrigin = `${mid.x - r.left}px ${mid.y - r.top}px`
+  }
+  document.body.classList.add('ink-zooming')
+  const st = document.body.style
+  st.setProperty('--pz-r', '1')
+  st.setProperty('--pz-dx', '0px')
+  st.setProperty('--pz-dy', '0px')
+}
+
+// 摘录文本层（link.js 惰性创建；可能不存在）
+function textLayer () {
+  return document.querySelector('#previewBody > .ink-text-layer')
+}
+
+// 结束导航。commit 为假（退出标注 / 关预览）：还原到手势前；为真：纯平移与
+// 比例没变的变换直接折算成滚动，其余落定（按新比例重渲染）
+function endNav (commit) {
+  const n = nav
+  if (!n) return
+  if (n.raf) { cancelAnimationFrame(n.raf); n.raf = 0 } // 没等到帧末就抬指：不必再判
+  if (!commit) return cancelNav()
+  if (n.mode === 'pan') { nav = null; return }
+  const left = n.scroll1.left - n.dx
+  const top = n.scroll1.top - n.dy
+  if (Math.abs(n.r - 1) < 0.01 && inScrollRange(left, top)) {
+    host.scrollLeft = left
+    host.scrollTop = top
+    teardownTransform()
+    nav = null
+    return
+  }
+  beginSettle()
+}
+
+function cancelNav () {
+  const n = nav
+  if (!n) return
+  if (n.raf) { cancelAnimationFrame(n.raf); n.raf = 0 }
+  nav = null
+  if (n.mode === 'transform') teardownTransform()
+  host.scrollLeft = n.scroll0.left
+  host.scrollTop = n.scroll0.top
+}
+
+// 目标滚动位置在可滚范围内（留 1px 亚像素尾差）。出了界会被浏览器钳住、
+// 画面会跳，所以只有不出界才走「免重渲染」的折算
+function inScrollRange (left, top) {
+  return left >= -1 && top >= -1 &&
+    left <= host.scrollWidth - host.clientWidth + 1 && top <= host.scrollHeight - host.clientHeight + 1
+}
+
+// 结束手势变换：摘类、清变量与 transform-origin，释放手势画布，图层盒子回到区域
+function teardownTransform () {
+  document.body.classList.remove('ink-zooming')
+  const st = document.body.style
+  st.removeProperty('--pz-r')
+  st.removeProperty('--pz-dx')
+  st.removeProperty('--pz-dy')
+  for (const el of [pdfCanvas, layer, textLayer()]) if (el) el.style.transformOrigin = ''
+  releaseGesture()
+  if (!lastLayout) return
+  applyLayout(lastLayout)
+  // 平移阶段可能已把可见区域带到别处（变换模式期间滚动重算不跑）：区域一换，
+  // 画布就被重设（位图清空）。这里不补画的话，视口化的静态层会整层空白，直到
+  // 下一次落笔或翻页。落定路径上多画的这一遍在快照底下，看不见
+  redrawStatic()
+}
+
+/* ---- 手势画布（INK-V2 §7.2） ---- */
+
+// 导航期间墨迹改画在整页低分辨率画布上：缩小会露出区域画布之外的内容，
+// 不能出现「笔迹消失」。没有笔迹的页不建
+function showGesture (m) {
+  clearLive()
+  staticCv.style.visibility = 'hidden'
+  layer.style.left = pageLeft() + 'px'
+  layer.style.top = pageTop() + 'px'
+  layer.style.width = lastLayout.cssW + 'px'
+  layer.style.height = lastLayout.cssH + 'px'
+  const strokes = pageStrokes()
+  if (!strokes.length) return
+  const f = gestureK(m.W, m.H)
+  gestureCv.width = Math.max(1, Math.round(m.W * f))
+  gestureCv.height = Math.max(1, Math.round(m.H * f))
+  gestureCv.style.width = lastLayout.cssW + 'px'
+  gestureCv.style.height = lastLayout.cssH + 'px'
+  paintStrokes(gestureCv.getContext('2d'), m.k * f, { x: 0, y: 0, w: gestureCv.width, h: gestureCv.height }, strokes, true)
+}
+
+function releaseGesture () {
+  gestureCv.width = 0 // 释放位图
+  gestureCv.height = 0
+  gestureCv.style.width = gestureCv.style.height = ''
+  staticCv.style.visibility = ''
+}
+
+/* ---- 落定（INK-V2 §6.4） ---- */
+
+// 抬指且比例变了：快照盖住滚动窗口 → 清变换（页面回到手势前布局，被快照
+// 遮住）→ 按比例重渲染 → 新布局到达时按锚点恢复滚动 → 首次渲染完成（或
+// 1.5s 超时）后 160ms 淡出快照。期间 settling 为真：不起笔、不进入新的导航
+function beginSettle () {
+  const n = nav
+  // 锚点此刻在滚动窗口里的位置 = 页面盒子（不含变换）+ 锚点 + 中点位移
+  const target = {
+    x: pageLeft() - n.scroll1.left + n.anchor.x + n.dx,
+    y: pageTop() - n.scroll1.top + n.anchor.y + n.dy
+  }
+  takeSnapshot(inkMetrics(), n)
+  teardownTransform()
+  nav = null
+  settling = true
+  settle = { anchor: n.anchor, target, r: n.r, scroll0: n.scroll0, scroll: null, awaitRender: false, timer: 0, page: lastLayout.page, docId: lastLayout.docId }
+  if (!window.__previewZoomTo?.(n.scale)) {
+    // 钩子缺席（上游未同步）：没有重渲染可等，按取消处理——撤快照、滚回手势前
+    finishSettle()
+    host.scrollLeft = n.scroll0.left
+    host.scrollTop = n.scroll0.top
+    return
+  }
+  settle.timer = setTimeout(finishSettle, 1500)
+}
+
+// 新布局到达（solace-ink-layout）：画布在滚动内容里的位置已换新，按锚点算出
+// 滚动位置并落下去。必须排在重算静态层区域之前——区域跟着滚动位置走
+function restoreSettleScroll () {
+  settle.scroll = settleScroll({
+    anchor: settle.anchor,
+    target: settle.target,
+    r: settle.r,
+    canvasOffset: { x: pageLeft(), y: pageTop() }
+  })
+  host.scrollLeft = settle.scroll.left
+  host.scrollTop = settle.scroll.top
+  // 快照留在滚动窗口左上。按「想要」的滚动位置摆而不是实际值：锚点靠页边时
+  // 滚动会被浏览器钳住，内容相对理想位置偏移多少，快照就跟着偏多少
+  if (snapCv) {
+    snapCv.style.left = settle.scroll.left + 'px'
+    snapCv.style.top = settle.scroll.top + 'px'
+  }
+}
+
+// 新内容上屏（preview.js 的 solace-page-rendered）或超时：160ms 淡出快照后移除。
+// 立即解除 settling——快照不接收指针，落笔与新导航不必等淡出
+function finishSettle () {
+  if (!settling) return
+  clearTimeout(settle.timer)
+  settling = false
+  settle = null
+  const el = snapCv
+  snapCv = null
+  if (!el) return
+  el.classList.add('ink-snap-out')
+  setTimeout(() => el.remove?.(), 240)
+}
+
+window.addEventListener('solace-page-rendered', () => {
+  if (settling && settle && settle.awaitRender) finishSettle()
+})
+
+// 快照：滚动窗口大小的一张画布，内容 = 此刻变换后的 PDF 画布与手势画布。
+// 摘录文本层不进快照（落定期间不可见，新布局后由 link.js 重建）
+function takeSnapshot (m, n) {
+  if (!snapCv) {
+    snapCv = document.createElement('canvas')
+    snapCv.className = 'ink-snap'
+    host.appendChild(snapCv)
+  }
+  snapCv.classList.remove('ink-snap-out')
+  const p = portRect()
+  snapCv.width = Math.max(1, Math.round(p.width * m.dpr))
+  snapCv.height = Math.max(1, Math.round(p.height * m.dpr))
+  snapCv.style.left = host.scrollLeft + 'px'
+  snapCv.style.top = host.scrollTop + 'px'
+  snapCv.style.width = p.width + 'px'
+  snapCv.style.height = p.height + 'px'
+  const ctx = snapCv.getContext('2d')
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.clearRect(0, 0, snapCv.width, snapCv.height)
+  // 图层局部 (0,0) 经「origin + d + r × (p − origin)」变换后，相对滚动窗口的位置
+  const boxX = pageLeft() - n.scroll1.left
+  const boxY = pageTop() - n.scroll1.top
+  const put = (src) => {
+    const x = boxX + n.dx + (1 - n.r) * n.anchor.x
+    const y = boxY + n.dy + (1 - n.r) * n.anchor.y
+    ctx.setTransform(m.dpr, 0, 0, m.dpr, x * m.dpr, y * m.dpr)
+    ctx.drawImage(src, 0, 0, lastLayout.cssW * n.r, lastLayout.cssH * n.r)
+  }
+  put(pdfCanvas)
+  if (gestureCv.width) put(gestureCv)
+}
+
+/* ---- 活动笔画：小画布 + 增量折线 ---- */
+
+function scheduleLive () {
+  if (rafPending) return
+  rafPending = true
+  requestAnimationFrame(() => {
+    rafPending = false
+    drawLive()
+  })
+}
+
+// 活动画布只覆盖笔画包围盒外扩半线宽的区域（整页画布每帧清空重画是长笔画
+// 掉帧的根源）。盒子装得下就不动；装不下就按笔画此刻的包围盒重铺（余量见
+// growBox），旧位图原样搬进新盒子——重铺的代价与点数无关。只有起笔阶段
+// 压感链还会整条改写（model.dirty）时才从头补画，那时只有十几个点
+function ensureLiveBox (d, m) {
+  // 采样包围盒是页面单位，盒子是设备像素：先乘 k 再取整；探出页边的部分
+  // 裁掉（墨迹不画到页外）
+  const k = m.k
+  const page = { w: m.W, h: m.H }
+  const need = clipBox(boxFor(
+    { x0: d.bb.x0 * k, y0: d.bb.y0 * k, x1: d.bb.x1 * k, y1: d.bb.y1 * k },
+    Math.ceil(d.hw * k) + 2
+  ), page)
+  if (d.liveBox && boxContains(d.liveBox, need)) return
+  const old = d.liveBox
+  const carry = !!old && d.drawn > 0 && !(d.model && d.model.dirty)
+  if (carry) {
+    // 画布一改尺寸位图就清空：先挪到暂存画布上
+    scratchCv ||= document.createElement('canvas')
+    if (scratchCv.width < old.w || scratchCv.height < old.h) {
+      scratchCv.width = old.w
+      scratchCv.height = old.h
+    }
+    const sc = scratchCv.getContext('2d')
+    sc.setTransform(1, 0, 0, 1, 0, 0)
+    sc.clearRect(0, 0, old.w, old.h)
+    sc.drawImage(liveCv, 0, 0)
+  }
+  const box = d.liveBox = growBox(need, page)
+  liveCv.width = box.w
+  liveCv.height = box.h
+  // 页面局部设备像素 → 图层内 CSS 像素：减去区域原点，再乘 u（与静态画布同一比例）
+  const rx = region ? region.x : 0
+  const ry = region ? region.y : 0
+  liveCv.style.left = (box.x - rx) * m.u + 'px'
+  liveCv.style.top = (box.y - ry) * m.u + 'px'
+  liveCv.style.width = box.w * m.u + 'px'
+  liveCv.style.height = box.h * m.u + 'px'
+  if (!carry) {
+    d.drawn = 0
+    return
+  }
+  // 旧位图按两个盒子的原点差平移搬进来（不缩放：同一 k、同一像素网格）
+  const ctx = liveCv.getContext('2d')
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.drawImage(scratchCv, 0, 0, old.w, old.h, old.x - box.x, old.y - box.y, old.w, old.h)
+}
+
 function drawLive () {
-  if (!drawing || !liveCv || !lastLayout) return
-  const ctx = resetCanvas(liveCv)
-  const k = pageKx()
-  ctx.setTransform(k, 0, 0, k, 0, 0)
-  paintStroke(ctx, { pts: drawing.pts, color: drawing.color, width: drawing.width, tool: drawing.tool, pressure: drawing.simPressure ? 0 : 1 }, true)
+  const d = drawing
+  if (!d || !liveCv || !lastLayout) return
+  const m = inkMetrics()
+  ensureLiveBox(d, m)
+  const pts = d.pts
+  const n = pts.length
+  // 起笔阶段（有效采样不足 10 个）每个新采样都可能改掉整条压感链：从头重画
+  // （那时只有十几个点）；其余帧只补画新增的采样
+  let from = d.drawn
+  if (d.model && d.model.dirty) { from = 0; d.model.dirty = false }
+  const ctx = liveCv.getContext('2d')
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  if (from === 0) ctx.clearRect(0, 0, liveCv.width, liveCv.height)
+  ctx.setTransform(m.k, 0, 0, m.k, -d.liveBox.x, -d.liveBox.y) // 之后一律页面坐标空间
+  ctx.fillStyle = ctx.strokeStyle = d.color
+  ctx.lineCap = ctx.lineJoin = 'round'
+  if (from === 0) { // 起笔墨点
+    const p0 = pts[0]
+    ctx.beginPath()
+    ctx.arc(p0.x, p0.y, liveWidth(d, p0) / 2, 0, Math.PI * 2)
+    ctx.fill()
+  }
+  // 变宽折线：段 i（pts[i-1]→pts[i]）取 pts[i] 处的线宽；相邻等宽的段并成
+  // 一条路径（荧光笔整笔一次 stroke），变宽处各自成段
+  for (let i = Math.max(from, 1); i < n;) {
+    const w = liveWidth(d, pts[i])
+    ctx.beginPath()
+    ctx.lineWidth = w
+    ctx.moveTo(pts[i - 1].x, pts[i - 1].y)
+    ctx.lineTo(pts[i].x, pts[i].y)
+    while (++i < n && liveWidth(d, pts[i]) === w) ctx.lineTo(pts[i].x, pts[i].y)
+    ctx.stroke()
+  }
+  d.drawn = n
 }
 
 function clearLive () {
   if (!liveCv) return
-  resetCanvas(liveCv)
+  liveCv.width = 0 // 释放位图
+  liveCv.height = 0
+  liveCv.style.left = liveCv.style.top = liveCv.style.width = liveCv.style.height = ''
+  if (scratchCv) { scratchCv.width = 0; scratchCv.height = 0 } // 暂存位图一并释放
 }

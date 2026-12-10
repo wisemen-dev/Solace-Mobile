@@ -1,0 +1,241 @@
+// 活动笔画纯函数的单测（INK-V2 §4）：线宽模型与 perfect-freehand 逐点对拍、
+// streamline 滞后上限、采样抽稀换算、活动画布盒子。
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { getStrokePoints, getStrokeOutlinePoints } from 'perfect-freehand'
+import {
+  STREAMLINE, streamlineFor, newModel, feed, liveWidth,
+  sampleMinDist, boxFor, boxContains, clipBox, growBox, BOX_SLACK_MIN
+} from '../mobile-web/js/mobile/ink-live.mjs'
+
+// 匀速直线（页面单位）；pressure(i) 给真压感，缺省均匀 0.5（手指）
+const line = (step, n = 60, pressure) =>
+  Array.from({ length: n }, (_, i) => ({ x: i * step, y: 0, pressure: pressure ? pressure(i) : 0.5 }))
+
+// 向右推进的弯曲笔画（正弦 + 伪随机抖动；方向不折返）
+const wiggle = (step, n = 80) => {
+  let seed = 7
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5
+  return Array.from({ length: n }, (_, i) => ({ x: i * step, y: 8 * Math.sin(i / 6) + 1.2 * rnd(), pressure: 0.5 }))
+}
+
+// 变速直线：慢起（0.1）→ 常速（1）→ 快收（4）
+const speedUp = () => {
+  const raw = []
+  let x = 0
+  for (let i = 0; i < 60; i++) {
+    raw.push({ x, y: 0, pressure: 0.5 })
+    x += i < 20 ? 0.1 : i < 40 ? 1 : 4
+  }
+  return raw
+}
+
+// 尖角掉头：朝右 25 个采样（常速）后折返朝左 35 个（慢速）
+const uTurn = () => {
+  const raw = Array.from({ length: 25 }, (_, i) => ({ x: i, y: 0, pressure: 0.5 }))
+  for (let i = 0; i < 35; i++) raw.push({ x: 24 - i * 0.3, y: 0.05 * i, pressure: 0.5 })
+  return raw
+}
+
+// 把原始采样逐个喂进线宽模型（ink.js 的 startStroke / pushSample 同款），
+// 记下有效采样的下标、插值位置、段长，与每次重算（dirty）发生时的有效采样数
+const run = (raw, size, streamline) => {
+  const pts = [{ ...raw[0] }]
+  const m = newModel(pts, size, streamline)
+  const keptIdx = [0]
+  const keptPos = [[m.x, m.y]]
+  const dists = [0]
+  const rechainAt = []
+  raw.forEach((pt, i) => {
+    if (!i) return
+    pts.push({ ...pt })
+    const before = m.kept
+    feed(m, pts)
+    if (m.kept > before) { keptIdx.push(i); keptPos.push([m.x, m.y]); dists.push(m.dist) }
+    if (m.dirty) { rechainAt.push(m.kept); m.dirty = false }
+  })
+  return { m, pts, keptIdx, keptPos, dists, rechainAt }
+}
+
+// 库实际采用的逐点线宽。轮廓顶点 = 采样点 ± 法向 × 半径 × 转角系数（常规点
+// 系数 |k(1−A)+hA|，A 是前后两段方向的点积；>90° 的尖角走「帽」分支，系数 1、
+// 每帽 14 个顶点）；收尾前 3 单位内的采样不出顶点。按库自己的分支逻辑走一遍
+// 第一侧边，把转角系数除掉
+const outlineWidths = (sp, poly) => {
+  const end = sp[sp.length - 1].runningLength
+  const out = []
+  let W = sp[0].vector
+  let capped = false
+  let j = 0
+  sp.forEach((s, i) => {
+    const last = i === sp.length - 1
+    if (!last && end - s.runningLength < 3) return
+    const h = s.vector
+    const k = sp[Math.min(i + 1, sp.length - 1)].vector
+    const A = last ? 1 : h[0] * k[0] + h[1] * k[1]
+    const cap = (h[0] * W[0] + h[1] * W[1] < 0 && !capped) || (!last && A < 0)
+    const kf = cap ? 1 : Math.sqrt((1 - A) ** 2 + A * A + 2 * A * A * (1 - A))
+    out.push({ i, last, cap, w: Math.hypot(poly[j][0] - s.point[0], poly[j][1] - s.point[1]) / kf * 2 })
+    if (cap) { j += 14; if (!last && A < 0) capped = true; return }
+    capped = false
+    W = h
+    j++
+  })
+  return out
+}
+
+const near = (a, b, what) => assert.ok(Math.abs(a - b) < 1e-9, `${what}：${a} ≠ ${b}`)
+const within = (a, b, tol, what) => assert.ok(Math.abs(a - b) <= tol, `${what}：${a} 与 ${b} 相差超过 ${tol}`)
+
+test('streamline 按笔迹判定：真压感的笔 0.1，手指的笔与荧光笔 0.15', () => {
+  assert.equal(STREAMLINE.pen, 0.1)
+  assert.equal(STREAMLINE.other, 0.15)
+  assert.equal(streamlineFor({ tool: 'pen', pressure: 1 }), 0.1)
+  assert.equal(streamlineFor({ tool: 'pen', pressure: 0 }), 0.15)
+  assert.equal(streamlineFor({ tool: 'hl', pressure: 0 }), 0.15)
+})
+
+test('收笔后轮廓中心线的滞后不超过最细笔宽 1.5（每采样 10 单位：0.1→0.93，0.15→1.46）', () => {
+  for (const [sl, expected] of [[0.1, 0.93], [0.15, 1.46]]) {
+    const raw = line(10)
+    const live = getStrokePoints(raw, { size: 2.5, streamline: sl, last: false })
+    const lag = raw[raw.length - 1].x - live[live.length - 1].point[0]
+    assert.ok(Math.abs(lag - expected) < 0.02, `streamline ${sl}: 滞后 ${lag}`)
+    assert.ok(lag <= 1.5, `streamline ${sl}: ${lag} 超过最细笔宽`)
+    // 最终轮廓（last:true）的末端落在真实终点
+    const done = getStrokePoints(raw, { size: 2.5, streamline: sl, last: true })
+    assert.equal(raw[raw.length - 1].x - done[done.length - 1].point[0], 0)
+  }
+})
+
+test('线宽模型与 perfect-freehand 逐点一致：有效采样与线宽（手指笔，平滑路径）', () => {
+  const paths = [
+    ['慢直线（步长 0.2，小于笔宽）', line(0.2), 2.5],
+    ['常速直线（步长 1）', line(1), 2.5],
+    ['快直线（步长 5，超过笔宽）', line(5), 2.5],
+    ['细笔慢写（步长 0.6，笔宽 1.5）', line(0.6), 1.5],
+    ['变速直线（慢起常速快收）', speedUp(), 2.5],
+    ['弯曲笔画', wiggle(2), 2.5]
+  ]
+  // 0.15 是手指笔的实际取值；0 与 0.5 证明模型跟着参数走，不是凑出来的
+  for (const streamline of [0, 0.15, 0.5]) {
+    for (const [name, raw, size] of paths) {
+      const { pts, keptIdx, keptPos, dists } = run(raw, size, streamline)
+      const sp = getStrokePoints(raw, { size, streamline, last: false })
+      const poly = getStrokeOutlinePoints(sp, { size, thinning: 0.5, smoothing: 0, simulatePressure: true })
+      const tag = `${name} streamline ${streamline}`
+      // 起笔跳过与「插值点重合不采」：有效采样逐个相同（插值位置逐位相等），段长相同
+      assert.deepEqual(keptPos, sp.map(s => s.point), `${tag}: 有效采样`)
+      dists.forEach((d, j) => near(d, sp[j].distance, `${tag} 第 ${j} 个有效采样的段长`))
+      const d = { tool: 'pen', width: size, simPressure: true }
+      for (const o of outlineWidths(sp, poly)) {
+        assert.ok(!o.cap, `${tag}: 意外的帽`)
+        const w = liveWidth(d, pts[keptIdx[o.i]])
+        // 末端点：库以收尾裁剪后剩下的上一个采样起算压感链，落笔时无从预知，
+        // 差异只落在最后一个采样上（实测 ≤ 5%）
+        if (o.last) within(o.w, w, o.w * 0.05, `${tag} 末端线宽`)
+        else near(o.w, w, `${tag} 第 ${o.i} 个有效采样的线宽（轮廓 ${o.w}，活动折线 ${w}）`)
+      }
+    }
+  }
+})
+
+test('尖角之后线宽仍然一致（库在 >90° 尖角处重启压感链，活动折线不复现：误差 <1%）', () => {
+  const { pts, keptIdx } = run(uTurn(), 2.5, 0.15)
+  const sp = getStrokePoints(uTurn(), { size: 2.5, streamline: 0.15, last: false })
+  const poly = getStrokeOutlinePoints(sp, { size: 2.5, thinning: 0.5, smoothing: 0, simulatePressure: true })
+  const rows = outlineWidths(sp, poly)
+  assert.equal(rows.filter(o => o.cap).length, 1)
+  const d = { tool: 'pen', width: 2.5, simPressure: true }
+  for (const o of rows) {
+    if (o.last) continue
+    within(o.w, liveWidth(d, pts[keptIdx[o.i]]), o.w * 0.01, `第 ${o.i} 个有效采样`)
+  }
+})
+
+test('被跳过的采样沿用最近有效采样的压感；凑满 10 个有效采样前每个都重算一次、之后不再重算', () => {
+  const raw = line(0.2)
+  const { pts, keptIdx, rechainAt } = run(raw, 2.5, 0.15)
+  rechainAt.forEach((kept, j) => {
+    const first = keptIdx[j]
+    const until = j + 1 < keptIdx.length ? keptIdx[j + 1] : pts.length
+    for (let i = first; i < until; i++) assert.equal(pts[i].sp, pts[first].sp, `第 ${i} 个采样的压感`)
+  })
+  assert.deepEqual(rechainAt, [2, 3, 4, 5, 6, 7, 8, 9, 10])
+  assert.ok(keptIdx.length > 10)
+})
+
+test('真压感的笔与荧光笔不用模型：线宽逐点等于轮廓线宽', () => {
+  const cases = [
+    ['手写笔（真压感渐变）', line(1, 60, i => 0.2 + 0.6 * (i / 60)), 4, 'pen', 0.5, false],
+    ['荧光笔（恒定宽度）', line(1), 12, 'hl', 0, false]
+  ]
+  for (const [name, raw, size, tool, thinning, sim] of cases) {
+    const sp = getStrokePoints(raw, { size, streamline: 0.15, last: false })
+    const poly = getStrokeOutlinePoints(sp, { size, thinning, smoothing: 0, simulatePressure: sim })
+    const end = sp[sp.length - 1].runningLength
+    const d = { tool, width: size, simPressure: false }
+    sp.forEach((s, i) => {
+      if (i !== sp.length - 1 && end - s.runningLength < 3) return
+      const r = Math.hypot(poly[i][0] - s.point[0], poly[i][1] - s.point[1])
+      near(r * 2, liveWidth(d, { p: s.pressure }), `${name} 第 ${i} 个采样的线宽`)
+    })
+    if (tool === 'hl') assert.equal(liveWidth(d, { p: 0.9, sp: 0.2 }), size)
+    else {
+      assert.equal(liveWidth(d, { p: 0 }), size * 0.5)
+      assert.equal(liveWidth(d, { p: 1 }), size * 1.5)
+    }
+  }
+})
+
+test('人造压感：快笔更细', () => {
+  const last = raw => { const { pts } = run(raw, 2.5, 0.15); return liveWidth({ tool: 'pen', width: 2.5, simPressure: true }, pts[pts.length - 1]) }
+  assert.ok(last(line(5)) < last(line(0.2)))
+  assert.ok(last(line(1)) < last(line(0.2)))
+})
+
+test('采样抽稀门限按屏幕像素换算：放大后页面单位变粗，门限随之变小', () => {
+  assert.ok(Math.abs(sampleMinDist(1.77) - 0.5 / 1.77) < 1e-9)
+  assert.ok(Math.abs(sampleMinDist(5.33) - 0.5 / 5.33) < 1e-9)
+  assert.ok(sampleMinDist(5.33) < sampleMinDist(1.77))
+  assert.equal(sampleMinDist(0), 1)
+  assert.equal(sampleMinDist(NaN), 1)
+})
+
+test('活动画布盒子：需求盒对齐整像素、包含判定、余量按笔画自身算并裁到页内', () => {
+  const need = boxFor({ x0: 10.4, y0: 20.6, x1: 30.2, y1: 40.1 }, 5)
+  assert.deepEqual(need, { x: 5, y: 15, w: 31, h: 31 })
+  assert.equal(boxContains(need, { x: 5, y: 15, w: 31, h: 31 }), true)
+  assert.equal(boxContains(need, { x: 4, y: 15, w: 31, h: 31 }), false)
+  assert.equal(boxContains(need, { x: 5, y: 15, w: 32, h: 31 }), false)
+  const page = { w: 1000, h: 1000 }
+  // 小笔画：余量取下限（31 的 25% 才 7.75）；探出页边的部分裁掉
+  assert.deepEqual(growBox(need, page), { x: 0, y: 0, w: 132, h: 142 })
+  // 大笔画：余量取边长的 25%
+  const bigNeed = boxFor({ x0: 200, y0: 300, x1: 600, y1: 700 }, 10)
+  const big = growBox(bigNeed, page)
+  assert.deepEqual(big, { x: 85, y: 185, w: 630, h: 630 })
+  assert.ok(boxContains(big, bigNeed))
+  assert.deepEqual(clipBox({ x: -5, y: 3, w: 15, h: 8 }, { w: 100, h: 100 }), { x: 0, y: 3, w: 10, h: 8 }) // −5..10 只剩 0..10
+  assert.deepEqual(clipBox({ x: 90, y: 90, w: 30, h: 30 }, { w: 100, h: 100 }), { x: 90, y: 90, w: 10, h: 10 })
+  // 整个需求盒探出页边：裁完仍是整像素、不出页
+  assert.deepEqual(growBox(boxFor({ x0: -3, y0: 5, x1: 8, y1: 9 }, 2), { w: 100, h: 100 }), { x: 0, y: 0, w: 100, h: 100 })
+})
+
+test('活动画布重铺不越滚越大：长笔画逐段延伸时，盒子始终含笔画、且不超出页面', () => {
+  // 真机实测过的反例（2026-12-03）：按旧盒子外扩，一条只往下长的笔画把画布
+  // 撑到 28098×1770（整页 2710×3507），重铺单帧 110ms
+  const page = { w: 2710, h: 3507 }
+  const x0 = 60 * 4.428
+  const x1 = 550 * 4.428 // 一开始就横跨整行
+  let box = null
+  let relays = 0
+  for (let y1 = 2000; y1 > 300; y1 -= 80) { // 每轮往上长 80 设备像素
+    const need = boxFor({ x0, y0: y1, x1, y1 }, 8)
+    if (!box || !boxContains(box, need)) { box = growBox(need, page); relays++ }
+    assert.ok(boxContains(box, need), '盒子含笔画')
+    assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.w <= page.w && box.y + box.h <= page.h, '不超出页面')
+    assert.ok(box.w <= need.w * 1.5 + 2 * BOX_SLACK_MIN + 2 && box.h <= need.h * 1.5 + 2 * BOX_SLACK_MIN + 2, '余量不超过 25% 与下限')
+  }
+  assert.ok(relays < 40, `重铺次数有限（实际 ${relays}）`)
+})

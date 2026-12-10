@@ -80,6 +80,11 @@ fireWin 守卫）。上游化写法：凡平台差异优先写进桌面源码的
 sync 补丁仅保留「桌面源码确实无法容纳」的部分——路径差异（vendor/）、
 平板专有 DOM（抽屉/工具簇/Olib 行/表盘音效设置行）、平板专有样式挂载）。
 sync-www.mjs 末尾日志**动态统计**每文件补丁数，增删补丁时同步更新本清单。
+2026-12-03 手写标注二期（`docs/INK-V2-DESIGN.md` §8）沿用同一写法：
+`preview.js` 的「平板显示尺寸不受 PDF 栅格上限约束」落在 `isMobile`
+分支，另加可选钩子 `window.__previewZoomTo(scale)` 与事件
+`solace-page-rendered`，直接改在桌面源码 `src/renderer/js/preview.js`
+（当时停在工作区未提交），补丁数不变。
 
 ### index.html（11 处）
 1. 加 `<meta name="viewport" ...>`（Electron 不需要，WebView 必须）。
@@ -265,28 +270,56 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
 - **边缘点按翻页**：快速点按（<300ms、位移 <12px）落在容器左右 20%
   热区时点 `#btnPrevPage/#btnNextPage`（复用按钮链路，进度/足迹逻辑不变）。
 
-## 手写标注（墨迹层，0.4.0）
+## 手写标注（墨迹层，0.4.0；二期 INK-V2，0.12.0）
 
 设计与数据格式的权威文档是 `docs/ANNOTATION-DESIGN.md`（§12 已拍板）；
-这里只记移植落点与踩过的坑。代码在 `mobile-web/js/mobile/ink.js`（自有
-资产，非补丁）+ `bridge/annotations-core.mjs`，补丁只 3 处。
+二期的设计、决策与真机验收记录见 `docs/INK-V2-DESIGN.md`。这里只记移植
+落点与踩过的坑。代码在 `mobile-web/js/mobile/ink.js`（自有资产，非补丁）
++ 纯函数 `ink-live.mjs` / `ink-zoom.mjs`（随单测）+
+`bridge/annotations-core.mjs`。一期时的 3 处补丁已随 2026-10-14 的上游化
+并入桌面源码（`isMobile` 分支 + 事件派发），现在是 0 处。
 
-- **三层画布**：`#previewCanvas`（pdf.js）+ `#inkStaticCanvas`（已提交
-  墨迹）+ `#inkLiveCanvas`（正在画的这一笔），尺寸全等、绝对定位对齐。
+- **画布**：`#previewCanvas`（pdf.js）之上叠 `.ink-layer`，层内三张自有
+  画布（class `ink-canvas`，运行时创建），绝对定位对齐页面：静态层（已
+  提交墨迹）、活动层（正在画的这一笔）、手势画布 `.ink-gesture`（捏合
+  期间的整页低分辨率）。一期三者与页面尺寸全等；二期起静态层只取「可见
+  区域 + 四周 25% 视口余量」（整页在 1000 万设备像素内时退化为整页），
+  活动层取笔画包围盒 + 余量，手势画布按 800 万设备像素缩。
+  **`.ink-layer` 元素常驻**（布局事件即创建，与是否在标注模式无关），
+  判断标注态要用 `window.inkActive`。
 - **荧光笔「不叠深、不盖字」要两层机制合起来**：同页荧光先画进不透明
   离屏层求并集（重叠处颜色恒定），再以 `globalCompositeOperation =
   'multiply'` 合成进墨迹层；而「PDF 文字透出」靠 `.ink-layer` 的 CSS
   `mix-blend-mode: multiply` 对整个下层元素相乘——画布内的 multiply 够
   不到 PDF（它只作用于同一 canvas 内部），少了 CSS 这一层就会盖住字。
 - **坐标系**：存 `page.getViewport({ scale: 1 })` 空间（PDF 用户单位、
-  左上原点、y 向下），渲染时乘 `kx = fitted.width / baseW` 一个系数——
-  与 dpr、fitWidth、设备无关，任意倍率重绘不失真。将来加捏合缩放沿用
-  同一事件同一管线。
-- **事件契约**：`solace-ink-layout`（preview.js 布局尺寸设定后派发，
-  detail 带 docId / 页码 / 设备像素 w·h / 显示 cssW·cssH / 存储坐标
-  baseW·baseH）、`solace-ink-close`（closePreview 开头）为补丁派发；
-  `solace-ink-exit-request`（返回键链）、`solace-ink-flush`（回后台）由
-  boot.mjs 派发。ink.js 一律经 window 事件解耦，不 import 桥。
+  左上原点、y 向下），渲染时乘一个系数 `k = W / baseW`（`W =
+  round(cssW × dpr)` 是墨迹栅格的宽）——与 fitWidth、设备无关，任意倍率
+  重绘不失真。捏合缩放沿用同一事件同一管线。注意墨迹栅格跟随**显示
+  尺寸**而不是 PDF 栅格：二期起平板的显示尺寸不再受 PDF 的 1600 万像素
+  上限约束（`preview.js` 的 `isMobile` 分支），PDF 在上限之后是被放大的
+  位图，墨迹仍按显示尺寸重画，保持清晰。
+- **页面位置取精确值**：墨迹层要贴着页面画布摆，位置取「容器内距 +
+  画布 auto 外边距」的计算样式。别用 `offsetLeft`——它是取整的，页面
+  居中落在半像素上时（真机实测 140.51 对 141）墨迹层偏出半个 CSS 像素。
+- **布局事件读到的画布矩形可能还在过渡中**：进出沉浸时 `immersive.js`
+  给 `body` 挂 900ms 的 `imm-resize`，其间内距与画布宽高走 CSS 过渡；
+  这期间到达的布局事件读到的是过渡中途的盒子，按它算的区域是错的，而
+  过渡结束后不会再有布局事件。墨迹层靠「布局 400ms 后复查画布矩形」
+  兜底（`probeLayoutSettle`）。以后凡是按画布矩形定位的东西都要想到
+  这一层；别在过渡窗口里把跟随循环停掉。
+- **事件契约**：`solace-ink-layout`（preview.js 取到页对象、设定画布
+  尺寸之后、开始渲染之前派发，detail 带 docId / 页码 / 设备像素 w·h /
+  显示 cssW·cssH / 存储坐标 baseW·baseH；页码是 `renderPage` 入口那一刻
+  的页码，前面有在途渲染时会晚于用户的下一次翻页到达——判断「用户现在
+  在哪一页」读 `#pageJump`）、`solace-ink-close`（closePreview 开头）、
+  `solace-page-rendered`（页面真正上屏之后派发，detail 带 page / ok /
+  显示 cssW·cssH，失败时 `ok: false`；二期新增，捏合落定靠它撤快照）
+  由上游 `preview.js` 派发；`solace-ink-exit-request`（返回键链，工具簇
+  与摘录链接的互斥让位）、`solace-ink-flush`（回后台）由 boot.mjs 与
+  自有模块派发。ink.js 用到的可选钩子只有一个：`window.__previewZoomTo(scale)`
+  （与 ＋/− 按钮走同一条 `setZoom`，二期新增），捏合落定经它改缩放。ink.js
+  一律经 window 事件解耦，不 import 桥。
 - **会话守卫**：`loadedDoc`（内存归属）+ `loadSeq`（模型代数）双重对账。
   同书快速关开会有两个在途 read，只比 docId 区分不开——旧结果合并会把
   同一批笔迹翻倍。
@@ -305,14 +338,22 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
   真机判据只能是「事件必达 + 笔迹不丢」，别断言「必须早于防抖」。
   另：计时必须取页面侧时钟——平板与本机时钟不同源，跨机相减无意义。
 - **手势仲裁**：标注模式下单指横滑/纵滑从「翻页/滚动」改为「画笔」，
-  `mobile.js` 指针段加 `window.inkActive` 守卫；双指拖动改为滚动页面。
+  `mobile.js` 指针段加 `window.inkActive` 守卫；双指拖动为「平移 + 捏合
+  缩放」（一期只是纵向滚动）。二期由 `ink.js` 自管导航会话：平移逐事件
+  直接改滚动、横竖都能走；两指间距在**帧末**相对切换基线变化超过
+  max(16px, 5%) 才切到变换模式——两指的指针事件逐个到达，逐事件判定
+  会把沿两指连线的快速平移误判成捏合（真机坐实）。缩放只在标注模式内。
   **防手掌误触默认开**：本会话内一旦收到 `pointerType === 'pen'` 的
-  pointerdown，后续 touch 指针在绘制与双指滚动仲裁上一概忽略（抬笔恢复）。
+  pointerdown，后续 touch 指针在绘制与双指导航仲裁上一概忽略（抬笔恢复）。
 - **返回键**：boot.mjs 的 backButton 链在「对话框 → 预览」之间插一级
   `window.inkActive` 检查，退出标注即冲刷保存、不弹确认。
-- **内存**：两层 canvas ≈ 2 × fitted.w × fitted.h × 4B（dpr=2、
-  1600×2200 CSS → 每层约 56MB），仅预览打开期间存在。低端机吃紧时的
-  退路：活动层降 dpr=1，或合并单层 + 脏矩形重绘。
+- **内存**：一期是两张整页画布（≈ 2 × fitted.w × fitted.h × 4B，dpr=2、
+  1600×2200 CSS → 每层约 56MB），放大即跟着涨。二期起各有上限（设计书
+  §7.3）：静态层 1000 万设备像素（40MB）、荧光并集层同额且仅页内有荧光
+  时分配、手势画布 800 万（32MB，仅捏合期间）、快照视口大小（仅落定的
+  0.3~0.4 秒内）、活动层随笔画（最坏与整页栅格同大，仅该笔期间）；
+  全部仅预览打开期间存在。vivo PA2353 适应宽度下整页栅格 2710×3507
+  （950 万），静态层仍退化为整页。
 
 ## 摘录链接（词句链接批注，0.5.0）
 
