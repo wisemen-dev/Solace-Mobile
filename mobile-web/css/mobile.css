@@ -33,30 +33,134 @@ button,
   -webkit-tap-highlight-color: transparent;
 }
 
-/* ---------- 文字对比度（平板评审修复）----------
-   本段最初是为 paper 主题的 --muted 兜底（旧值 #8b7d64 在暖白底上仅
-   3.18:1）。**2026-10-19 三套主题重做后，--muted 与 accent 已在
-   style.css 源头按 WCAG 定值，本段的数值覆盖全部退场**——留下的是
-   「选中态专用加深色」这一条独立规则：选中项文字压在 accent-soft 上，
-   而 accent-soft 把底色压暗、文字却没跟着走，直接复用 --accent 会掉到
-   4.5 以下。故三套主题各给一支 --accent-on-soft（on accent-soft，
-   取选中态最坏背景）。规则本身用 var() 兜底，未定义时退回 --accent。 */
-:root[data-theme='paper'] {
-  /* 朱印茜红压在 accent-soft(#efe1dc) = 7.17:1、on panel = 5.81:1 */
-  --accent-on-soft: #8d1a1e;
+/* ---------- 三套主题精炼配色与材质令牌（UI-THEME-SYSTEM-DESIGN）----------
+   在桌面 style.css 三套文学性格之上做精细提纯：
+   · 玄墨 ink：沉静夜墨，微抬底阶、弱化硬线框、瓷青雾蓝
+   · 素笺 paper：清雅宣纸朱印，暖褐轻漫射影替代黑影、松石绿完成色
+   · 灯下 dusk：胡桃木夜灯，收敛红棕闷感，强调色由亮橙提炼为旧黄铜
+   同步建立 --rim-top / --shadow-sm/md/lg / --float-* / --btn-surface 与
+   统一语义色 --success / --danger-soft，全站浮层与按钮共享同一套质感。 */
+:root,
+[data-theme='ink'] {
+  --bg: #0a0f18;
+  --panel: #101724;
+  --card: #172030;
+  --card-hover: #202b3f;
+  --line: #253145;
+  --text: #e6ebf2;
+  --muted: #8f9db2;
+  --accent: #8ca5d4;
+  --accent-soft: rgba(140, 165, 212, 0.14);
+  --accent-on-soft: #96afe0;
+  --btn-primary-text: #0a0f18;
+  --danger: #df726a;
+  --danger-soft: rgba(223, 114, 106, 0.13);
+  --warn: #dfb46a;
+  --success: #6fc28e;
+  --cover-grad: linear-gradient(160deg, #1d293b 0%, #121a27 100%);
+  --cover-mark: rgba(140, 165, 212, 0.18);
+  --overlay-bg: rgba(6, 10, 18, 0.84);
+  --scrollbar-hover: #34445e;
+  --atmosphere:
+    radial-gradient(1200px 720px at 50% -12%, rgba(140, 165, 212, 0.08), transparent 62%),
+    radial-gradient(900px 620px at 88% 112%, rgba(120, 145, 200, 0.055), transparent 55%);
+  --rim-top: rgba(226, 238, 255, 0.08);
+  --shadow-sm: 0 2px 8px rgba(2, 6, 14, 0.28);
+  --shadow-md: 0 10px 28px rgba(2, 6, 14, 0.44);
+  --shadow-lg: 0 18px 46px rgba(2, 6, 14, 0.58);
+  --overlay-dark: rgba(14, 20, 32, 0.86);
+  --overlay-dark-line: rgba(220, 234, 255, 0.14);
+  --on-dark: #e6ebf2;
+  --float-surface: rgba(16, 23, 36, 0.88);
+  --float-line: rgba(220, 234, 255, 0.14);
+  --float-text: #e6ebf2;
+  --toggle-track: rgba(143, 157, 178, 0.26);
+  --toggle-knob: #cbd6e6;
 }
-:root[data-theme='ink'] {
-  /* 雾蓝压在 accent-soft(#263245) = 4.81:1、on panel = 5.64:1 */
-  --accent-on-soft: #869ed0;
+[data-theme='paper'] {
+  --bg: #f3efe6;
+  --panel: #ebe5d9;
+  --card: #fbf9f4;
+  --card-hover: #ffffff;
+  --line: #ded7c9;
+  --img-bg: #f9f7f1;
+  --text: #2f241d;
+  --muted: #6e5f52;
+  --accent: #9c2b2c;
+  --accent-soft: rgba(156, 43, 44, 0.10);
+  --accent-on-soft: #851e20;
+  --btn-primary-text: #fdfaf5;
+  --danger: #b52b35;
+  --danger-soft: rgba(181, 43, 53, 0.09);
+  --warn: #8c5608;
+  --success: #2f7a53;
+  --cover-grad: linear-gradient(160deg, #e7e1d4 0%, #d9d0be 100%);
+  --cover-mark: rgba(156, 43, 44, 0.19);
+  --overlay-bg: rgba(48, 37, 30, 0.44);
+  --scrollbar-hover: #c5bcae;
+  --atmosphere:
+    radial-gradient(1100px 700px at 50% -8%, rgba(255, 255, 252, 0.88), transparent 60%),
+    radial-gradient(1400px 900px at 50% 115%, rgba(198, 184, 158, 0.16), transparent 58%);
+  --rim-top: rgba(255, 255, 255, 0.72);
+  --shadow-sm: 0 2px 8px rgba(48, 35, 25, 0.06);
+  --shadow-md: 0 10px 26px rgba(48, 35, 25, 0.12);
+  --shadow-lg: 0 18px 42px rgba(48, 35, 25, 0.18);
+  --overlay-dark: rgba(38, 31, 26, 0.88);
+  --overlay-dark-line: rgba(255, 248, 236, 0.15);
+  --on-dark: #f5efe6;
+  --float-surface: rgba(251, 249, 244, 0.92);
+  --float-line: rgba(48, 35, 25, 0.12);
+  --float-text: #2f241d;
+  --toggle-track: rgba(110, 95, 82, 0.24);
+  --toggle-knob: #ffffff;
 }
-:root[data-theme='dusk'] {
-  /* 烛光琥珀压在 accent-soft(#573d21) = 4.89:1、on panel = 5.90:1 */
-  --accent-on-soft: #eea743;
+[data-theme='dusk'] {
+  --bg: #18120d;
+  --panel: #221912;
+  --card: #2d2219;
+  --card-hover: #382b20;
+  --line: #453629;
+  --text: #f0e8dc;
+  --muted: #aa9a87;
+  --accent: #e0a54e;
+  --accent-soft: rgba(224, 165, 78, 0.14);
+  --accent-on-soft: #e5ae5b;
+  --btn-primary-text: #18120d;
+  --danger: #e97c68;
+  --danger-soft: rgba(233, 124, 104, 0.14);
+  --warn: #e3c164;
+  --success: #79bc84;
+  --cover-grad: linear-gradient(160deg, #3e2e21 0%, #291e16 100%);
+  --cover-mark: rgba(224, 165, 78, 0.20);
+  --overlay-bg: rgba(16, 11, 6, 0.84);
+  --scrollbar-hover: #5a4838;
+  --atmosphere:
+    radial-gradient(1000px 680px at 50% -10%, rgba(224, 165, 78, 0.095), transparent 60%),
+    radial-gradient(820px 560px at 90% 112%, rgba(224, 165, 78, 0.06), transparent 52%);
+  --rim-top: rgba(255, 236, 208, 0.08);
+  --shadow-sm: 0 2px 8px rgba(10, 6, 2, 0.30);
+  --shadow-md: 0 10px 28px rgba(10, 6, 2, 0.46);
+  --shadow-lg: 0 18px 46px rgba(10, 6, 2, 0.60);
+  --overlay-dark: rgba(28, 21, 15, 0.88);
+  --overlay-dark-line: rgba(255, 236, 208, 0.15);
+  --on-dark: #f0e8dc;
+  --float-surface: rgba(34, 25, 18, 0.88);
+  --float-line: rgba(255, 236, 208, 0.14);
+  --float-text: #f0e8dc;
+  --toggle-track: rgba(170, 154, 135, 0.25);
+  --toggle-knob: #e2d7c7;
 }
-/* 选中项文字加深。只改「选中态」的色值，不动 --accent 本身——后者是
-   主按钮底色（.btn-primary / .doc-info-open），改深会把按钮一起变暗 */
-.side-list li.active { color: var(--accent-on-soft, var(--accent)); }
-.settings-nav button.active { color: var(--accent-on-soft, var(--accent)); }
+/* 选中项文字与细腻柔底 */
+.side-list li.active {
+  color: var(--accent-on-soft, var(--accent));
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  box-shadow: inset 2.5px 0 0 var(--accent);
+}
+.settings-nav button.active {
+  color: var(--accent-on-soft, var(--accent));
+  background: var(--accent-soft);
+  box-shadow: inset 2.5px 0 0 var(--accent);
+}
 
 /* ---------- 书脊视图：书名不再两端裁掉（平板评审修复）----------
    问题：.spine-name 固定 56px 宽（名盒 54×200）+ letter-spacing 3px，
@@ -159,34 +263,22 @@ button,
    收敛对象是**重复**：同一支深色浮层在 5 处各自手写、同一支动作蓝 2 处、
    危险红 3 处写法不一——这类散落最容易在后续调色时改漏一处。 */
 :root {
-  /* 深色浮层（选词托盘 / 墨迹工具栏 / 色板弹层）：毛玻璃半透明压在白纸上，不跟主题 */
-  --overlay-dark: rgba(18, 22, 27, 0.84);
-  --overlay-dark-line: rgba(255, 255, 255, 0.16);
-  --on-dark: #e8edf2;
-  /* 阅读顶/底覆盖栏毛玻璃底色（跟随主题 --panel） */
+  /* 阅读顶/底覆盖栏与按钮轻表面（跟随主题） */
   --bar-glass: color-mix(in srgb, var(--panel) 84%, transparent);
-  /* 浅色浮层两族：随主题的复用 --panel / --line（本身已随主题）；压在 PDF
-     纸面上的「浅底圆钮胶囊」（拖选确认小条 / 章节提醒）是固定纸面色、不随
-     主题——与 --action 同族，PDF 页面不属于主题色域。这里只补深字与动作色 */
-  --on-light: #1f2733;
-  /* 动作蓝：拖选确认条主钮与章节提醒的「写总结」。浮层压在 PDF 页面上，
-     不属于主题色域——若沿用 accent，在素笺主题（朱印茜红 #972527）下会与
-     摘录琥珀混淆，在玄墨主题（雾蓝 #88a1d2）下又与页面本身的蓝调撞车，
-     故独立一支冷色，三主题共用。
-     2026-10-19 由 #3b7ddd 调深至 #3073b9：这两颗钮都是**白字压底色**，
-     旧值仅 3.79:1 未达 AA；新值 4.91:1（真机偏差余量约 9%）。
-     与三套 accent 的 ΔE 分别为 0.17 / 0.27 / 0.38，均在可区分区间 */
-  --action: #3073b9;
-  --danger-flat: #d64545;
+  --btn-surface: color-mix(in srgb, var(--card) 78%, transparent);
+  --btn-surface-active: color-mix(in srgb, var(--text) 8%, transparent);
+  --on-light: #2f241d;
+  /* 阅读浮层主动作色（选型 A）：跟随各主题强调色，文字统一配 --btn-primary-text */
+  --action: var(--accent);
+  /* 危险色收编至主题 --danger，保留旧别名防遗漏 */
+  --danger-flat: var(--danger);
   /* 拾色器笔红（墨迹工具默认色，与 ink.js TOOLS.pen.colors 的红支同值） */
   --ink-red: #e03131;
   /* 摘录琥珀族（标记带 / chips / 闪烁）：摘录体系功能色，压在 PDF 页面与
-     浅色浮层上不跟主题（三主题下与纸面/强调色的区分已验证）。RGB 通道
-     形式便于各处按需调透明度。第四轮审查令牌化：此前 8 处手写同一族
-     rgba，调色必改漏；拖选蓝/入选紫同批收编 */
+     浮层上不跟主题（三主题下与纸面/强调色的区分已验证）。RGB 通道形式便于
+     各处按需调透明度；拖选蓝/入选紫同批收编 */
   --lnk-amber: 245, 159, 0;
-  /* 12px 文字压在 amber 14% chip 上：深色主题用亮琥珀，素笺在下方
-     单独覆盖成深褐——单一 #b26a00 三主题都只有约 3:1 */
+  /* 12px 文字压在 amber 14% chip 上：深色主题用亮琥珀，素笺在下方单独覆盖 */
   --lnk-amber-deep: #ffc46b;
   --lnk-drag: 64, 140, 255;
   --lnk-picked: 103, 88, 255;
@@ -199,18 +291,29 @@ button,
   --lnk-c2: 168, 85, 247;
   --lnk-c3: 47, 158, 68;
   --lnk-c4: 225, 63, 113;
-  /* 次级灰字：固定灰在深/浅卡片上无法同时过 AA（#6f7987 在 ink/dusk
-     卡片只有 3.15–3.72:1）——直接跟随主题 --muted（三主题均 ≥5:1） */
+  /* 次级灰字：直接跟随主题 --muted（三主题均 ≥4.9:1） */
   --muted-soft: var(--muted);
 }
 [data-theme='paper'] {
   --lnk-amber-deep: #7a4300; /* 浅纸底上压深，12px 约 5.9:1 */
-  --bar-glass: color-mix(in srgb, var(--panel) 82%, transparent);
+  --bar-glass: color-mix(in srgb, var(--panel) 84%, transparent);
 }
 @supports not (color: color-mix(in srgb, red 50%, transparent)) {
-  :root { --bar-glass: rgba(11, 18, 30, 0.86); }
-  [data-theme='paper'] { --bar-glass: rgba(229, 224, 213, 0.86); }
-  [data-theme='dusk'] { --bar-glass: rgba(42, 27, 17, 0.86); }
+  :root {
+    --bar-glass: rgba(16, 23, 36, 0.88);
+    --btn-surface: #172030;
+    --btn-surface-active: rgba(230, 235, 242, 0.08);
+  }
+  [data-theme='paper'] {
+    --bar-glass: rgba(235, 229, 217, 0.88);
+    --btn-surface: #fbf9f4;
+    --btn-surface-active: rgba(47, 36, 29, 0.07);
+  }
+  [data-theme='dusk'] {
+    --bar-glass: rgba(34, 25, 18, 0.88);
+    --btn-surface: #2d2219;
+    --btn-surface-active: rgba(240, 232, 220, 0.08);
+  }
 }
 
 /* 动态视口高度：Android 系统栏显隐时 100vh 会留白/溢出。
@@ -558,30 +661,35 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
 .lnk-handle:active { transform: translate(-50%, -50%) scale(1.15); }
 
 /* 拖选确认小条：由 link.js 就近动态贴在待确认选区上方/下方（不再固定堆在底部），
-   此处 bottom 仅作几何未就绪时的回退值。浅底毛玻璃胶囊 */
+   此处 bottom 仅作几何未就绪时的回退值。跟随三主题玻璃色温 */
 .link-drag-bar {
   position: absolute; left: 50%; bottom: max(74px, calc(env(safe-area-inset-bottom) + 68px));
   transform: translateX(-50%);
   display: flex; align-items: center; gap: 6px; z-index: 6;
   padding: 5px; border-radius: 999px;
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: blur(12px) saturate(1.15);
-  -webkit-backdrop-filter: blur(12px) saturate(1.15);
-  border: 1px solid rgba(0, 0, 0, 0.12);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+  background: var(--float-surface);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  border: 1px solid var(--float-line);
+  box-shadow: var(--shadow-md), inset 0 1px 0 var(--rim-top);
 }
 .link-drag-bar[hidden] { display: none; }
 .link-drag-bar button {
   width: 34px; height: 34px; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
-  border: 1px solid rgba(0, 0, 0, 0.16); background: transparent;
-  color: var(--on-light); font-size: 16px; line-height: 1; cursor: pointer; padding: 0;
+  border: 1px solid var(--float-line); background: transparent;
+  color: var(--float-text); font-size: 16px; line-height: 1; cursor: pointer; padding: 0;
+  transition: background var(--dur-fast) var(--ease-out-expo), transform 100ms var(--ease-out-expo);
 }
-.link-drag-bar button.primary { background: var(--action); border-color: var(--action); color: #fff; }
+.link-drag-bar button:active { transform: scale(0.93); background: var(--btn-surface-active); }
+.link-drag-bar button.primary {
+  background: var(--action); border-color: transparent; color: var(--btn-primary-text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
 .link-drag-bar .dot {
   width: 16px; height: 16px; border-radius: 50%; display: block;
   background: rgba(var(--lnk-c, var(--lnk-amber)), 0.9);
-  border: 1px solid rgba(0, 0, 0, 0.18);
+  border: 1px solid var(--float-line);
 }
 
 /* 色板弹层（bug2）：由 link.js 动态紧贴确认条上方/下方，此处 bottom 仅作回退 */
@@ -590,19 +698,19 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
   transform: translateX(-50%);
   display: flex; gap: 8px; z-index: 7;
   padding: 8px 10px; border-radius: 12px;
-  background: rgba(255, 255, 255, 0.9);
-  backdrop-filter: blur(12px) saturate(1.15);
-  -webkit-backdrop-filter: blur(12px) saturate(1.15);
-  border: 1px solid rgba(0, 0, 0, 0.12);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.26);
+  background: var(--float-surface);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  border: 1px solid var(--float-line);
+  box-shadow: var(--shadow-md), inset 0 1px 0 var(--rim-top);
 }
 .link-color-pop[hidden] { display: none; }
 .link-color-pop .swatch {
   width: 26px; height: 26px; border-radius: 50%; cursor: pointer; padding: 0;
-  background: rgba(var(--lnk-c), 0.55);
+  background: rgba(var(--lnk-c), 0.65);
   border: 2px solid transparent;
 }
-.link-color-pop .swatch.on { border-color: #2b2f36; box-shadow: inset 0 0 0 2px #fff; }
+.link-color-pop .swatch.on { border-color: var(--float-text); box-shadow: inset 0 0 0 2px var(--panel); }
 
 /* 记录编辑器的摘录 chips */
 .link-chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 30vh; overflow: auto; padding: 4px 0; }
@@ -703,19 +811,19 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
    与章/页信息在次行内联；时间戳文件名只在普通笔记的默认行出现 */
 
 /* ---------- 章节总结提醒小条（chapter-prompt.js） ----------
-   贴右下角轻量毛玻璃胶囊，不挡页底中央正文；沉浸态底栏收起时贴屏底右下 */
+   贴右下角轻量毛玻璃胶囊，跟随主题色温，不挡页底中央正文；沉浸态贴屏底右下 */
 .chapter-prompt {
   position: absolute; left: auto; right: 16px; transform: none;
   bottom: calc(58px + env(safe-area-inset-bottom) + 10px);
   display: flex; align-items: center; gap: 8px; z-index: 6;
   max-width: min(320px, calc(100vw - 32px));
   padding: 4px 5px 4px 12px; border-radius: 999px;
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: blur(12px) saturate(1.15);
-  -webkit-backdrop-filter: blur(12px) saturate(1.15);
-  border: 1px solid rgba(0, 0, 0, 0.12);
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22);
-  color: var(--on-light); font-size: 12.5px;
+  background: var(--float-surface);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  border: 1px solid var(--float-line);
+  box-shadow: var(--shadow-md), inset 0 1px 0 var(--rim-top);
+  color: var(--float-text); font-size: 12.5px;
   transition: bottom 200ms var(--ease-out-expo), opacity 180ms var(--ease-out-expo);
 }
 body.preview-immersive .chapter-prompt {
@@ -726,12 +834,17 @@ body.preview-immersive .chapter-prompt {
 .chapter-prompt button {
   height: 34px; border-radius: 999px;
   display: flex; align-items: center; justify-content: center; gap: 4px;
-  border: 1px solid rgba(0, 0, 0, 0.16); background: transparent;
-  color: var(--on-light); font-size: 14px; line-height: 1; cursor: pointer; padding: 0 10px;
+  border: 1px solid var(--float-line); background: transparent;
+  color: var(--float-text); font-size: 14px; line-height: 1; cursor: pointer; padding: 0 11px;
   -webkit-tap-highlight-color: transparent;
+  transition: background var(--dur-fast) var(--ease-out-expo), transform 100ms var(--ease-out-expo);
 }
-.chapter-prompt button.cp-close { width: 34px; padding: 0; border-radius: 50%; font-size: 15px; }
-.chapter-prompt button.cp-write { background: var(--action); border-color: var(--action); color: #fff; font-size: 13px; }
+.chapter-prompt button.cp-close { width: 34px; padding: 0; border-radius: 50%; font-size: 14px; border-color: transparent; color: var(--muted); }
+.chapter-prompt button.cp-write {
+  background: var(--action); border-color: transparent; color: var(--btn-primary-text);
+  font-size: 12.5px; font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
 .chapter-prompt button:active { transform: scale(0.94); }
 
 /* 标注工具栏：创作模式收起底栏后下移贴底，支持一键收折成右下角小圆钮，
@@ -818,7 +931,7 @@ body.preview-immersive .chapter-prompt {
 .ink-btn:active { background: rgba(255, 255, 255, 0.12); }
 .ink-btn.active {
   background: var(--accent, var(--ink-red));
-  color: #fff;
+  color: var(--btn-primary-text);
 }
 .ink-btn:disabled { opacity: 0.35; cursor: default; }
 .ink-btn:disabled:active { background: transparent; }
@@ -1697,6 +1810,321 @@ body.preview-immersive .dial-return {
 .dialog-toast-box {
   z-index: 1000;
   pointer-events: none;
+}
+
+/* ---------- UI 配色与组件精修（UI-THEME-SYSTEM-DESIGN） ----------
+   四级按钮权重（主操作 / 次级表面 / 无框幽灵 / 危险动作）、一体化底栏缩放
+   分段胶囊、主题化柔和投影 + 1px 顶部微高光、设置页纯 CSS 滑动开关。 */
+
+/* 1. 按钮四级权重体系 */
+.btn-primary {
+  border-radius: 10px;
+  box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  transition: filter var(--dur-fast) var(--ease-out-expo),
+              transform 100ms var(--ease-out-expo),
+              box-shadow var(--dur-fast) var(--ease-out-expo);
+}
+.btn-primary:hover { filter: brightness(1.04); }
+.btn-primary:active { transform: scale(0.975); filter: brightness(0.96); }
+
+.btn-ghost {
+  background: var(--btn-surface);
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 var(--rim-top);
+  transition: background var(--dur-fast) var(--ease-out-expo),
+              color var(--dur-fast) var(--ease-out-expo),
+              border-color var(--dur-fast) var(--ease-out-expo),
+              transform 100ms var(--ease-out-expo);
+}
+.btn-ghost:hover {
+  color: var(--text);
+  background: var(--card-hover);
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--line));
+}
+.btn-ghost:active {
+  transform: scale(0.975);
+  background: var(--card-hover);
+}
+.btn-ghost:disabled { opacity: 0.42; box-shadow: none; }
+.btn-ghost:disabled:hover,
+.btn-ghost:disabled:active {
+  transform: none;
+  background: var(--btn-surface);
+  border-color: var(--line);
+  color: var(--text);
+}
+
+/* 无框幽灵族：顶栏 / 溢出菜单 / 侧栏＋ / 弹窗关闭 ✕ / 阅读关闭 ✕ */
+.topbar .btn-ghost,
+.topbar-more-menu .btn-ghost,
+.side-head .btn-ghost,
+.stats-head .btn-ghost,
+.settings-head .btn-ghost,
+#btnPreviewClose {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--muted);
+}
+.topbar-more-menu .btn-ghost { color: var(--text); }
+.topbar .btn-ghost:hover,
+.topbar .btn-ghost:focus-visible,
+.side-head .btn-ghost:hover,
+.stats-head .btn-ghost:hover,
+.settings-head .btn-ghost:hover,
+#btnPreviewClose:hover {
+  background: var(--btn-surface-active);
+  border-color: transparent;
+  color: var(--text);
+}
+.topbar .btn-ghost:active,
+.side-head .btn-ghost:active,
+.stats-head .btn-ghost:active,
+.settings-head .btn-ghost:active,
+#btnPreviewClose:active {
+  background: var(--btn-surface-active);
+  color: var(--accent);
+  border-color: transparent;
+  transform: scale(0.95);
+}
+.topbar .topbar-more-trigger.on {
+  background: var(--accent-soft);
+  color: var(--accent-on-soft, var(--accent));
+}
+
+/* 危险按钮：平板无 hover，常态即以克制危险色 + 极淡底区分风险 */
+.btn-danger {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 32%, transparent);
+  box-shadow: none;
+}
+.btn-danger:hover,
+.btn-danger:active {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 58%, transparent);
+}
+.doc-info-ico.doc-info-del,
+#btnLinkViewDelete {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  box-shadow: none;
+}
+
+/* 圆形功能钮统一微影与按压节奏 */
+.tools-trigger,
+.doc-info-ico,
+.link-view-dialog .dialog-foot button {
+  box-shadow: var(--shadow-sm), inset 0 1px 0 var(--rim-top);
+}
+.tools-trigger:active,
+.doc-info-ico:active,
+.link-view-dialog .dialog-foot button:active,
+.ink-fab:active {
+  transform: scale(0.93);
+}
+.doc-info-open:active,
+#btnToc:active {
+  transform: scale(0.975);
+}
+
+/* 阅读顶栏目录胶囊微高光与字色对比收敛 */
+#btnToc {
+  color: var(--accent-on-soft, var(--accent));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  box-shadow: inset 0 1px 0 var(--rim-top);
+}
+
+/* 2. 阅读底栏缩放分段胶囊 + 页码柔光输入 */
+.preview-zoom {
+  gap: 0;
+  border-radius: 999px;
+  background: var(--btn-surface);
+  border: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 var(--rim-top);
+  overflow: hidden;
+}
+.preview-zoom .btn-ghost {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 9px 13px;
+  min-height: 40px;
+  min-width: 42px;
+  font-size: 13.5px;
+  color: var(--text);
+}
+.preview-zoom .btn-ghost + .btn-ghost {
+  border-left: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+}
+.preview-zoom .btn-ghost:hover {
+  background: var(--btn-surface-active);
+  color: var(--text);
+}
+.preview-zoom .btn-ghost:active {
+  transform: none;
+  background: var(--accent-soft);
+  color: var(--accent-on-soft, var(--accent));
+}
+.preview-zoom .zoom-state {
+  min-width: 72px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.page-jump {
+  border-radius: 999px;
+  background: var(--btn-surface);
+  box-shadow: inset 0 1px 0 var(--rim-top);
+  transition: border-color var(--dur-fast) var(--ease-out-expo),
+              box-shadow var(--dur-fast) var(--ease-out-expo);
+}
+.page-jump:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* 3. 全站表面投影、顶部 1px 微高光与状态色统一（彻底消除素笺黑影脏感） */
+.doc-card { box-shadow: var(--shadow-sm); }
+.doc-card:hover { box-shadow: var(--shadow-md); }
+.dialog { box-shadow: var(--shadow-lg), inset 0 1px 0 var(--rim-top); }
+.toc-panel,
+.topbar-more-menu,
+.tools-menu,
+.batch-bar,
+.preview-error {
+  box-shadow: var(--shadow-lg), inset 0 1px 0 var(--rim-top);
+}
+.toast {
+  background: var(--float-surface);
+  color: var(--float-text);
+  border-color: var(--float-line);
+  box-shadow: var(--shadow-md), inset 0 1px 0 var(--rim-top);
+}
+.ink-toolbar,
+.ink-fab,
+.ink-pop,
+.link-tray {
+  box-shadow: var(--shadow-md), inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+.preview-body canvas { box-shadow: var(--shadow-lg); }
+.sidebar.open { box-shadow: var(--shadow-lg); }
+.doc-tag,
+.doc-info-chip {
+  color: var(--accent-on-soft, var(--accent));
+  border: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.progress-ring.done i {
+  background: conic-gradient(var(--success) calc(var(--p) * 1%), rgba(18, 22, 27, 0.5) 0);
+}
+.spine-progress.done::after { background: var(--success); }
+.doc-check.on { color: var(--btn-primary-text); }
+
+/* 4. 搜索框、输入框与下拉选择精修 */
+.search {
+  box-shadow: var(--shadow-sm), inset 0 1px 0 var(--rim-top);
+  transition: border-color var(--dur-fast) var(--ease-out-expo),
+              box-shadow var(--dur-fast) var(--ease-out-expo),
+              background var(--dur-fast) var(--ease-out-expo);
+}
+.search:focus {
+  border-color: var(--accent);
+  background: var(--card-hover);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.field input,
+.field select,
+.field-input,
+.settings-select {
+  border-radius: 10px;
+  transition: border-color var(--dur-fast) var(--ease-out-expo),
+              box-shadow var(--dur-fast) var(--ease-out-expo);
+}
+.field input:focus,
+.field select:focus,
+.field-input:focus,
+.settings-select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.settings-select,
+.field select,
+.batch-bar select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 30px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23848b94' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5l3 3 3-3'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px 12px;
+}
+
+/* 5. 设置页纯 CSS 滑动开关（Toggle Switch，DOM 与 checked 逻辑零改动） */
+.settings-row input[type='checkbox'] {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  width: 42px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--toggle-track);
+  border: 1px solid var(--line);
+  cursor: pointer;
+  flex-shrink: 0;
+  margin: 0;
+  transition: background 180ms var(--ease-out-expo),
+              border-color 180ms var(--ease-out-expo),
+              box-shadow 180ms var(--ease-out-expo);
+}
+/* 44px 触控命中外扩，不撑开视觉尺寸 */
+.settings-row input[type='checkbox']::after {
+  content: '';
+  position: absolute;
+  inset: -10px -4px;
+}
+.settings-row input[type='checkbox']::before {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--toggle-knob);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+  transition: transform 180ms var(--ease-out-expo), background 180ms var(--ease-out-expo);
+}
+.settings-row input[type='checkbox']:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.settings-row input[type='checkbox']:checked::before {
+  transform: translateX(18px);
+  background: var(--btn-primary-text);
+}
+.settings-row input[type='checkbox']:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-primary:active,
+  .btn-ghost:active,
+  .topbar .btn-ghost:active,
+  .side-head .btn-ghost:active,
+  .stats-head .btn-ghost:active,
+  .settings-head .btn-ghost:active,
+  #btnPreviewClose:active,
+  .link-drag-bar button:active,
+  .ink-fab:active,
+  .link-view-dialog .dialog-foot button:active { transform: none; }
+  .settings-row input[type='checkbox'],
+  .settings-row input[type='checkbox']::before { transition: none; }
 }
 
 /* ---------- Android 15 edge-to-edge / 手势条安全区 ----------
