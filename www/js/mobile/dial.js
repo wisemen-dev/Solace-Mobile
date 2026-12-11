@@ -1,7 +1,9 @@
 // 翻页表盘（0.10.0）：点底栏页码区唤出的半圆仪表——0.11.0 起改为半透明
 // 玻璃盘面（主题面板色 + backdrop blur，正文透出，不再铺实心黑面）、向盘
 // 心生长的刻度（四等分微弱分档、末页长刻度，无新增主刻度）、渐细针身 +
-// 针尖光晕 + 双环针轴（拖动即时贴指，松手才平滑归位）、按住 ~0.4s 在外围
+// 针尖光晕 + 半圆表毂（0.12.1：页码坐进毂内，指针从毂缘伸出；读数弧改
+// 淡轨道 + 渐变已读段；刻度只在指针附近高亮）（拖动即时贴指，松手才平滑
+// 归位）、按住 ~0.4s 在外围
 // 展开大刻度段的精调层（段界线与第一层级大刻度径向贯通，梳状刻度以指针
 // 为焦点向两侧渐隐）。拖动实时翻页（120ms 尾随节流复用 jumpPage 链路，
 // 足迹/进度全走既有管线）；刻度音效由设置 dialTick 控制（默认关）。
@@ -35,9 +37,11 @@ function initDial () {
   const VIEW_H = 132
   const SUB_R = 110          // 精调层外参考半径（当前页标签；环带已撤）
   const TIP_R = T_BASE - 10          // 针尖半径（伸进刻度区中段）
-  const NEEDLE_TAIL_R = 18
-  const NEEDLE_W = 1.2               // 针尾线宽（针身是渐细多边形）
-  const DEAD_R = 26                  // 针轴中心死区半径
+  // 表毂（0.12.1 美化）：页码装进半圆毂，指针从毂缘伸出——不再穿过数字；
+  // 毂与针轴中心死区（DEAD_R）视觉重合，「点了不动」的区域现在看得见
+  const HUB_R = 29
+  const NEAR_DEG = 7                 // 刻度高亮只给指针两侧 ±7° 内的几根
+  const DEAD_R = HUB_R               // 针轴中心死区半径（0.12.1 起与表毂重合，原 26）
   const EDGE_DEAD_X = 18             // 平底中心死区半宽
   const HOLD_MS = 380
   const MOVE_SLOP = 10
@@ -58,9 +62,9 @@ function initDial () {
   let ac = null        // AudioContext 惰性
   let lastTickPage = 0
   let tickEls = []     // 基础刻度元素（buildTicks 建一次，拖动只改色）
-  let arcEl = null
-  let needleEl = null, needleTailEl = null, needleTipEl = null, tipGlowEl = null
-  let pivotEl = null, pivotDotEl = null
+  let arcEl = null, arcHeadEl = null, arcGradEl = null
+  let needleEl = null, needleTipEl = null, tipGlowEl = null
+  let hubCollarEl = null
 
   /* ---- 指针角度：拖动时 snapNeedle 直接贴指（逐事件即时重绘，无平滑滞后），
      松手/外部翻页才用 setTarget 的指数逼近平滑摆到位。唯一角度源仍是
@@ -154,16 +158,17 @@ function initDial () {
   // 指针落点 → 极角（null = 中心死区/平底中央，调用方保持现页不动）。
 // 纯函数在 dial-core.degAtPoint（单测锁定平底半平面吸附与乱跳修复）
   const pointDeg = (c, x, y) => degAtPoint(c.x, c.y, x, y, DEAD_R, EDGE_DEAD_X)
-  // 渐细针身：针轴处宽 3.2px，针尖收成 0.6px 的锐角——比等宽线更像
-  // 真仪表针；针尾另画一条短反向线配重
+  // 渐细针身：从毂缘下方起笔（被毂盖住根部，像从毂里伸出），宽 3px
+  // 收成针尖 0.6px 的锐角
   function needlePath (c, deg) {
     const a = deg * D2R
     const ux = Math.cos(a), uy = -Math.sin(a)
     const px = -uy, py = ux
     const tx = c.x + ux * TIP_R, ty = c.y + uy * TIP_R
-    const wb = 1.6, wt = .3
-    const p1x = c.x + px * wb, p1y = c.y + py * wb
-    const p2x = c.x - px * wb, p2y = c.y - py * wb
+    const bx = c.x + ux * (HUB_R - 3), by = c.y + uy * (HUB_R - 3)
+    const wb = 1.5, wt = .3
+    const p1x = bx + px * wb, p1y = by + py * wb
+    const p2x = bx - px * wb, p2y = by - py * wb
     const p3x = tx - px * wt, p3y = ty - py * wt
     const p4x = tx + px * wt, p4y = ty + py * wt
     const f = (n) => n.toFixed(1)
@@ -183,6 +188,10 @@ function initDial () {
             <stop offset="0%" stop-color="var(--dial-hot)" stop-opacity=".34"/>
             <stop offset="100%" stop-color="var(--dial-hot)" stop-opacity="0"/>
           </radialGradient>
+          <linearGradient id="dialArcGrad" gradientUnits="userSpaceOnUse" x1="54" y1="132" x2="210" y2="132">
+            <stop offset="0%" stop-color="var(--dial-hot)" stop-opacity=".22"/>
+            <stop offset="100%" stop-color="var(--dial-hot)" stop-opacity="1"/>
+          </linearGradient>
           <filter id="dialGlow" x="-40%" y="-40%" width="180%" height="180%">
             <feGaussianBlur stdDeviation="3" result="b"/>
             <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
@@ -211,6 +220,7 @@ function initDial () {
     svg.querySelector('defs').appendChild(clip)
     layers.ticks.setAttribute('clip-path', 'url(#dialFaceClip)')
     cNum = root.querySelector('.dial-center-num')
+    arcGradEl = svg.querySelector('#dialArcGrad')
     wireGestures()
     // 点表盘外（overlay 空白/正文）收起
     overlay.addEventListener('pointerdown', (e) => {
@@ -307,28 +317,36 @@ function initDial () {
         'stroke-linecap': 'round', opacity: .36,
       })
       tk.appendChild(line)
-      tickEls.push({ el: line, page: p, isMajor, isMid })
+      tickEls.push({ el: line, page: p, deg, isMajor, isMid })
     }
   }
 
-  // 针身/针尾/针尖光晕/针轴也建一次，drawDynamic 只改路径与坐标
+  // 针身/针尖光晕/表毂建一次，drawDynamic 只改路径与坐标
   function buildNeedle () {
     const nd = layers.needle
     nd.innerHTML = ''
-    needleTailEl = el('line', {
-      x1: 0, y1: 0, x2: 0, y2: 0,
-      stroke: 'var(--dial-mark-soft)', 'stroke-width': NEEDLE_W, 'stroke-linecap': 'round', opacity: .65,
+    const c = center()
+    tipGlowEl = el('circle', { cx: 0, cy: 0, r: 9, fill: 'url(#dialTipGlow)', opacity: .7 })
+    needleEl = el('path', { d: '', fill: 'var(--dial-mark-strong)', opacity: .92 })
+    // 针尖不再落强调色实心点：读数弧头已有一颗，两颗并列显得重复
+    needleTipEl = el('circle', { cx: 0, cy: 0, r: .9, fill: 'var(--dial-mark-strong)' })
+    // 表毂：平底半圆（与玻璃盘同款「半埋」造型），盖住针根；页码由 CSS
+    // 的 .dial-center-num 叠在毂内
+    const hubD = `M ${c.x - HUB_R} ${c.y} A ${HUB_R} ${HUB_R} 0 0 1 ${c.x + HUB_R} ${c.y} Z`
+    const hubEl = el('path', {
+      d: hubD, fill: 'var(--dial-hub)', stroke: 'var(--dial-rim)', 'stroke-width': 1,
     })
-    tipGlowEl = el('circle', { cx: 0, cy: 0, r: 11, fill: 'url(#dialTipGlow)', opacity: .7 })
-    needleEl = el('path', { d: '', fill: 'var(--dial-mark-strong)' })
-    needleTipEl = el('circle', { cx: 0, cy: 0, r: 1.7, fill: 'var(--dial-hot)' })
-    pivotEl = el('circle', {
-      cx: 0, cy: 0, r: 4.4, fill: 'var(--panel)',
-      stroke: 'var(--dial-mark-strong)', 'stroke-width': 1.2,
+    // 毂内一道极淡的内缘线，给毂一点厚度
+    const hubInner = el('path', {
+      d: arcPath(c.x, c.y, HUB_R - 2.6, 176, 4),
+      fill: 'none', stroke: 'var(--dial-mark-soft)', 'stroke-width': .7, opacity: .3,
     })
-    pivotDotEl = el('circle', { cx: 0, cy: 0, r: 1.4, fill: 'var(--dial-hot)' })
-    // 顺序：针尾 → 针尖光晕 → 针身 → 针尖 → 针轴 → 轴心点
-    for (const node of [needleTailEl, tipGlowEl, needleEl, needleTipEl, pivotEl, pivotDotEl]) nd.appendChild(node)
+    // 毂缘上的强调色短弧：标出指针出毂的位置，随针转动
+    hubCollarEl = el('path', {
+      d: '', fill: 'none', stroke: 'var(--dial-hot)', 'stroke-width': 1.8, 'stroke-linecap': 'round',
+    })
+    // 顺序：针尖光晕 → 针身 → 针尖 → 表毂（盖住针根）→ 内缘 → 出针短弧
+    for (const node of [tipGlowEl, needleEl, needleTipEl, hubEl, hubInner, hubCollarEl]) nd.appendChild(node)
   }
 
   function drawStatic () {
@@ -336,6 +354,7 @@ function initDial () {
     const g = layers.dial
     g.innerHTML = ''
     arcEl = null
+    arcHeadEl = null
     // 盘面本体交给 CSS 的 .dial-glass（半透明毛玻璃 + 主题色微渐变），
     // SVG 只留一道内缘亮线——不再铺实心色块遮挡正文
     g.appendChild(el('path', {
@@ -346,6 +365,12 @@ function initDial () {
       d: arcPath(c.x, c.y, R_FACE - 3.4, 179.2, .8),
       fill: 'none', stroke: 'var(--dial-mark-soft)', 'stroke-width': .8, opacity: .22,
     }))
+    // 读数弧的未读轨道：全程一条淡细轨，已读段在其上用渐变强调色覆盖
+    g.appendChild(el('path', {
+      d: arcPath(c.x, c.y, R_ARC, 179.2, .8),
+      fill: 'none', stroke: 'var(--dial-mark-soft)', 'stroke-width': 2.2,
+      'stroke-linecap': 'round', opacity: .32,
+    }))
     buildTicks()
     buildNeedle()
   }
@@ -355,42 +380,62 @@ function initDial () {
     const c = center()
     const needlePage = 1 + (180 - needleDeg) / 180 * (total - 1)
 
-    // 读数弧：复用节点只改 d（随针延展）
+    // 读数弧（0.12.1 美化）：撤掉高斯模糊发光（小尺寸下发糊），改为淡轨道
+    // （drawStatic）+ 已读段渐变强调色——渐变沿弧的起点→终点弦方向，由浅
+    // 到实，弧头再落一颗实心点。复用节点只改 d 与渐变端点
     if (!arcEl) {
       arcEl = el('path', {
-        class: 'arc', fill: 'none', stroke: 'var(--dial-hot)', 'stroke-width': 3.2,
-        'stroke-linecap': 'round', opacity: .95, filter: 'url(#dialGlow)',
+        class: 'arc', fill: 'none', stroke: 'url(#dialArcGrad)', 'stroke-width': 2.6,
+        'stroke-linecap': 'round',
       })
+      arcHeadEl = el('circle', { cx: 0, cy: 0, r: 2.3, fill: 'var(--dial-hot)' })
       layers.dial.appendChild(arcEl)
+      layers.dial.appendChild(arcHeadEl)
     }
-    arcEl.setAttribute('d', arcPath(c.x, c.y, R_ARC, 179.2, Math.max(.8, needleDeg)))
+    const arcEnd = Math.min(179.2, Math.max(.8, needleDeg))
+    const a0 = polar(c.x, c.y, R_ARC, 179.2), a1 = polar(c.x, c.y, R_ARC, arcEnd)
+    arcEl.setAttribute('d', arcPath(c.x, c.y, R_ARC, 179.2, arcEnd))
+    arcHeadEl.setAttribute('cx', a1.x); arcHeadEl.setAttribute('cy', a1.y)
+    if (arcGradEl) {
+      arcGradEl.setAttribute('x1', a0.x); arcGradEl.setAttribute('y1', a0.y)
+      arcGradEl.setAttribute('x2', a1.x); arcGradEl.setAttribute('y2', a1.y)
+    }
 
-    // 刻度点亮：扫过的全部刻度都转 hot（微刻度低透明度），未扫过的
-    // 主/次刻度用主题文字色、微刻度用弱化色
+    // 刻度减噪（0.12.1）：已读进度交给读数弧表达，扫过的刻度只轻微提亮；
+    // 强调色只给指针两侧 ±NEAR_DEG 内的几根，按角距线性渐入——滑动时
+    // 高亮随针流动，反馈仍连续
     for (const t of tickEls) {
       const passed = t.page <= needlePage
       const strong = t.isMajor || t.isMid
-      t.el.setAttribute('stroke', passed ? 'var(--dial-hot)' : strong ? 'var(--dial-mark-strong)' : 'var(--dial-mark-soft)')
-      t.el.setAttribute('opacity', passed
-        ? (t.isMajor ? 1 : t.isMid ? .9 : .5)
-        : (t.isMajor ? .85 : t.isMid ? .62 : .36))
+      const base = passed
+        ? (t.isMajor ? .95 : t.isMid ? .76 : .48)
+        : (t.isMajor ? .85 : t.isMid ? .62 : .36)
+      const w = Math.max(0, 1 - Math.abs(t.deg - needleDeg) / NEAR_DEG)
+      if (w > .12) {
+        t.el.setAttribute('stroke', 'var(--dial-hot)')
+        t.el.setAttribute('opacity', (base + (1 - base) * w).toFixed(2))
+      } else {
+        t.el.setAttribute('stroke', strong ? 'var(--dial-mark-strong)' : 'var(--dial-mark-soft)')
+        t.el.setAttribute('opacity', base)
+      }
     }
 
-    // 渐细针身 + 针尾配重 + 针尖光晕 + 双环针轴
+    // 渐细针身 + 针尖光晕 + 表毂出针短弧
     if (!needleEl) buildNeedle()
     const tip = polar(c.x, c.y, TIP_R, needleDeg)
-    const tail = polar(c.x, c.y, NEEDLE_TAIL_R, needleDeg + 180)
-    needleTailEl.setAttribute('x1', c.x); needleTailEl.setAttribute('y1', c.y)
-    needleTailEl.setAttribute('x2', tail.x); needleTailEl.setAttribute('y2', tail.y)
     tipGlowEl.setAttribute('cx', tip.x); tipGlowEl.setAttribute('cy', tip.y)
     needleEl.setAttribute('d', needlePath(c, needleDeg))
     needleTipEl.setAttribute('cx', tip.x); needleTipEl.setAttribute('cy', tip.y)
-    pivotEl.setAttribute('cx', c.x); pivotEl.setAttribute('cy', c.y)
-    pivotDotEl.setAttribute('cx', c.x); pivotDotEl.setAttribute('cy', c.y)
+    hubCollarEl.setAttribute('d', arcPath(c.x, c.y, HUB_R,
+      Math.min(179, needleDeg + 11), Math.max(1, needleDeg - 11)))
 
     const big = cNum.querySelector('.big')
     const label = String(page)
-    if (big.textContent !== label) big.textContent = label
+    if (big.textContent !== label) {
+      big.textContent = label
+      // 四位页码缩一号，保证数字整体落在表毂半圆内
+      big.classList.toggle('long', label.length >= 4)
+    }
   }
 
   /* ---- 第二层级：极简细弧 + 梳状渐隐（用户拍板选项 1） ----

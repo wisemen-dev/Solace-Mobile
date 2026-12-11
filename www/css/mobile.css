@@ -1379,6 +1379,8 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
      白页上 halo 与纸面同色、几乎不可见 */
   --dial-refine-halo: var(--on-dark);
   --dial-shadow: rgba(0, 0, 0, .18);
+  /* 表毂（0.12.1）：比玻璃盘更实的面板色，页码压在上面始终清晰 */
+  --dial-hub: color-mix(in srgb, var(--panel) 88%, transparent);
 }
 [data-theme='paper'] {
   /* 素笺是浅底：玻璃更透；点亮色用朱印压深一档，毛玻璃上更实 */
@@ -1399,6 +1401,7 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
     --dial-glass-strong: rgba(11, 18, 30, .74);
     --dial-rim: rgba(146, 156, 170, .58);
     --dial-mark-soft: rgba(228, 234, 241, .42);
+    --dial-hub: rgba(11, 18, 30, .88);
   }
   [data-theme='paper'] {
     --dial-glass: rgba(229, 224, 213, .5);
@@ -1406,12 +1409,14 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
     --dial-rim: rgba(104, 87, 73, .58);
     --dial-mark-soft: rgba(54, 40, 31, .42);
     --dial-hot: #882123; /* accent #972527 90% 混 10% 黑 */
+    --dial-hub: rgba(229, 224, 213, .88);
   }
   [data-theme='dusk'] {
     --dial-glass: rgba(42, 27, 17, .62);
     --dial-glass-strong: rgba(42, 27, 17, .74);
     --dial-rim: rgba(177, 162, 145, .58);
     --dial-mark-soft: rgba(242, 234, 222, .42);
+    --dial-hub: rgba(42, 27, 17, .88);
   }
 }
 #pageDial {
@@ -1475,16 +1480,15 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
   line-height: 1.05; z-index: 2;
 }
 /* 0.10.2：18px 霞鹜文楷细体（与书名/标题同族）；颜色随主题墨色。
-   text-shadow 用背景色做极淡光晕——深浅主题下数字都压在毛玻璃上 */
+   0.12.1：页码坐进表毂（dial.js HUB_R=27），指针不再穿过数字，光晕减到
+   一层；四位页码缩到 16px 保证整体落在半圆内 */
 #pageDial .dial-center-num .big {
   font-size: 18px; font-weight: 400; font-family: var(--font-display);
   color: var(--dial-mark-strong);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, .25); /* 无 color-mix 回落 */
-  text-shadow:
-    0 0 3px color-mix(in srgb, var(--panel) 88%, transparent),
-    0 0 3px color-mix(in srgb, var(--panel) 88%, transparent),
-    0 1px 2px color-mix(in srgb, var(--bg) 55%, transparent);
+  text-shadow: 0 0 2px rgba(0, 0, 0, .2); /* 无 color-mix 回落 */
+  text-shadow: 0 0 2px color-mix(in srgb, var(--panel) 70%, transparent);
 }
+#pageDial .dial-center-num .big.long { font-size: 16px; }
 /* backdrop-filter 不可用时退回更实的半透明底（仍不是实心） */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   #pageDial .dial-glass { background: var(--dial-glass-strong); }
