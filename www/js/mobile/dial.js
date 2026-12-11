@@ -202,11 +202,11 @@ function initDial () {
     overlay.appendChild(root)
     svg = root.querySelector('svg')
     layers = {}
-    // 透明命中垫片：半圆整域（含第二层级外环带到 r=121）——没有它时
-    // 形状间空白区的指针不进 svg 手势链（真机坐实盲区：拖动滑出形状后
-    // 手势失联；下一次落点在外时还可能被 overlay 收表盘）。只做半圆不
-    // 做全矩形：矩形下缘会抢底栏触摸
-    layers.pad = el('path', { d: wedge(132, 132, 121, 179.2, .8), fill: 'transparent', 'pointer-events': 'all' })
+    // 透明命中垫片：半圆整域（含第二层级外环带到 r=121）。绝对不能写死
+    // pointer-events="all"——子元素显式 all 会覆盖父级 #pageDial 收起态的
+    // pointer-events:none，在 z-index:7 形成隐身半圆拦截下方托盘/工具栏并
+    // 触发跳页！交由 CSS `#pageDial.on .dial-pad { pointer-events: all }` 控制
+    layers.pad = el('path', { class: 'dial-pad', d: wedge(132, 132, 121, 179.2, .8), fill: 'transparent' })
     svg.appendChild(layers.pad)
     for (const k of ['dial', 'ticks', 'refine', 'needle']) {
       layers[k] = el('g', {})
@@ -519,6 +519,7 @@ function initDial () {
   // 实时翻页：值变化即记 pendingJump，JUMP_THROTTLE 尾随节流走 jumpPage
   // （preview.js 的 jumpTo 有同页早退；足迹/进度由既有管线记账）
   function wantPage (p) {
+    if (!open) return
     if (p == null || !Number.isFinite(p) || p === page) return
     page = p
     if (!pendingJump) flushJumpSoon()
@@ -533,6 +534,7 @@ function initDial () {
   }
   function wireGestures () {
     svg.addEventListener('pointerdown', (e) => {
+      if (!open) return
       e.preventDefault()
       e.stopPropagation()
       // 单指手势：已有活动指针时忽略第二根。否则第二根落指会覆盖 down，
@@ -556,7 +558,7 @@ function initDial () {
       session = 'idle'
       clearTimeout(holdTimer)
       holdTimer = setTimeout(() => {
-        if (session !== 'idle' || !down) return
+        if (!open || session !== 'idle' || !down) return
         session = 'refine'
         refineWin = majorSeg(down.page, total)
         wantPage(down.page)
@@ -565,7 +567,7 @@ function initDial () {
       }, HOLD_MS)
     })
     svg.addEventListener('pointermove', (e) => {
-      if (!down || e.pointerId !== down.id) return
+      if (!open || !down || e.pointerId !== down.id) return
       const pt = toLocal(e)
       if (session === 'idle') {
         if (Math.hypot(pt.x - down.x, pt.y - down.y) >= MOVE_SLOP) { clearTimeout(holdTimer); session = 'drag' }
@@ -590,7 +592,7 @@ function initDial () {
     const up = (e) => {
       // pointerId 校验必须在 clearTimeout 之前：第二指抬起也会冒泡到 svg，
       // 先清定时器会把首指的长按精调取消掉
-      if (!down || e.pointerId !== down.id) return
+      if (!open || !down || e.pointerId !== down.id) return
       clearTimeout(holdTimer)
       if (session === 'refine') { drawRefine(false); refineWin = null }
       else if (session === 'idle') {

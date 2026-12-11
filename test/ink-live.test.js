@@ -5,7 +5,8 @@ import assert from 'node:assert/strict'
 import { getStrokePoints, getStrokeOutlinePoints } from 'perfect-freehand'
 import {
   STREAMLINE, streamlineFor, newModel, feed, liveWidth,
-  sampleMinDist, boxFor, boxContains, clipBox, growBox, BOX_SLACK_MIN
+  sampleMinDist, strokeWidthForScale, eraserRadiusForScale, WIDTH_SCALE_MIN,
+  boxFor, boxContains, clipBox, growBox, BOX_SLACK_MIN
 } from '../mobile-web/js/mobile/ink-live.mjs'
 
 // 匀速直线（页面单位）；pressure(i) 给真压感，缺省均匀 0.5（手指）
@@ -238,4 +239,23 @@ test('活动画布重铺不越滚越大：长笔画逐段延伸时，盒子始�
     assert.ok(box.w <= need.w * 1.5 + 2 * BOX_SLACK_MIN + 2 && box.h <= need.h * 1.5 + 2 * BOX_SLACK_MIN + 2, '余量不超过 25% 与下限')
   }
   assert.ok(relays < 40, `重铺次数有限（实际 ${relays}）`)
+})
+
+test('笔宽与橡皮缩放折算：钢笔/橡皮按当前倍率屏幕等宽、荧光笔保持纸面比例、极小倍率有下限保护', () => {
+  // 1x 基准：原值不变
+  assert.equal(strokeWidthForScale('pen', 2.5, 1), 2.5)
+  assert.equal(eraserRadiusForScale(14, 1), 14)
+  // 放大 3x / 6x：钢笔按倍率缩小，使屏幕像素粗细恒定（2.5/3 ≈ 0.833；1.5/6 = 0.25）
+  assert.equal(strokeWidthForScale('pen', 2.5, 3), 0.833)
+  assert.equal(strokeWidthForScale('pen', 1.5, 6), 0.25)
+  assert.equal(eraserRadiusForScale(14, 3), 4.667)
+  // 荧光笔不折算：文字放大 3 倍时荧光笔需等比盖住行高
+  assert.equal(strokeWidthForScale('hl', 12, 3), 12)
+  assert.equal(strokeWidthForScale('hl', 12, 0.5), 12)
+  // 极小倍率（0.25x）受 WIDTH_SCALE_MIN(0.5) 保护，不暴涨到 4 倍
+  assert.equal(strokeWidthForScale('pen', 2.5, 0.25), 2.5 / WIDTH_SCALE_MIN)
+  assert.equal(eraserRadiusForScale(14, 0.25), 14 / WIDTH_SCALE_MIN)
+  // 非法/零倍率退回原值
+  assert.equal(strokeWidthForScale('pen', 2.5, 0), 2.5)
+  assert.equal(eraserRadiusForScale(14, NaN), 14)
 })

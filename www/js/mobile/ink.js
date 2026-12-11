@@ -25,7 +25,7 @@ import { getStroke } from '../../vendor/perfect-freehand.js'
 import { askConfirm } from '../dialog.js'
 import { jumpPage } from './page-jump.mjs'
 import { splitStroke } from './ink-erase.mjs'
-import { STREAMLINE, streamlineFor, newModel, feed, liveWidth, sampleMinDist, boxFor, boxContains, clipBox, growBox } from './ink-live.mjs'
+import { STREAMLINE, streamlineFor, newModel, feed, liveWidth, sampleMinDist, strokeWidthForScale, eraserRadiusForScale, boxFor, boxContains, clipBox, growBox } from './ink-live.mjs'
 import { pinchFrame, clampFrame, settleScroll, computeRegion, needShift, gestureK, MARGIN_RATIO } from './ink-zoom.mjs'
 
 // 工具配置：色板与粗细按工具独立（荧光笔 5 色、笔 5 色、粗细三档；
@@ -67,6 +67,9 @@ let liveCv = null        // 正在画的这一笔：只覆盖笔画包围盒的�
 let scratchCv = null     // 活动画布重铺时暂存旧位图（不进 DOM），抬笔即释放
 let gestureCv = null     // 导航期间的整页低分辨率墨迹（缩小会露出区域之外的内容，不能让笔迹消失）
 let toolbar = null
+let toolbarFab = null    // 收折后的右下角小圆钮（#btnInkFab）
+let toolbarCollapsed = false
+let fadeTimer = 0        // 抬笔后短暂延迟恢复工具栏透明度，防连笔闪烁
 
 let active = false
 // mobile.js 的翻页/点按手势在标注模式下让位给绘制；getter 只读视图，单一状态源
@@ -142,10 +145,15 @@ function ensureDom () {
   // 纯图标（INK-V2 §5）：与阅读工具簇同一套线性 SVG（viewBox 20、描边 1.7）。
   // 九个入口的 ID / data-tool 不变，绑定与状态逻辑照旧；文字说明进 title 与 aria-label
   const icon = paths => `<svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`
+  const TOOL_ICONS = {
+    pen: icon('<path d="M13.2 3.4l3.4 3.4L7.4 16H4v-3.4z"/><path d="M11.4 5.2l3.4 3.4"/>'),
+    hl: icon('<path d="M12.3 2.8l4.9 4.9-6 6-4.9-4.9z"/><path d="M6.3 8.8l-1.9 3.9 2.9 2.9 3.9-1.9"/><path d="M3.6 17.6h8.8"/>'),
+    eraser: icon('<rect x="5.6" y="6.9" width="8.8" height="6.2" rx="1.5" transform="rotate(-45 9.3 9.3)"/><path d="M7.1 6.9v6.2" transform="rotate(-45 9.3 9.3)"/><path d="M3.4 16.6h13.2"/>')
+  }
   toolbar.innerHTML = `
-    <button class="ink-btn ink-tool" data-tool="pen" title="画笔" aria-label="画笔">${icon('<path d="M13.2 3.4l3.4 3.4L7.4 16H4v-3.4z"/><path d="M11.4 5.2l3.4 3.4"/>')}</button>
-    <button class="ink-btn ink-tool" data-tool="hl" title="荧光笔" aria-label="荧光笔">${icon('<path d="M12.3 2.8l4.9 4.9-6 6-4.9-4.9z"/><path d="M6.3 8.8l-1.9 3.9 2.9 2.9 3.9-1.9"/><path d="M3.6 17.6h8.8"/>')}</button>
-    <button class="ink-btn ink-tool" data-tool="eraser" title="橡皮（按大小局部擦拭）" aria-label="橡皮">${icon('<rect x="5.6" y="6.9" width="8.8" height="6.2" rx="1.5" transform="rotate(-45 9.3 9.3)"/><path d="M7.1 6.9v6.2" transform="rotate(-45 9.3 9.3)"/><path d="M3.4 16.6h13.2"/>')}</button>
+    <button class="ink-btn ink-tool" data-tool="pen" title="画笔" aria-label="画笔">${TOOL_ICONS.pen}</button>
+    <button class="ink-btn ink-tool" data-tool="hl" title="荧光笔" aria-label="荧光笔">${TOOL_ICONS.hl}</button>
+    <button class="ink-btn ink-tool" data-tool="eraser" title="橡皮（按大小局部擦拭）" aria-label="橡皮">${TOOL_ICONS.eraser}</button>
     <span class="ink-sep"></span>
     <button class="ink-btn" id="btnInkUndo" title="撤销" aria-label="撤销">${icon('<path d="M7.6 4L4 7.6l3.6 3.6"/><path d="M4 7.6h7.6a4.4 4.4 0 0 1 0 8.8H9.6"/>')}</button>
     <button class="ink-btn" id="btnInkRedo" title="重做" aria-label="重做">${icon('<path d="M12.4 4L16 7.6l-3.6 3.6"/><path d="M16 7.6H8.4a4.4 4.4 0 0 0 0 8.8h2"/>')}</button>
@@ -155,16 +163,32 @@ function ensureDom () {
     <span class="ink-sep"></span>
     <button class="ink-btn" id="btnInkClear" title="清空本页" aria-label="清空本页">${icon('<path d="M3.6 5.8h12.8"/><path d="M7.8 5.8V4.2a1.1 1.1 0 0 1 1.1-1.1h2.2a1.1 1.1 0 0 1 1.1 1.1v1.6"/><path d="M5.2 5.8l.7 10a1.4 1.4 0 0 0 1.4 1.3h5.4a1.4 1.4 0 0 0 1.4-1.3l.7-10"/><path d="M8.3 9v4.6M11.7 9v4.6"/>')}</button>
     <button class="ink-btn" id="btnInkDone" title="退出标注并保存" aria-label="完成">${icon('<path d="M4 10.6l4 4L16 5.6"/>')}</button>
+    <button class="ink-btn" id="btnInkCollapse" title="收起工具栏" aria-label="收起工具栏">${icon('<path d="M5.5 7.5L10 12l4.5-4.5"/><path d="M5.5 13.5h9"/>')}</button>
     <div class="ink-pop" id="inkPalette" hidden></div>
     <div class="ink-pop" id="inkWidths" hidden></div>`
   document.getElementById('previewOverlay')?.appendChild(toolbar)
+
+  // 收折后的右下角轻量圆钮：页底书写时可一键把整条工具栏收进右下角，
+  // 含当前工具图标与颜色点，点一下立刻展开
+  toolbarFab = document.createElement('button')
+  toolbarFab.id = 'btnInkFab'
+  toolbarFab.className = 'ink-fab'
+  toolbarFab.hidden = true
+  toolbarFab.title = '展开标注工具栏'
+  toolbarFab.setAttribute('aria-label', '展开标注工具栏')
+  toolbarFab.innerHTML = `<span class="ink-fab-ico" id="inkFabIco">${TOOL_ICONS.pen}</span><i class="ink-fab-dot" id="inkFabDot"></i>`
+  toolbarFab._icons = TOOL_ICONS
+  document.getElementById('previewOverlay')?.appendChild(toolbarFab)
+
   toolbar.querySelectorAll('.ink-tool').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)))
-  toolbar.querySelector('#btnInkDone').addEventListener('click', () => setActive(false))
-  toolbar.querySelector('#btnInkUndo').addEventListener('click', () => doUndo())
-  toolbar.querySelector('#btnInkRedo').addEventListener('click', () => doRedo())
-  toolbar.querySelector('#btnInkClear').addEventListener('click', () => clearPage())
-  toolbar.querySelector('#btnInkPalette').addEventListener('click', () => togglePop('inkPalette'))
-  toolbar.querySelector('#btnInkWidth').addEventListener('click', () => togglePop('inkWidths'))
+  toolbar.querySelector('#btnInkDone')?.addEventListener('click', () => setActive(false))
+  toolbar.querySelector('#btnInkCollapse')?.addEventListener('click', () => setToolbarCollapsed(true))
+  toolbarFab.addEventListener('click', () => setToolbarCollapsed(false))
+  toolbar.querySelector('#btnInkUndo')?.addEventListener('click', () => doUndo())
+  toolbar.querySelector('#btnInkRedo')?.addEventListener('click', () => doRedo())
+  toolbar.querySelector('#btnInkClear')?.addEventListener('click', () => clearPage())
+  toolbar.querySelector('#btnInkPalette')?.addEventListener('click', () => togglePop('inkPalette'))
+  toolbar.querySelector('#btnInkWidth')?.addEventListener('click', () => togglePop('inkWidths'))
   // 弹层外点按收起（toolbar 内点击不关）
   document.addEventListener('pointerdown', (e) => {
     if (popOpen && !toolbar.contains(e.target)) closePops()
@@ -253,6 +277,13 @@ function syncToolbarUI () {
   toolbar.querySelectorAll('.ink-tool').forEach((b) => b.classList.toggle('active', b.dataset.tool === tool))
   const dot = document.getElementById('inkDot')
   if (dot) dot.style.background = tool === 'eraser' ? 'transparent' : curTool().color
+  const fabDot = document.getElementById('inkFabDot')
+  if (fabDot) {
+    fabDot.hidden = tool === 'eraser'
+    if (tool !== 'eraser') fabDot.style.background = curTool().color
+  }
+  const fabIco = document.getElementById('inkFabIco')
+  if (fabIco && toolbarFab?._icons?.[tool]) fabIco.innerHTML = toolbarFab._icons[tool]
   // 粗细钮随当前工具：橡皮是与档位等比的圆点，笔与荧光笔是与档位等比的横线
   const wl = document.getElementById('inkWl')
   if (wl) {
@@ -275,6 +306,30 @@ function syncToolbarUI () {
   if (redo) redo.disabled = !redoStack.length
 }
 
+// 工具栏收折（左下/右下角单圆钮）与落笔淡隐：解决页底书写被工具栏遮挡的问题
+function syncToolbarVisibility () {
+  if (toolbar) toolbar.hidden = !active || toolbarCollapsed
+  if (toolbarFab) toolbarFab.hidden = !active || !toolbarCollapsed
+}
+function setToolbarCollapsed (on) {
+  toolbarCollapsed = !!on
+  if (toolbarCollapsed) closePops()
+  syncToolbarVisibility()
+}
+function setToolbarFaded (on, immediate = false) {
+  clearTimeout(fadeTimer)
+  fadeTimer = 0
+  const apply = (v) => {
+    toolbar?.classList.toggle('ink-faded', v)
+    toolbarFab?.classList.toggle('ink-faded', v)
+  }
+  if (on || immediate) {
+    apply(!!on)
+  } else {
+    fadeTimer = setTimeout(() => { fadeTimer = 0; apply(false) }, 100)
+  }
+}
+
 // 手势状态统一收口：活动指针/滚动中点/手掌标记/未提交笔画都不能跨模式
 // 或跨会话残留（否则单指落笔会被幽灵指判成双指滚动）
 function resetGestures () {
@@ -285,6 +340,7 @@ function resetGestures () {
   cancelNav()
   clearLive()
   closePops() // 色板/粗细弹层不跨模式残留
+  setToolbarFaded(false, true)
 }
 
 function setActive (on) {
@@ -292,8 +348,9 @@ function setActive (on) {
   if (!layer) return
   resetGestures()
   active = on
+  if (!on) toolbarCollapsed = false
   document.body.classList.toggle('ink-active', on) // 工具簇光环的观察源（tools.js）
-  toolbar.hidden = !on
+  syncToolbarVisibility()
   if (on) {
     // 进标注先收表盘（表盘 z7 会压住 ink 工具栏；两者不同时工作）
     if (document.body.classList.contains('dial-open')) window.__dialClose?.()
@@ -393,10 +450,11 @@ window.addEventListener('solace-ink-close', async () => {
   clearTimeout(layoutProbe) // 迟到的布局复查不在关掉的预览上铺画布
   layoutProbe = 0
   active = false
+  toolbarCollapsed = false
   document.body.classList.remove('ink-active') // setActive 之外的直排复位，光环类不能漏同步
   layer.hidden = true
   layer.classList.remove('ink-passive')
-  toolbar.hidden = true
+  syncToolbarVisibility()
   // 先冲刷再决定是否弃模型：flushSave 可能先补写重试队列（含 await），
   // 若提前同步重置 loadedDoc，守卫会把当前脏书拦下——笔迹静默丢失。
   // 冲刷失败（dirty 被置回）则保留模型不弃：重开同书直接复用（内存 ⊇ 盘），
@@ -718,11 +776,15 @@ function onDown (e) {
     if (cursorEl) cursorEl.style.display = 'none'
     e.preventDefault()
     const ids = [...pointers].filter(([, p]) => p.touch).map(([id]) => id)
-    if (pointers.size === 2 && ids.length === 2) startNav(ids)
+    if (pointers.size === 2 && ids.length === 2) {
+      setToolbarFaded(true)
+      startNav(ids)
+    }
     return
   }
   e.preventDefault()
   try { layer.setPointerCapture?.(e.pointerId) } catch { /* 合成事件无真实指针，可忽略 */ }
+  setToolbarFaded(true)
   if (tool === 'eraser') {
     erasing = { ptr: e.pointerId, page: String(lastLayout.page), docId: lastLayout.docId, origins: new Map(), segOrigin: new Map() }
     eraseAt(toPageXY(e))
@@ -733,10 +795,13 @@ function onDown (e) {
 }
 
 // 起笔。pts 就是收笔后喂给 perfect-freehand 的那串点：之后不足 minD（屏上
-// 半个 CSS 像素）的移动不采
+// 半个 CSS 像素）的移动不采。钢笔笔宽按当前缩放折算（GoodNotes 风格：放大后
+// 落笔屏幕视觉粗细恒定，缩回后随页面文字等比变细）；荧光笔维持页面单位
 function startStroke (e, r) {
   const pt = toPageXY(e, tool, r)
   const simPressure = e.pointerType !== 'pen'
+  const cssPerUnit = lastLayout.cssW / lastLayout.baseW
+  const width = strokeWidthForScale(tool, curTool().width, cssPerUnit)
   const d = {
     ptr: e.pointerId,
     docId: lastLayout.docId, // 提交时对账：画到一半换书则这笔作废（坐标系已变）
@@ -744,9 +809,9 @@ function startStroke (e, r) {
     pts: [pt],
     tool,
     color: curTool().color,
-    width: curTool().width,
+    width,
     simPressure,
-    minD: sampleMinDist(lastLayout.cssW / lastLayout.baseW), // 抽稀门限（页面单位）
+    minD: sampleMinDist(cssPerUnit), // 抽稀门限（页面单位）
     bb: { x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y }, // 采样包围盒（页面单位）
     hw: 0, // 最大半线宽（页面单位）
     drawn: 0, // 折线已画到的采样数
@@ -833,17 +898,25 @@ function onUp (e) {
   pointers.delete(e.pointerId)
   // 任一导航指抬起 / pointercancel / capture 丢失：导航结束并提交
   if (nav) {
-    if (nav.ids.includes(e.pointerId)) endNav(true)
+    if (nav.ids.includes(e.pointerId)) {
+      endNav(true)
+      if (!pointers.size) setToolbarFaded(false)
+    }
     return
   }
   if (erasing) {
     if (e.pointerId !== erasing.ptr) return
     const g = erasing
     erasing = null
+    setToolbarFaded(false)
     if (settleErase(g)) updateLayerVisibility()
     return
   }
-  if (!drawing || e.pointerId !== drawing.ptr) return
+  if (!drawing || e.pointerId !== drawing.ptr) {
+    if (!pointers.size) setToolbarFaded(false)
+    return
+  }
+  setToolbarFaded(false)
   if (!active || suspendDrawing()) { drawing = null; clearLive(); return } // 见 onMove 的同款复查
   commitStroke()
 }
@@ -882,7 +955,8 @@ function eraseAt (pt) {
   }
   const pageObj = book.pages[erasing.page]
   if (!pageObj) return
-  const r = curTool().r
+  const cssPerUnit = lastLayout ? (lastLayout.cssW / lastLayout.baseW) : 1
+  const r = eraserRadiusForScale(curTool().r, cssPerUnit)
   let hit = false
   for (let i = pageObj.strokes.length - 1; i >= 0; i--) {
     const s = pageObj.strokes[i]
@@ -906,8 +980,10 @@ function eraseAt (pt) {
 function syncCursorSize () {
   if (!cursorEl || !lastLayout) return
   if (!TOOLS[tool].sizes) { cursorEl.style.display = 'none'; return } // 光圈是带尺寸档工具（橡皮）专属
-  // 直径 = 2r 页面单位 × 每单位 CSS 像素（cssW / baseW）
-  const d = Math.max(6, Math.round(2 * curTool().r * (lastLayout.cssW / lastLayout.baseW)))
+  // 直径 = 2r 页面单位 × 每单位 CSS 像素（与 eraseAt 同口径按缩放折算）
+  const cssPerUnit = lastLayout.cssW / lastLayout.baseW
+  const r = eraserRadiusForScale(curTool().r, cssPerUnit)
+  const d = Math.max(6, Math.round(2 * r * cssPerUnit))
   cursorEl.style.width = d + 'px'
   cursorEl.style.height = d + 'px'
 }

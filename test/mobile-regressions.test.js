@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import { createAnnotations } from '../bridge/annotations-core.mjs'
 import { createMemFs } from './mem-fs.mjs'
 import { generateRecordMd, parseRecordMd } from '../mobile-web/js/mobile/link-md.mjs'
-import { makeFreeSelection, findRangeByText } from '../mobile-web/js/mobile/link-text.mjs'
+import { makeFreeSelection, findRangeByText, placePopoverRect } from '../mobile-web/js/mobile/link-text.mjs'
 import { splitStroke } from '../mobile-web/js/mobile/ink-erase.mjs'
 import { makeLru } from '../mobile-web/js/mobile/lru-cache.mjs'
 import { groupRectsToBands } from '../mobile-web/js/mobile/bands.mjs'
@@ -119,7 +119,7 @@ function uiHarness (name, expose, solace) {
   const timers = new Map()
   const context = {
     window, document, console, generateRecordMd, parseRecordMd, splitStroke, makeLru, groupRectsToBands,
-    makeFreeSelection, findRangeByText, ...inkLive, ...inkZoom,
+    makeFreeSelection, findRangeByText, placePopoverRect, ...inkLive, ...inkZoom,
     getStroke: () => [], askConfirm: async () => true, jumpPage () {}, closeNotes () {},
     esc: text => String(text), localStorage: { getItem: () => null, setItem () {} },
     setTimeout: fn => { timers.set(++timerSeq, fn); return timerSeq },
@@ -293,10 +293,13 @@ test('活动笔画（INK-V2 §4）：落笔即有墨点画布、合并采样逐�
 })
 
 // 同一份设备像素下的盒子（100×100 的页面、栅格 1200×1200、每单位 12 设备像素），两种
-// 显示尺寸：u = cssW / W 是每个设备像素占的 CSS 尺寸，画布的位置与尺寸都要乘上它
-for (const [name, cssW, dpr, u] of [['u = 1', 1200, 1, 1], ['u = 0.4（dpr 2.5）', 480, 2.5, 0.4]]) {
+// 显示尺寸：u = cssW / W 是每个设备像素占的 CSS 尺寸，画布的位置与尺寸都要乘上它。
+// 钢笔按当前缩放（cssW/baseW）折算页面线宽，外扩 pad 随之不同，均按 u 映射到 CSS 像素
+for (const [name, cssW, dpr, u, expLeft, expTop, expW, expH] of [
+  ['u = 1', 1200, 1, 1, 260, 260, 560, 380],
+  ['u = 0.4（dpr 2.5）', 480, 2.5, 0.4, 258, 258, 564, 384]
+]) {
   test(`活动画布的盒子按设备像素算（${name}）：画布位置与尺寸都按设备像素定、按 CSS 尺寸显示`, async () => {
-    // 笔宽 2.5 → 半线宽 1.25 单位 = 15 像素
     const { api } = inkHarness({ readAnnotations: async () => ({ version: 1, pages: {} }), writeAnnotations: async () => {} })
     api.window().devicePixelRatio = dpr // 墨迹栅格 W = round(cssW × dpr) = 1200
     api.setup({ ...layout, w: 1200, h: 1200, cssW, cssH: cssW })
@@ -306,16 +309,13 @@ for (const [name, cssW, dpr, u] of [['u = 1', 1200, 1, 1], ['u = 0.4（dpr 2.5�
     api.down(t(30, 30))
     api.move(t(60, 45))
     const live = api.live()
-    // 外扩 ceil(1.25×12)+2 = 17 像素：需求 (343,343) 起、394×214；
-    // 首点时的盒子装不下 → 按需求重铺：横向余量 394×25% = 98.5、纵向取下限 96
-    // → 左缘 floor(343 − 98.5) = 244、右缘 ceil(343 + 394 + 98.5) = 836；上缘 343 − 96 = 247、下缘 ceil(343 + 214 + 96) = 653
-    assert.equal(live.width, 592)
-    assert.equal(live.height, 406)
+    assert.equal(live.width, expW)
+    assert.equal(live.height, expH)
     const px = (v) => parseFloat(v)
-    assert.ok(Math.abs(px(live.style.left) - 244 * u) < 1e-9, live.style.left)
-    assert.ok(Math.abs(px(live.style.top) - 247 * u) < 1e-9, live.style.top)
-    assert.ok(Math.abs(px(live.style.width) - 592 * u) < 1e-9, live.style.width)
-    assert.ok(Math.abs(px(live.style.height) - 406 * u) < 1e-9, live.style.height)
+    assert.ok(Math.abs(px(live.style.left) - expLeft * u) < 1e-9, live.style.left)
+    assert.ok(Math.abs(px(live.style.top) - expTop * u) < 1e-9, live.style.top)
+    assert.ok(Math.abs(px(live.style.width) - expW * u) < 1e-9, live.style.width)
+    assert.ok(Math.abs(px(live.style.height) - expH * u) < 1e-9, live.style.height)
     api.up(t(60, 45))
   })
 }
@@ -1558,4 +1558,184 @@ test('中心区点按切换：中心切换、边缘（翻页热区）不响应',
   assert.equal(h.api.isOn(), false, '边缘点按不得触发切换')
   h.api.tap(0.5, 0.05) // 顶缘（栏区域）
   assert.equal(h.api.isOn(), false)
+})
+
+/* ---- 笔迹缩放折算 + 工具栏收折与落笔淡隐 ---- */
+
+test('放大 300% 落笔：钢笔按缩放折算存入更细的页面宽度，荧光笔维持原页面宽度', async () => {
+  const { api } = inkHarness({
+    readAnnotations: async () => ({ version: 1, pages: {} }),
+    writeAnnotations: async () => {}
+  })
+  api.setup({ ...layout, w: 300, h: 300, cssW: 300, cssH: 300, baseW: 100, baseH: 100 })
+  await settle()
+  api.pick('pen')
+  api.draw()
+  api.pick('hl')
+  api.draw()
+  const list = api.strokes()
+  assert.equal(list.length, 2)
+  assert.equal(list[0].width, 0.833) // 默认 2.5 / 3
+  assert.equal(list[1].width, 12)    // 荧光笔保持纸面单位
+})
+
+test('标注工具栏：落笔自动淡隐、抬笔定时恢复；收折切至角落圆钮，退出标注复位', async () => {
+  const h = uiHarness('ink', `({
+    setup(d) {
+      lastLayout = d; active = true;
+      layer = document.createElement('div');
+      host = document.getElementById('previewBody');
+      pdfCanvas = document.createElement('canvas');
+      staticCv = document.createElement('canvas');
+      liveCv = document.createElement('canvas');
+      gestureCv = document.createElement('canvas');
+      toolbar = document.createElement('div');
+      toolbarFab = document.createElement('button');
+      applyLayout(d);
+      syncBookToDoc(d.docId);
+      syncToolbarVisibility();
+    },
+    down(e) { onDown(e) }, up(e) { onUp(e) },
+    collapse(v) { setToolbarCollapsed(v) },
+    exit() { setActive(false) },
+    ui() { return { barHidden: toolbar.hidden, fabHidden: toolbarFab.hidden, barFaded: toolbar.classList.contains('ink-faded'), fabFaded: toolbarFab.classList.contains('ink-faded') } }
+  })`, { readAnnotations: async () => ({ version: 1, pages: {} }), writeAnnotations: async () => {} })
+  h.api.setup(layout)
+  await settle()
+  assert.deepEqual({ ...h.api.ui() }, { barHidden: false, fabHidden: true, barFaded: false, fabFaded: false })
+  const ev = { pointerId: 1, pointerType: 'pen', button: 0, clientX: 20, clientY: 20, pressure: 0.5, preventDefault () {} }
+  h.api.down(ev)
+  assert.equal(h.api.ui().barFaded, true, '落笔瞬间工具栏应淡隐')
+  h.api.up(ev)
+  for (const fn of h.timers.values()) fn() // 触发 100ms 恢复定时器
+  assert.equal(h.api.ui().barFaded, false, '抬笔后应恢复不透明')
+  h.api.collapse(true)
+  assert.deepEqual({ ...h.api.ui() }, { barHidden: true, fabHidden: false, barFaded: false, fabFaded: false })
+  h.api.exit()
+  assert.deepEqual({ ...h.api.ui() }, { barHidden: true, fabHidden: true, barFaded: false, fabFaded: false })
+})
+
+/* ---- 摘录防误触翻页（mobile.js 指针 + pan-x touch 双通道守卫） ---- */
+
+test('摘录模式禁用单指滑动与 pan-x 边界翻页；非选词态点/划摘录标记不翻页', () => {
+  let prevClicks = 0
+  let nextClicks = 0
+  const h = uiHarness('mobile', `({
+    body: previewBody,
+    win: window
+  })`, {})
+  const body = h.element('previewBody')
+  body.scrollWidth = 300
+  body.clientWidth = 100
+  body.scrollLeft = 200 // 贴右边界（atRight = true）
+  body.classList.add('pan-x')
+  h.element('btnPrevPage').click = () => { prevClicks++ }
+  h.element('btnNextPage').click = () => { nextClicks++ }
+
+  // 1. 选词模式下横滑：指针通道与 pan-x touch 通道均不得翻页
+  h.context.window.linkSelecting = true
+  body.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: 90, clientY: 50 })
+  body.dispatchEvent({ type: 'pointerup', pointerId: 1, clientX: 10, clientY: 50 })
+  body.dispatchEvent({ type: 'touchstart', touches: [{ identifier: 1, clientX: 90, clientY: 50 }] })
+  body.dispatchEvent({ type: 'pointercancel', pointerId: 1 })
+  body.dispatchEvent({ type: 'touchend', changedTouches: [{ identifier: 1, clientX: 10, clientY: 50 }] })
+  assert.equal(nextClicks, 0, '选词模式下横滑不得翻页')
+  assert.equal(prevClicks, 0)
+
+  // 2. 非选词模式下起点落在 .lnk 摘录标记上：点按边缘或轻滑均不得翻页
+  h.context.window.linkSelecting = false
+  const lnkTarget = { closest: (sel) => (sel.includes('.lnk') ? {} : null) }
+  body.dispatchEvent({ type: 'pointerdown', pointerId: 2, clientX: 95, clientY: 50, target: lnkTarget })
+  body.dispatchEvent({ type: 'pointerup', pointerId: 2, clientX: 95, clientY: 50, target: lnkTarget })
+  body.dispatchEvent({ type: 'pointerdown', pointerId: 3, clientX: 90, clientY: 50, target: lnkTarget })
+  body.dispatchEvent({ type: 'pointerup', pointerId: 3, clientX: 10, clientY: 50 }) // 即使抬手已移出标记
+  assert.equal(nextClicks, 0, '起点在摘录标记上时不得翻页')
+
+  // 3. 普通阅读态横滑正常翻页（确认没有把正常翻页误伤）
+  body.dispatchEvent({ type: 'pointerdown', pointerId: 4, clientX: 90, clientY: 50 })
+  body.dispatchEvent({ type: 'pointerup', pointerId: 4, clientX: 10, clientY: 50 })
+  assert.equal(nextClicks, 1, '普通阅读态横滑应正常翻下一页')
+})
+
+/* ---- 翻页表盘关闭态不拦截、不跳页 ---- */
+
+test('翻页表盘：垫片不硬编码 pointer-events=all；关闭后 SVG 收到指针事件也不触发跳页', () => {
+  const jumped = []
+  // dial.js 依赖 dial-core.mjs 纯函数与 SVG createElementNS，用轻量替身直跑
+  const source = readFileSync(new URL('../mobile-web/js/mobile/dial.js', import.meta.url), 'utf8')
+    .replace(/^import .+\r?\n/gm, '')
+  const makeNode = (tag = '') => {
+    const attrs = new Map()
+    const listeners = new Map()
+    const children = []
+    const node = {
+      tag,
+      id: '',
+      children,
+      textContent: '',
+      value: '',
+      classList: stubClassList(),
+      style: stubStyle(),
+      setAttribute (k, v) { attrs.set(k, String(v)) },
+      getAttribute (k) { return attrs.get(k) ?? null },
+      appendChild (c) { children.push(c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      querySelector (s) {
+        if (s === 'svg') return svgNode
+        if (s === 'defs') return defsNode
+        if (s === '.dial-center-num') return cNumNode
+        if (s === '.big') return bigNode
+        if (s === '#dialArcGrad') return gradNode
+        return null
+      },
+      getBoundingClientRect () { return { left: 0, top: 0, width: 264, height: 132 } },
+      contains () { return false },
+      closest () { return null },
+      set innerHTML (_) {}
+    }
+    return node
+  }
+  const overlay = makeNode('div')
+  const svgNode = makeNode('svg')
+  const defsNode = makeNode('defs')
+  const cNumNode = makeNode('div')
+  const bigNode = makeNode('div')
+  const gradNode = makeNode('linearGradient')
+  const pageTotal = makeNode('span'); pageTotal.textContent = '200'
+  const pageJump = makeNode('input'); pageJump.value = '50'
+  const foot = makeNode('div')
+  const els = { previewOverlay: overlay, pageTotal, pageJump }
+  const doc = {
+    body: makeNode('body'),
+    getElementById: (id) => els[id] || null,
+    querySelector: (s) => (s === '.preview-foot' ? foot : null),
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag)
+  }
+  const win = makeNode('window')
+  win.solace = { isMobile: true, getLibrary: async () => ({ settings: {} }) }
+  win.matchMedia = () => ({ matches: true })
+  const dialCore = readFileSync(new URL('../mobile-web/js/mobile/dial-core.mjs', import.meta.url), 'utf8')
+    .replace(/^export /gm, '')
+  const ctx = {
+    window: win, document: doc, console,
+    setTimeout: () => 1, clearTimeout () {}, requestAnimationFrame: () => 1, cancelAnimationFrame () {},
+    performance: { now: () => 0 },
+    CustomEvent: class { constructor (type, opts = {}) { this.type = type; Object.assign(this, opts) } },
+    jumpPage: (p) => jumped.push(p)
+  }
+  runInNewContext(`${dialCore}\n${source}`, ctx)
+  // 打开一次表盘（触发 build() 创建垫片），检查垫片挂了 dial-pad 类且不硬编码 pointer-events=all
+  foot.dispatchEvent({ type: 'click', target: { closest: (s) => (s === '.preview-total' ? {} : null) } })
+  const pad = svgNode.children.find(c => c.getAttribute('class') === 'dial-pad')
+  assert.ok(pad, '必须存在 .dial-pad 透明命中垫片')
+  assert.equal(pad.getAttribute('pointer-events'), null, '垫片不得硬编码 pointer-events="all"（会覆盖父级收起态 none）')
+  // 关闭表盘后，即便 SVG 收到指针事件也不得触发跳页
+  assert.equal(win.__dialClose(), true)
+  const ev = (x, y) => ({ pointerId: 1, clientX: x, clientY: y, preventDefault () {}, stopPropagation () {} })
+  svgNode.dispatchEvent({ type: 'pointerdown', ...ev(40, 120) })
+  svgNode.dispatchEvent({ type: 'pointermove', ...ev(220, 120) })
+  svgNode.dispatchEvent({ type: 'pointerup', ...ev(220, 120) })
+  assert.deepEqual(jumped, [], '表盘关闭后任何落在 SVG 上的指针事件均不得触发跳页')
 })

@@ -8,7 +8,7 @@ import pdfjsLib from '../pdfjs.js'
 import { askConfirm } from '../dialog.js'
 import { esc } from '../util.js'
 import { closeNotes } from '../notespanel.js'
-import { buildPageText, splitSentences, sentenceAt, normalizeText, offsetToItem, findRangeByText, makeFreeSelection, stepEndpoint, pickRowBox, crossRowStep, ROW_SNAP } from './link-text.mjs'
+import { buildPageText, splitSentences, sentenceAt, normalizeText, offsetToItem, findRangeByText, makeFreeSelection, stepEndpoint, pickRowBox, crossRowStep, placePopoverRect, ROW_SNAP } from './link-text.mjs'
 import { generateRecordMd, generateSummaryMd, parseRecordMd } from './link-md.mjs'
 import { jumpPage } from './page-jump.mjs'
 import { makeLru } from './lru-cache.mjs'
@@ -224,6 +224,7 @@ window.addEventListener('solace-ink-layout', async (e) => {
   stopFollow() // 新布局已给权威位置，跟随循环退场（见 syncLayerToCanvas 注释）
   // catch 掉（全量审查 P3）：预览竞态关闭时 getTextContent 拒绝会成
   // unhandled rejection（纯噪音）；标记渲染失败下次翻页自然重试
+  if (window.linkSelecting) trayUpdate()
   await buildLayer(d).catch(() => {})
 })
 
@@ -432,6 +433,7 @@ function renderMarkers (d) {
   }
   renderBands([...savedGroups, ...selGroups, ...dragGroups])
   placeHandles(d)
+  if (dragBar && !dragBar.hidden) positionDragBar()
   // 跳回定位：目标页渲染完才闪（一次性消费；同页跳回在 jumpToExcerpt 直接闪）
   if (pendingFlash && pendingFlash.docId === d.docId && String(pendingFlash.page) === String(d.page)) {
     tryFlashNow()
@@ -541,11 +543,21 @@ function ensureTray () {
   tray.id = 'linkTray'
   tray.className = 'link-tray'
   tray.hidden = true
+  // 选词模式下底栏收起且禁单指横滑翻页（防误触）：托盘内置极简翻页步进，
+  // 既消除底部双栏叠放遮挡，又保留跨页摘录入口
   tray.innerHTML = `
+    <div class="link-tray-nav">
+      <button id="btnLinkPrev" class="link-tray-pg" title="上一页" aria-label="上一页">‹</button>
+      <span id="linkTrayPage" class="link-tray-page"></span>
+      <button id="btnLinkNext" class="link-tray-pg" title="下一页" aria-label="下一页">›</button>
+    </div>
+    <span class="link-tray-sep"></span>
     <span id="linkTrayCount" class="link-tray-count"></span>
     <button id="btnLinkCancel" class="btn-ghost">取消</button>
     <button id="btnLinkDone" class="btn-primary" disabled>完成</button>`
   document.getElementById('previewOverlay').appendChild(tray)
+  tray.querySelector('#btnLinkPrev')?.addEventListener('click', () => document.getElementById('btnPrevPage')?.click())
+  tray.querySelector('#btnLinkNext')?.addEventListener('click', () => document.getElementById('btnNextPage')?.click())
   tray.querySelector('#btnLinkCancel').addEventListener('click', () => closeSelection(true))
   tray.querySelector('#btnLinkDone').addEventListener('click', () => {
     if (appendTarget) commitAppend().catch(() => {})
@@ -559,6 +571,14 @@ function trayUpdate () {
   tray.querySelector('#linkTrayCount').textContent = appendTarget
     ? `追加到「${appendTarget.replace(/\.md$/i, '')}」· 已选 ${selections.length} 处 · 跨 ${pages.size} 页`
     : `已选 ${selections.length} 处 · 跨 ${pages.size} 页`
+  const curP = Number(lastLayout?.page) || Number(document.getElementById('pageJump')?.value) || 0
+  const totP = Number(document.getElementById('pageTotal')?.textContent) || 0
+  const pgEl = tray.querySelector('#linkTrayPage')
+  if (pgEl) pgEl.textContent = curP && totP ? `${curP}/${totP}` : (curP ? `${curP}` : '')
+  const prevBtn = tray.querySelector('#btnLinkPrev')
+  const nextBtn = tray.querySelector('#btnLinkNext')
+  if (prevBtn) prevBtn.disabled = !curP || curP <= 1
+  if (nextBtn) nextBtn.disabled = !curP || (totP > 0 && curP >= totP)
   const done = tray.querySelector('#btnLinkDone')
   done.disabled = selections.length === 0
   done.textContent = appendTarget ? '併入' : '完成'
@@ -860,6 +880,82 @@ function ensureColorPop () {
   }, true)
 }
 
+function overlayBounds () {
+  const ov = document.getElementById('previewOverlay')
+  if (!ov || typeof ov.getBoundingClientRect !== 'function') return null
+  const ovR = ov.getBoundingClientRect()
+  if (!(ovR.width > 0 && ovR.height > 0)) return null
+  const head = ov.querySelector?.('.preview-head')
+  const topSafe = (head && head.offsetHeight ? head.offsetHeight : 54) + 8
+  let bottomSafe = 72
+  if (tray && !tray.hidden && typeof tray.getBoundingClientRect === 'function') {
+    const tr = tray.getBoundingClientRect()
+    if (tr.height > 0) bottomSafe = Math.max(64, ovR.height - (tr.top - ovR.top) + 10)
+  }
+  return { ovR, bounds: { w: ovR.width, h: ovR.height, topSafe, bottomSafe, margin: 12 } }
+}
+
+// 确认小条就近贴在待确认选区上方（上方空间不够则贴下方，远离圆手柄），
+// 消除底部「托盘 + 确认条 + 色板」三层叠放遮挡页底正文的问题
+function positionDragBar () {
+  if (!dragBar || dragBar.hidden || !layer) return
+  const ctx = overlayBounds()
+  if (!ctx) return
+  const bands = layer.querySelectorAll ? [...layer.querySelectorAll('.lnk-band-drag')] : []
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+  for (const b of bands) {
+    if (typeof b.getBoundingClientRect !== 'function') continue
+    const r = b.getBoundingClientRect()
+    if (!(r.width > 0 || r.height > 0)) continue
+    left = Math.min(left, r.left - ctx.ovR.left)
+    top = Math.min(top, r.top - ctx.ovR.top)
+    right = Math.max(right, r.left + r.width - ctx.ovR.left)
+    bottom = Math.max(bottom, r.top + r.height - ctx.ovR.top)
+  }
+  if (!(right > left && bottom > top)) {
+    // 测试替身或几何未就绪：回退 CSS 默认定位（贴托盘上方居中）
+    dragBar.style.left = ''
+    dragBar.style.top = ''
+    dragBar.style.bottom = ''
+    dragBar.style.transform = ''
+    return
+  }
+  const barW = dragBar.offsetWidth || 214
+  const barH = dragBar.offsetHeight || 46
+  const pos = placePopoverRect(
+    { left, top, right, bottom },
+    { w: barW, h: barH },
+    ctx.bounds,
+    { gapAbove: 12, gapBelow: 24 }
+  )
+  dragBar.style.left = pos.left + 'px'
+  dragBar.style.top = pos.top + 'px'
+  dragBar.style.bottom = 'auto'
+  dragBar.style.transform = 'none'
+  if (colorPop && !colorPop.hidden) positionColorPop()
+}
+
+function positionColorPop () {
+  if (!colorPop || colorPop.hidden || !dragBar || dragBar.hidden) return
+  const ctx = overlayBounds()
+  if (!ctx || typeof dragBar.getBoundingClientRect !== 'function') return
+  const br = dragBar.getBoundingClientRect()
+  if (!(br.width > 0 && br.height > 0)) return
+  const anchor = {
+    left: br.left - ctx.ovR.left,
+    top: br.top - ctx.ovR.top,
+    right: br.left + br.width - ctx.ovR.left,
+    bottom: br.top + br.height - ctx.ovR.top
+  }
+  const popW = colorPop.offsetWidth || 182
+  const popH = colorPop.offsetHeight || 44
+  const pos = placePopoverRect(anchor, { w: popW, h: popH }, ctx.bounds, { gapAbove: 8, gapBelow: 8 })
+  colorPop.style.left = pos.left + 'px'
+  colorPop.style.top = pos.top + 'px'
+  colorPop.style.bottom = 'auto'
+  colorPop.style.transform = 'none'
+}
+
 function toggleColorPop () {
   ensureColorPop()
   if (!colorPop.hidden) { hideColorPop(); return }
@@ -868,6 +964,7 @@ function toggleColorPop () {
   colorPop.querySelectorAll('.swatch').forEach(el => {
     el.classList.toggle('on', Number(el.dataset.c) === cur)
   })
+  positionColorPop()
 }
 
 function hideColorPop () {
@@ -965,6 +1062,14 @@ function clearDragState () {
 // pan 不再参与——单指三态（快滑滚动 / 长按拖选 / 短点预选）+ 双指滚动全部
 // 由本模块分发。滚动为应用自实现（跟手、无 fling 惯性，同墨迹层手感）
 const bodyEl = document.getElementById('previewBody')
+let dragBarScrollRaf = 0
+bodyEl?.addEventListener('scroll', () => {
+  if (!dragBar || dragBar.hidden || dragBarScrollRaf) return
+  dragBarScrollRaf = requestAnimationFrame(() => {
+    dragBarScrollRaf = 0
+    positionDragBar()
+  })
+}, { passive: true })
 const twoMid = () => {
   let x = 0, y = 0
   for (const p of selPtrs.values()) { x += p.x; y += p.y }
@@ -1132,7 +1237,11 @@ bodyEl?.addEventListener('pointerup', (e) => {
   pressTimer = null
   press = null
   selPtrs.delete(e.pointerId)
-  if (selScroll) { if (selPtrs.size < 2) selScroll = null; return }
+  if (selScroll) {
+    if (selPtrs.size < 2) selScroll = null
+    e.__consumedByLink = true
+    return
+  }
   // 手柄拖拽收尾（bug3，D3）：统一 settleHandleAdjust（三出口同一条链）
   if (handleDrag && e.pointerId === handleDrag.ptr) {
     settleHandleAdjust()
@@ -1174,12 +1283,11 @@ bodyEl?.addEventListener('pointerup', (e) => {
     return
   }
   if (flick && e.pointerId === flick.id) {
-    const scrolled = flickScrolled
     flick = null
     flickScrolled = false
-    // 滚了就不翻页/不点按（同 __consumedByLink 标记协议）；没滚（如横向
-    // 无溢出的横滑）放行给 mobile.js 的滑动翻页——跨页累积手势保留
-    if (scrolled) e.__consumedByLink = true
+    // 选词模式下彻底禁止单指滑动翻页（跨页由托盘 ‹/›、目录或表盘触发）：
+    // 统一消费掉，避免划词未满长按或拖手柄稍偏时误触翻页并丢失选区
+    e.__consumedByLink = true
     return
   }
 }, true)
@@ -1346,7 +1454,8 @@ async function commitAppend () {
   appendSaving = true
   // 存储等待期间冻结托盘按钮（防重复併入并发写）
   const trayBtns = tray
-    ? [tray.querySelector('#btnLinkCancel'), tray.querySelector('#btnLinkDone')].filter(Boolean)
+    ? ['#btnLinkPrev', '#btnLinkNext', '#btnLinkCancel', '#btnLinkDone']
+        .map(s => tray.querySelector(s)).filter(Boolean)
     : []
   trayBtns.forEach(b => { b.disabled = true })
   try {

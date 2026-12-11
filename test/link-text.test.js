@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {
   buildPageText, offsetToItem, splitSentences, sentenceAt,
   normalizeText, buildSearchIndex, findRangeByText,
-  makeFreeSelection, stepEndpoint, pickRowBox, crossRowStep
+  makeFreeSelection, stepEndpoint, pickRowBox, crossRowStep, placePopoverRect
 } from '../mobile-web/js/mobile/link-text.mjs'
 
 const items = [
@@ -267,4 +267,24 @@ test('crossRowStep：行锚无效退 null（调用方走旧行为）', () => {
   assert.equal(crossRowStep(165, null, 30), null)
   assert.equal(crossRowStep(165, 115, 0), null)
   assert.equal(crossRowStep(NaN, 115, 30), null)
+})
+
+test('placePopoverRect：优先贴选区上方、近顶翻转到下方、满屏回退贴底、左右钳在视口内', () => {
+  const bounds = { w: 800, h: 1000, topSafe: 62, bottomSafe: 72, margin: 12 }
+  const size = { w: 200, h: 46 }
+  // 居中选区：优先上方（top = 400 - 46 - 12 = 342，left = 400 - 100 = 300）
+  assert.deepEqual(placePopoverRect({ left: 300, top: 400, right: 500, bottom: 430 }, size, bounds), {
+    left: 300, top: 342, side: 'above'
+  })
+  // 靠近顶部（上方放不下）：翻转到下方（top = 90 + 20 = 110）
+  assert.deepEqual(placePopoverRect({ left: 300, top: 70, right: 500, bottom: 90 }, size, bounds), {
+    left: 300, top: 110, side: 'below'
+  })
+  // 左右贴边：水平钳制到 [12, 800 - 200 - 12 = 588]
+  assert.equal(placePopoverRect({ left: 0, top: 400, right: 20, bottom: 420 }, size, bounds).left, 12)
+  assert.equal(placePopoverRect({ left: 780, top: 400, right: 800, bottom: 420 }, size, bounds).left, 588)
+  // 超大选区铺满屏（上下都放不下）：回退到贴近底部安全区上缘（1000 - 72 - 46 = 882）
+  assert.deepEqual(placePopoverRect({ left: 100, top: 65, right: 700, bottom: 930 }, size, bounds), {
+    left: 300, top: 882, side: 'fallback'
+  })
 })

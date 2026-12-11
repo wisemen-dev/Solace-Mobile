@@ -76,24 +76,9 @@ function setImmersive (on) {
   immersive = on
   if (on) body.classList.add('preview-immersive')
   else body.classList.remove('preview-immersive')
-  // 画布平滑窗口（mobile.css body.imm-resize）：盖住「栏动画 300ms +
-  // resize 派发 300ms + fit 重算 + 画布过渡 300ms」全程，摘除时过渡
-  // 早已终态；窗口内 canvas style 尺寸变化走 CSS 过渡而非瞬跳
-  body.classList.add('imm-resize')
-  clearTimeout(resizeWinTimer)
-  resizeWinTimer = setTimeout(() => body.classList.remove('imm-resize'), 900)
-  startFollowPulse(950)
-  // 过渡跟随（2026-11-13 bug1）：padding 0↔18 的过渡期与后续重渲染窗口内，
-  // 墨迹/摘录层按画布实时位置逐帧对齐（标记漂离文字一瞬的根治）
-  window.dispatchEvent(new CustomEvent('solace-preview-follow'))
-  // 栏收起/展开改变 previewBody 可视高：等 300ms 高度动画结束再派发
-  // resize，preview.js 的 fit 重算拿到稳定尺寸（「适应」模式整页随视口
-  // 长大填满；fit-width 宽度未变、fitted 不变零重画）。提前派发会读到
-  // 动画中间值算出半吊子尺寸
-  clearTimeout(reflowTimer)
-  reflowTimer = setTimeout(() => {
-    window.dispatchEvent(new Event('resize'))
-  }, 300)
+  // 顶/底栏已改为半透明覆盖浮层（position:absolute，见 mobile.css），进出
+  // 沉浸仅滑出/淡出浮层，不再改变 #previewBody 高度或内距——正文尺寸与位置
+  // 保持零跳动，无需再延迟派发 resize 重算 fit
 }
 
 // 3 秒无操作进入沉浸；到点复查（计时期间可能开了面板/对话框）。
@@ -189,7 +174,7 @@ host?.addEventListener('pointerup', (e) => {
   if (Date.now() - d.t >= 300 || Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 12) return
   // 点已存摘录是查看器语义（link.js 的 onLayerTap），不要再切沉浸；
   // 否则一次点按同时开 viewer + 进沉浸，关 viewer 后顶/底栏仍隐藏
-  if (e.target && e.target.closest && e.target.closest('.lnk')) return
+  if (e.target && e.target.closest && e.target.closest('.lnk, .lnk-band-lnk, .lnk-handle')) return
   if (!previewOpen() || working()) return
   const r = host.getBoundingClientRect()
   const fx = (e.clientX - r.left) / r.width

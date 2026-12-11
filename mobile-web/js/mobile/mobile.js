@@ -131,24 +131,26 @@ const btnPrev = $('#btnPrevPage')
 
 // 活跃指针集合：第二根手指落下即放弃本轮手势并复位——双指轻点/搭屏
 // （横屏双手持机时很常见）不应被当成单指点按或滑动误翻页。
-// 标注模式下（window.inkActive）单指让位给绘制，手势逻辑整体短路
+// 标注模式（window.inkActive）单指让位给绘制；选词模式（window.linkSelecting）
+// 彻底禁用单指翻页（跨页走托盘 ‹/› 或目录），杜绝划词/拖手柄误触翻页
 const activePtrs = new Set()
-let ptr = null // 单指手势起点 { id, x, y, t }
+let ptr = null // 单指手势起点 { id, x, y, t, fromLink }
+const isLinkTarget = (t) => !!(t && t.closest && t.closest('.lnk, .lnk-band-lnk, .lnk-handle'))
 
 previewBody.addEventListener('pointerdown', (e) => {
   if (window.inkActive) return
   activePtrs.add(e.pointerId)
-  if (activePtrs.size > 1) {
+  if (window.linkSelecting || activePtrs.size > 1) {
     ptr = null
     return
   }
-  ptr = { id: e.pointerId, x: e.clientX, y: e.clientY, t: Date.now() }
+  ptr = { id: e.pointerId, x: e.clientX, y: e.clientY, t: Date.now(), fromLink: isLinkTarget(e.target) }
 }, { passive: true })
 
 previewBody.addEventListener('pointerup', (e) => {
   activePtrs.delete(e.pointerId)
   if (window.inkActive) return
-  if (window.linkDragging) return
+  if (window.linkSelecting || window.linkDragging) { ptr = null; return }
   // link.js 拖选/滚动消费掉的抬手：清手势状态并让位（不翻页不点按）。
   // 不能靠它 stopPropagation——那样这里的 activePtrs 永远收不到 delete，
   // 残留一枚指针后单指手势判定永久失效（真机实测横滑翻页失灵）
@@ -156,6 +158,8 @@ previewBody.addEventListener('pointerup', (e) => {
   if (!ptr || e.pointerId !== ptr.id) return
   const p = ptr
   ptr = null
+  // 起点或落点在已存摘录标记/手柄上：让位给摘录查看器，既不点按翻页也不微滑翻页
+  if (p.fromLink || isLinkTarget(e.target)) return
   const dx = e.clientX - p.x
   const dy = e.clientY - p.y
   const dt = Date.now() - p.t
@@ -164,12 +168,6 @@ previewBody.addEventListener('pointerup', (e) => {
   // 快速点按（非滑动）：左右 20% 是翻页热区，中央留给原生点击行为
   // （收起目录/笔记面板）
   if (dt < 300 && dist < 12) {
-    if (window.linkSelecting) return // 选词模式：点按=选句，关边缘点按翻页（滑动翻页保留）
-    // 非选词模式下琥珀标记仍可点（开查看器，link.js onLayerTap 的标记
-    // 分支在 linkSelecting 检查之前）——此处让位，否则标记落在边缘热区
-    // 时「开查看器 + 翻页」双动作（全量审查 P1-5；.lnk span 与琥珀带
-    // 均 pe:auto，target 可能是其一）
-    if (e.target.closest && e.target.closest('.lnk')) return
     const rect = previewBody.getBoundingClientRect()
     const rel = (e.clientX - rect.left) / rect.width
     if (rel < 0.2) btnPrev?.click()
@@ -213,14 +211,20 @@ window.addEventListener('resize', updatePanX)
    「手势朝向的滚动边界」上接棒（未到边界的横滑是平移，不翻页） */
 let panTouch = null // pan-x 态的活动触点 { id, x, y, scrollL, cancelled }
 previewBody.addEventListener('touchstart', (e) => {
-  if (!previewBody.classList.contains('pan-x') || e.touches.length !== 1) { panTouch = null; return }
+  // 标注/选词模式或起点在摘录标记上：彻底禁用 touch 翻页接棒，避免放大态误翻页
+  if (window.inkActive || window.linkSelecting || window.linkDragging || isLinkTarget(e.target) ||
+      !previewBody.classList.contains('pan-x') || e.touches.length !== 1) {
+    panTouch = null
+    return
+  }
   const t = e.touches[0]
   panTouch = { id: t.identifier, x: t.clientX, y: t.clientY, scrollL: previewBody.scrollLeft, cancelled: false }
 }, { passive: true })
 previewBody.addEventListener('touchend', (e) => {
   const p = panTouch
   panTouch = null
-  if (!p || !p.cancelled || !previewBody.classList.contains('pan-x')) return
+  if (!p || !p.cancelled || window.inkActive || window.linkSelecting || window.linkDragging ||
+      !previewBody.classList.contains('pan-x')) return
   const t = e.changedTouches && e.changedTouches[0]
   if (!t || t.identifier !== p.id) return
   const dx = t.clientX - p.x

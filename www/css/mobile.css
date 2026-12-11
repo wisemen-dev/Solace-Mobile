@@ -159,10 +159,12 @@ button,
    收敛对象是**重复**：同一支深色浮层在 5 处各自手写、同一支动作蓝 2 处、
    危险红 3 处写法不一——这类散落最容易在后续调色时改漏一处。 */
 :root {
-  /* 深色浮层（选词托盘 / 墨迹工具栏 / 色板弹层）：压在白纸上，故不跟主题 */
-  --overlay-dark: rgba(18, 22, 27, 0.95);
-  --overlay-dark-line: rgba(255, 255, 255, 0.14);
+  /* 深色浮层（选词托盘 / 墨迹工具栏 / 色板弹层）：毛玻璃半透明压在白纸上，不跟主题 */
+  --overlay-dark: rgba(18, 22, 27, 0.84);
+  --overlay-dark-line: rgba(255, 255, 255, 0.16);
   --on-dark: #e8edf2;
+  /* 阅读顶/底覆盖栏毛玻璃底色（跟随主题 --panel） */
+  --bar-glass: color-mix(in srgb, var(--panel) 84%, transparent);
   /* 浅色浮层两族：随主题的复用 --panel / --line（本身已随主题）；压在 PDF
      纸面上的「浅底圆钮胶囊」（拖选确认小条 / 章节提醒）是固定纸面色、不随
      主题——与 --action 同族，PDF 页面不属于主题色域。这里只补深字与动作色 */
@@ -203,6 +205,12 @@ button,
 }
 [data-theme='paper'] {
   --lnk-amber-deep: #7a4300; /* 浅纸底上压深，12px 约 5.9:1 */
+  --bar-glass: color-mix(in srgb, var(--panel) 82%, transparent);
+}
+@supports not (color: color-mix(in srgb, red 50%, transparent)) {
+  :root { --bar-glass: rgba(11, 18, 30, 0.86); }
+  [data-theme='paper'] { --bar-glass: rgba(229, 224, 213, 0.86); }
+  [data-theme='dusk'] { --bar-glass: rgba(42, 27, 17, 0.86); }
 }
 
 /* 动态视口高度：Android 系统栏显隐时 100vh 会留白/溢出。
@@ -488,16 +496,37 @@ body,
    拖选（真机实测）；交出 pan 后，快滑滚动/双指滚动由 link.js 自实现 */
 body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; touch-action: none; }
 
-/* 选词托盘：浮在预览底栏上方居中（同墨迹工具栏位）。注意 [hidden] 必须显式
-   压回 display:none——设置 display:flex 后 hidden 属性的 UA 规则会失效 */
+/* 选词托盘：创作模式收起底栏后下移贴底，彻底消除「底栏 + 托盘」双层叠放。
+   内置极简翻页步进（‹ 页码 ›）承接跨页摘录。注意 [hidden] 压回 display:none */
 .link-tray {
-  position: absolute; left: 50%; bottom: 86px; transform: translateX(-50%);
-  display: flex; align-items: center; gap: 10px; z-index: 6;
-  padding: 8px 12px; border-radius: 12px;
+  position: absolute; left: 50%; bottom: max(14px, calc(env(safe-area-inset-bottom) + 8px));
+  transform: translateX(-50%);
+  display: flex; align-items: center; gap: 8px; z-index: 6;
+  max-width: calc(100vw - 24px);
+  padding: 6px 10px; border-radius: 14px;
   background: var(--overlay-dark); border: 1px solid var(--overlay-dark-line);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
   color: var(--on-dark); font-size: 13px;
 }
 .link-tray[hidden] { display: none; }
+.link-tray-nav { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.link-tray-pg {
+  position: relative; width: 28px; height: 28px; padding: 0; border-radius: 50%;
+  border: none; background: transparent; color: var(--on-dark);
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 18px; line-height: 1; cursor: pointer;
+}
+.link-tray-pg::after { content: ''; position: absolute; inset: -6px; border-radius: 50%; }
+.link-tray-pg:active { background: rgba(255, 255, 255, 0.14); }
+.link-tray-pg:disabled { opacity: 0.32; cursor: default; }
+.link-tray-page {
+  font-size: 12px; opacity: 0.85; font-variant-numeric: tabular-nums;
+  padding: 0 2px; white-space: nowrap;
+}
+.link-tray-sep { width: 1px; height: 20px; background: rgba(255, 255, 255, 0.18); flex-shrink: 0; }
+.link-tray-count { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* 按行统一带（拍板 2026-10-07；2026-11-13 bug2 色板化）：拖选/入选的等高
    高亮带——容器插在文本层首部，同为绝对定位按 DOM 序绘制，垫在文本项与
@@ -528,17 +557,18 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
 .lnk-handle::after { content: ''; position: absolute; inset: -12px; border-radius: 50%; }
 .lnk-handle:active { transform: translate(-50%, -50%) scale(1.15); }
 
-/* 拖选确认小条（§6.6 修订）：小圆形图标按钮组胶囊——无文字预览（页面高亮
-   即所见）、浅底描边，与深色长条托盘在形状/大小/底色上明显区分。
-   bottom 150px = 托盘(86px + 实测高 53px) + 间隙——压低会遮住托盘计数。
-   色点钮（bug2）：点开上方 5 色小板改当前选区颜色 */
+/* 拖选确认小条：由 link.js 就近动态贴在待确认选区上方/下方（不再固定堆在底部），
+   此处 bottom 仅作几何未就绪时的回退值。浅底毛玻璃胶囊 */
 .link-drag-bar {
-  position: absolute; left: 50%; bottom: 150px; transform: translateX(-50%);
+  position: absolute; left: 50%; bottom: max(74px, calc(env(safe-area-inset-bottom) + 68px));
+  transform: translateX(-50%);
   display: flex; align-items: center; gap: 6px; z-index: 6;
   padding: 5px; border-radius: 999px;
-  background: rgba(255, 255, 255, 0.94);
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(12px) saturate(1.15);
+  -webkit-backdrop-filter: blur(12px) saturate(1.15);
   border: 1px solid rgba(0, 0, 0, 0.12);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
 }
 .link-drag-bar[hidden] { display: none; }
 .link-drag-bar button {
@@ -554,15 +584,17 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
   border: 1px solid rgba(0, 0, 0, 0.18);
 }
 
-/* 色板弹层（bug2）：确认条上方 5 色小板，浅底胶囊同确认条语言。
-   bottom 204px = 确认条(150px + 高约 46px) + 间隙 */
+/* 色板弹层（bug2）：由 link.js 动态紧贴确认条上方/下方，此处 bottom 仅作回退 */
 .link-color-pop {
-  position: absolute; left: 50%; bottom: 204px; transform: translateX(-50%);
+  position: absolute; left: 50%; bottom: max(128px, calc(env(safe-area-inset-bottom) + 122px));
+  transform: translateX(-50%);
   display: flex; gap: 8px; z-index: 7;
   padding: 8px 10px; border-radius: 12px;
-  background: rgba(255, 255, 255, 0.94);
+  background: rgba(255, 255, 255, 0.9);
+  backdrop-filter: blur(12px) saturate(1.15);
+  -webkit-backdrop-filter: blur(12px) saturate(1.15);
   border: 1px solid rgba(0, 0, 0, 0.12);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.26);
 }
 .link-color-pop[hidden] { display: none; }
 .link-color-pop .swatch {
@@ -671,21 +703,26 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
    与章/页信息在次行内联；时间戳文件名只在普通笔记的默认行出现 */
 
 /* ---------- 章节总结提醒小条（chapter-prompt.js） ----------
-   拖选确认小条（.link-drag-bar）同语言：浅底圆钮胶囊、无文字预览——
-   章名即内容。挂 previewOverlay 上（不随正文滚动），bottom 74px =
-   底栏(58) + 间隙；与选词托盘(86px)不同时出现（模式互斥守卫） */
+   贴右下角轻量毛玻璃胶囊，不挡页底中央正文；沉浸态底栏收起时贴屏底右下 */
 .chapter-prompt {
-  position: absolute; left: 50%; transform: translateX(-50%);
-  bottom: 74px;
-  display: flex; align-items: center; gap: 10px; z-index: 6;
-  padding: 5px 6px 5px 14px; border-radius: 999px;
-  background: rgba(255, 255, 255, 0.94);
+  position: absolute; left: auto; right: 16px; transform: none;
+  bottom: calc(58px + env(safe-area-inset-bottom) + 10px);
+  display: flex; align-items: center; gap: 8px; z-index: 6;
+  max-width: min(320px, calc(100vw - 32px));
+  padding: 4px 5px 4px 12px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(12px) saturate(1.15);
+  -webkit-backdrop-filter: blur(12px) saturate(1.15);
   border: 1px solid rgba(0, 0, 0, 0.12);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
-  color: var(--on-light); font-size: 13px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22);
+  color: var(--on-light); font-size: 12.5px;
+  transition: bottom 200ms var(--ease-out-expo), opacity 180ms var(--ease-out-expo);
+}
+body.preview-immersive .chapter-prompt {
+  bottom: max(18px, calc(env(safe-area-inset-bottom) + 12px));
 }
 .chapter-prompt[hidden] { display: none; }
-.chapter-prompt .cp-text { max-width: 42vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chapter-prompt .cp-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chapter-prompt button {
   height: 34px; border-radius: 999px;
   display: flex; align-items: center; justify-content: center; gap: 4px;
@@ -697,26 +734,70 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
 .chapter-prompt button.cp-write { background: var(--action); border-color: var(--action); color: #fff; font-size: 13px; }
 .chapter-prompt button:active { transform: scale(0.94); }
 
-/* 标注工具栏：浮在预览底栏上方居中。纯图标（INK-V2 §5）：视觉圆钮 34px，
-   ::after 外扩 5px 把命中区补到 44px（工具簇触发器同法）；九个入口与 ID
-   不变。半透明深底不依赖主题变量，深浅色主题下都可读 */
+/* 标注工具栏：创作模式收起底栏后下移贴底，支持一键收折成右下角小圆钮，
+   且落笔/擦除/双指缩放期间自动淡隐（.ink-faded）不遮挡页底书写 */
 .ink-toolbar {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
-  bottom: 74px; /* preview-foot(58px) + 间隙 */
-  z-index: 4; /* 高于页面按钮(3)、低于错误浮层(5)与目录/笔记面板(6)：标注模式
-     下暂开面板时工具栏不得浮在面板上遮挡 */
+  bottom: max(14px, calc(env(safe-area-inset-bottom) + 8px));
+  z-index: 4; /* 高于页面按钮(3)、低于错误浮层(5)与目录/笔记面板(6) */
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   padding: 3px 6px;
   background: var(--overlay-dark);
   border: 1px solid var(--overlay-dark-line);
   border-radius: 16px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+  transition: opacity 150ms var(--ease-out-expo);
 }
 .ink-toolbar[hidden] { display: none; }
+/* 收折后的右下角轻量圆钮（#btnInkFab）：含当前工具图标 + 颜色小点 */
+.ink-fab {
+  position: absolute;
+  right: 16px;
+  bottom: max(14px, calc(env(safe-area-inset-bottom) + 8px));
+  z-index: 4;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--overlay-dark);
+  border: 1px solid var(--overlay-dark-line);
+  color: var(--on-dark);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: opacity 150ms var(--ease-out-expo), transform 100ms var(--ease-out-expo);
+}
+.ink-fab::after { content: ''; position: absolute; inset: -4px; border-radius: 50%; }
+.ink-fab:active { transform: scale(0.92); }
+.ink-fab[hidden] { display: none; }
+.ink-fab-ico svg { display: block; pointer-events: none; }
+.ink-fab-dot {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.9);
+  background: var(--ink-red);
+  pointer-events: none;
+}
+.ink-toolbar.ink-faded,
+.ink-fab.ink-faded {
+  opacity: 0.14;
+  pointer-events: none;
+}
 .ink-btn {
   position: relative;
   width: 34px;
@@ -1274,68 +1355,56 @@ body.ink-active #previewOverlay::after {
   .lnk-handle:active { transform: translate(-50%, -50%); }
 }
 
-/* ---------- 沉浸式阅读（immersive.js，2026-11-07 拍板：3s 自动沉浸/
-   中心区点按切换/栏收起正文扩展/贴底 2px 进度线） ----------
-   栏收起而非仅淡出（2026-11-08 用户实测反馈：淡出后上下留空带、读本
-   不覆盖原栏区域很怪）：height→0 让 flex 正文区扩展满屏，immersive.js
-   在收起动画结束后派发 resize 触发 fit 重算，「适应」模式的整页随之
-   长大填满。border 归零防撑高。
-   2026-11-22 动画柔化（用户实测反馈「生硬」）：height/opacity 从 200ms
-   同步改**错峰编排**（transition 取目标态的声明——进沉浸看沉浸态规则、
-   出沉浸看常态规则）：进 = 内容先隐（160ms expo-in）、栏后收（300ms
-   expo-in）；出 = 栏先长（300ms expo-out）、内容延迟 60ms 淡入。常态加
-   overflow:hidden——旧版只在沉浸态有，退出瞬间高度还在 0→50 过渡中、
-   整排按钮已按 50px 排布爆出栏外浮在正文上（进出不对称的跳动源） */
-.preview-head,
+/* ---------- 沉浸式阅读与覆盖式毛玻璃顶/底栏 ----------
+   顶栏/底栏改为 position:absolute 半透明毛玻璃覆盖浮层（z-index 5）：
+   #previewBody 始终占满整屏，进出沉浸只滑出/淡出栏本身，正文尺寸与位置
+   零跳动、零重渲染。创作模式（标注/摘录）自动收起底栏，把底部空间让给
+   贴底停靠的标注工具栏或摘录托盘 */
+.preview-head {
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  z-index: 5;
+  background: var(--bar-glass);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  overflow: visible;
+  transition: transform 220ms var(--ease-out-expo), opacity 180ms var(--ease-out-expo);
+}
 .preview-foot {
+  position: absolute;
+  bottom: 0; left: 0; right: 0;
+  z-index: 5;
+  background: var(--bar-glass);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
   overflow: hidden;
-  /* 出沉浸（进场）：栏先长、内容后显 */
-  transition: opacity 200ms var(--ease-out-expo) 60ms,
-              height 300ms var(--ease-out-expo);
+  transition: transform 220ms var(--ease-out-expo), opacity 180ms var(--ease-out-expo);
 }
-/* 工具簇菜单豁免裁切（审查 2026-11-22 坐实）：.tools-menu 是水平胶囊
-   （高≈60px）挂在 head 内、translateY(-40%) 向下让——head 高 54px 本就
-   装不下、底缘+阴影靠常态 overflow:visible 活着。tools-open 时放开：
-   工具簇展开必然在非沉浸态（沉浸中栏 pointer-events:none 点不到触发器），
-   栏静止满高、无高度动画，visible 无爆出。残留边界：退出沉浸的 300ms
-   高度动画内极速点开工具簇会短暂爆出——后果与旧版常态等同，可接受 */
-body.tools-open .preview-head { overflow: visible; }
-body.preview-immersive .preview-head,
-body.preview-immersive .preview-foot {
-  height: 0;
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .preview-head,
+  .preview-foot { background: var(--panel); }
+}
+body.preview-immersive .preview-head {
+  transform: translateY(-100%);
   opacity: 0;
-  overflow: hidden;
-  border-width: 0;
   pointer-events: none;
-  /* 进沉浸（收场）：内容先隐、栏后收 */
-  transition: opacity 160ms var(--ease-in-expo),
-              height 300ms var(--ease-in-expo);
+  transition: transform 180ms var(--ease-in-expo), opacity 140ms var(--ease-in-expo);
 }
-/* 沉浸时正文区内距收到 0：页面满幅（竖屏 700→736 宽，availBox 动态读
-   padding 联动重算），翻页空白余量减到几何下限；页面竖向**居中**——
-   竖屏看「比视口更方」的 PDF 时 fit-width 必有高度余量（页面比例 >
-   视口比例），堆在底部像「没铺满」（用户实测反馈），对称分布才是
-   阅读器的常规排布。常态保持顶对齐：翻页时页顶位置稳定 */
-#previewBody { transition: padding 300ms var(--ease-out-expo); }
-body.preview-immersive #previewBody { padding: 0; transition: padding 300ms var(--ease-in-expo); }
-/* 居中必须用 margin-block:auto（auto margin 只在有剩余空间时分配）而非
-   align-self:center——flex 的 center 对**高于容器**的子元素会把起点侧
-   溢出排到滚动起点之外、永远滚不到（横屏 fit-width 页高 ~1400 > 视口
-   ~708，顶部 ~346px 内容被吞 = 用户实测「靠上内容空白」）。auto margin
-   在溢出时归零回落顶对齐：竖屏装得下→居中，横屏装不下→可滚全页 */
-body.preview-immersive #previewBody > * { align-self: auto; margin-block: auto; }
-
-/* 画布尺寸平滑（2026-11-22 动画柔化；同日审查修订）：沉浸切换是
-   「栏动画 300ms → resize 派发 → preview.js fit 重算**瞬设** canvas style
-   尺寸」两段动作，后半段的瞬跳是生硬感主源。immersive.js 在切换窗口挂
-   body.imm-resize（900ms 后摘），窗口内三层画布（pdf/已提交墨迹/当前笔）
-   的 style 尺寸变化由 CSS 过渡吃掉——一次切换一段连续动作。
-   **窗口语义如实记**（审查坐实与注释宣称不符）：900ms 内发生的任何画布
-   尺寸变化（沉浸切换后立刻按 ＋/− 缩放、转屏、翻到异尺寸页）同样被过渡
-   ——位图已变而显示尺寸滞后，出现一瞬模糊；窗口外（常态缩放/转屏）保持
-   瞬切。影响限于切换后 900ms 内的手速场景，无功能损害，接受 */
-body.imm-resize #previewBody canvas {
-  transition: width 300ms var(--ease-out-expo), height 300ms var(--ease-out-expo);
+body.preview-immersive .preview-foot,
+body.ink-active .preview-foot,
+body.link-selecting .preview-foot {
+  transform: translateY(100%);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 180ms var(--ease-in-expo), opacity 140ms var(--ease-in-expo);
+}
+/* 全屏阅读区固定极小内距，安全居中（装得下居中，高于视口回落顶对齐），
+   进出沉浸时内距与尺寸不变，彻底消除页面缩放跳动 */
+#previewBody { padding: 8px 12px; }
+#previewBody > #previewCanvas { align-self: auto; margin-block: auto; }
+.toc-panel {
+  top: calc(58px + env(safe-area-inset-top));
+  bottom: calc(64px + env(safe-area-inset-bottom));
 }
 
 /* 进度线：贴底 2px，仅沉浸时可见（常态完全隐身）；翻页短暂增亮（.lit） */
@@ -1350,12 +1419,11 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
 @media (prefers-reduced-motion: reduce) {
   .preview-head,
   .preview-foot,
-  #previewBody,
-  body.imm-resize #previewBody canvas,
+  .ink-toolbar,
+  .ink-fab,
+  .chapter-prompt,
   .imm-progress { transition: none; }
 }
-/* reduced-motion 下收起是瞬切：resize 联动无需等待（immersive.js 统一
-   300ms 后派发，晚到的重算无副作用） */
 
 /* ---------- 翻页表盘（dial.js，0.10.0） ----------
    点底栏页码区（.preview-total）唤出的半圆仪表浮层，半埋于底栏上缘
@@ -1439,10 +1507,17 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
 #pageDial.on {
   opacity: 1;
   /* 根容器不接管命中：264×132 的透明框四角原本是「点了没反应」的死区。
-     只有 SVG 里的半圆命中垫片（pointer-events:all）接收手势；玻璃外
-     空角落到 overlay，由外部点击分支收起 */
+     仅展开态由半圆命中垫片（.dial-pad）接收手势；收起态连同全部子元素
+     强制 pointer-events:none，绝不在 z-index:7 形成隐身拦截层 */
   pointer-events: none;
   transform: translateX(-50%) translateY(0) scale(1);
+}
+#pageDial:not(.on),
+#pageDial:not(.on) * {
+  pointer-events: none !important;
+}
+#pageDial.on .dial-pad {
+  pointer-events: all;
 }
 /* 玻璃盘面：半径 84 的半圆（168×84），底边与容器底边重合。面板色半透明
    + backdrop blur 让正文仍可读；--dial-rim 勾形、顶部内高光造玻璃厚度。

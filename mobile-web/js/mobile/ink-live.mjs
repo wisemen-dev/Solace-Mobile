@@ -109,6 +109,28 @@ export function sampleMinDist (cssPerUnit) {
   return cssPerUnit > 0 ? SAMPLE_MIN_CSS_PX / cssPerUnit : 1
 }
 
+/* ---- 缩放折算（落笔粗细与橡皮半径） ---- */
+
+// 缩放折算下限：25% 极小倍率下不把笔宽放大 4 倍失控；>=0.5x 时严格按屏幕等宽折算
+export const WIDTH_SCALE_MIN = 0.5
+
+// 落笔粗细换算（页面单位）：
+// - 钢笔（pen）：按当前缩放 cssPerUnit (= cssW / baseW) 折算，使落笔时屏幕上的
+//   视觉粗细恒等于所选档位（放大 300% 写小字批注精细不臃肿，缩回 100% 随文字等比变细）
+// - 荧光笔（hl）：保持页面单位（文字放大 3 倍时荧光笔需等比覆盖整行高度）
+export function strokeWidthForScale (tool, baseWidth, cssPerUnit) {
+  if (tool !== 'pen' || !(cssPerUnit > 0)) return baseWidth
+  const s = Math.max(WIDTH_SCALE_MIN, cssPerUnit)
+  return Math.round((baseWidth / s) * 1000) / 1000
+}
+
+// 橡皮有效半径换算（页面单位）：放大精擦时屏幕光圈与擦除范围保持稳定，不随放大膨胀
+export function eraserRadiusForScale (baseR, cssPerUnit) {
+  if (!(cssPerUnit > 0)) return baseR
+  const s = Math.max(WIDTH_SCALE_MIN, cssPerUnit)
+  return Math.round((baseR / s) * 1000) / 1000
+}
+
 /* ---- 活动画布盒子（设备像素，原点 = 页面左上角） ---- */
 
 // 采样包围盒外扩 pad 后对齐到整像素。bb = { x0, y0, x1, y1 }

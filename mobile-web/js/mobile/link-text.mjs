@@ -166,3 +166,39 @@ export function findRangeByText (text, target, hintRaw = null) {
   }
   return { start: back[pick], end: back[pick + t.length] }
 }
+
+// 就近浮条定位（确认小条贴选区 / 色板贴确认小条）：
+// anchor = { left, top, right, bottom }（相对 overlay 的坐标）
+// size = { w, h }（浮条宽高）
+// bounds = { w, h, topSafe, bottomSafe, margin }
+// opts = { gapAbove, gapBelow }（下方通常留足圆手柄高度）
+// 优先贴在锚点上方，上方空间不够切到下方，都放不下时回退到贴近底部安全区上缘；
+// 水平方向按锚点中点居中并钳在左右边距内，绝不探出视口
+export function placePopoverRect (anchor, size, bounds, opts = {}) {
+  const margin = opts.margin ?? bounds.margin ?? 12
+  const topSafe = bounds.topSafe ?? 60
+  const bottomSafe = bounds.bottomSafe ?? 72
+  const gapAbove = opts.gapAbove ?? 12
+  const gapBelow = opts.gapBelow ?? 20
+  const maxLeft = Math.max(margin, bounds.w - size.w - margin)
+  const cx = (anchor.left + anchor.right) / 2
+  const left = Math.max(margin, Math.min(maxLeft, cx - size.w / 2))
+
+  const above = anchor.top - size.h - gapAbove
+  const below = anchor.bottom + gapBelow
+  const maxTop = Math.max(topSafe, bounds.h - bottomSafe - size.h)
+
+  let top
+  let side
+  if (above >= topSafe && above <= maxTop) {
+    top = above
+    side = 'above'
+  } else if (below >= topSafe && below <= maxTop) {
+    top = below
+    side = 'below'
+  } else {
+    top = maxTop
+    side = 'fallback'
+  }
+  return { left: Math.round(left), top: Math.round(top), side }
+}

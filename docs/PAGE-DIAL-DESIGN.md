@@ -121,9 +121,11 @@
 
 三态会话：`idle`（纯点按=单跳）→ `drag`（位移 ≥10px 取消长按 = 快速跨域）→
 `refine`（380ms 停留 = 展开精调层）。svg 上 `setPointerCapture` 保拖动出界不断链。
-**半圆透明命中垫片**（r=121 wedge，`pointer-events: all`）：SVG 形状间空白区的
-触摸由 svg 统一接住——真机坐实无垫片时手势在空白区失联（不做全矩形：下缘会抢
-底栏触摸）。
+**半圆透明命中垫片**（r=121 wedge，`.dial-pad`，仅 `#pageDial.on .dial-pad`
+开启 `pointer-events: all`，收起态连同所有子元素一律 `pointer-events: none`）：
+SVG 形状间空白区的触摸由 svg 统一接住——真机坐实无垫片时手势在空白区失联，
+且若直接写死行内 `pointer-events="all"` 会覆盖父级收起态的 `none` 在 z7 隐身
+拦截下方托盘/工具栏点击（不做全矩形：下缘会抢底栏触摸）。
 
 - **指针映射（0.11.0，`degAtPoint` 纯函数带单测）**：平底以下按左右半平面
   吸附端点（左下=180°/首页，右下=0°/末页）；平底中央（|dx|<18）与针轴中心
