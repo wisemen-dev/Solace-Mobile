@@ -69,7 +69,8 @@ const SETTINGS_NUMBERS = { dormantDays: 1, indexPageLimit: 1 }
 const SETTINGS_ENUMS = {
   coverSize: ['small', 'medium', 'large'],
   theme: ['auto', 'ink', 'paper', 'dusk'],
-  viewMode: ['grid', 'spine', 'shelf']
+  viewMode: ['grid', 'spine', 'shelf'],
+  dialSound: ['mechanical', 'classic', 'paper']
 }
 
 // 把白名单内的 patch 键归一写入 settings（就地修改）。调用方负责 settings

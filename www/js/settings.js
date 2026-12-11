@@ -16,6 +16,7 @@ const $ = (sel) => document.querySelector(sel)
 const THEMES = ['auto', 'ink', 'paper', 'dusk']
 const VIEWS = ['grid', 'spine', 'shelf']
 const COVER_SIZES = ['small', 'medium', 'large']
+const DIAL_SOUNDS = ['mechanical', 'classic', 'paper']
 const DORMANT_CHOICES = [15, 30, 60, 90]
 const INDEX_LIMITS = [300, 800, 1500, 3000, 5000]
 
@@ -43,9 +44,10 @@ async function fillPanel () {
   $('#setOpening').checked = s.openingAnimation !== false
   $('#setConfetti').checked = s.confetti !== false
   $('#setResume').checked = s.resumeReading !== false
-  // setDialTick 平板专有 DOM（翻页表盘刻度音效），桌面无此元素可选链跳过；
-  // 默认关（=== true 才开），与平板端 dial.js 的读取口径一致
+  // setDialTick / setDialSound 平板专有 DOM（翻页表盘刻度音效与风格），桌面无此元素可选链跳过；
+  // 音效默认关（=== true 才开），风格默认 'mechanical'，与平板端 dial.js 口径一致
   $('#setDialTick') && ($('#setDialTick').checked = s.dialTick === true)
+  $('#setDialSound') && ($('#setDialSound').value = DIAL_SOUNDS.includes(s.dialSound) ? s.dialSound : 'mechanical')
   $('#setDormant').value = String(DORMANT_CHOICES.includes(s.dormantDays) ? s.dormantDays : 30)
   $('#setIndexLimit').value = String(INDEX_LIMITS.includes(s.indexPageLimit) ? s.indexPageLimit : 1500)
   $('#setPdfReader').value = s.pdfReaderPath || ''
@@ -121,6 +123,7 @@ $('#setOpening').addEventListener('change', (e) => save({ openingAnimation: e.ta
 $('#setConfetti').addEventListener('change', (e) => save({ confetti: e.target.checked }))
 $('#setResume').addEventListener('change', (e) => save({ resumeReading: e.target.checked }))
 $('#setDialTick')?.addEventListener('change', (e) => save({ dialTick: e.target.checked }))
+$('#setDialSound')?.addEventListener('change', (e) => save({ dialSound: e.target.value }))
 $('#setDormant').addEventListener('change', (e) => save({ dormantDays: Number(e.target.value) }))
 $('#setIndexLimit').addEventListener('change', (e) => save({ indexPageLimit: Number(e.target.value) }))
 

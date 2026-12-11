@@ -667,6 +667,12 @@ test('updateSettings 白名单收敛：非法枚举拒绝、数值下界卡住',
   const s2 = await lib.updateSettings({ watchTreeUri: 'content://tree/xyz', watchFolderName: 'olib', externalToolPackage: 'com.open_library.app' })
   assert.equal(s2.watchTreeUri, 'content://tree/xyz')
   assert.equal(s2.externalToolPackage, 'com.open_library.app')
+  // 翻页表盘音效风格（枚举白名单：mechanical / classic / paper）
+  const s3 = await lib.updateSettings({ dialTick: true, dialSound: 'paper' })
+  assert.equal(s3.dialTick, true)
+  assert.equal(s3.dialSound, 'paper')
+  const s4 = await lib.updateSettings({ dialSound: 'laser' })
+  assert.equal(s4.dialSound, 'paper', '非法 dialSound 枚举被拒，保留原值')
 })
 
 /* ---- 笔记 ---- */

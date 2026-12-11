@@ -30,7 +30,7 @@ function working () {
   if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return true
   return !!(window.inkActive || window.linkSelecting ||
     body.classList.contains('tools-open') ||
-    body.classList.contains('dial-open') ||
+    (body.classList.contains('dial-open') && !body.classList.contains('dial-quick')) ||
     document.querySelector('dialog[open]') ||
     (document.getElementById('tocPanel') && !document.getElementById('tocPanel').hidden) ||
     (document.getElementById('notesPanel') && !document.getElementById('notesPanel').hidden))

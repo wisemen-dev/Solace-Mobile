@@ -1164,7 +1164,8 @@
       var SETTINGS_ENUMS = {
         coverSize: ["small", "medium", "large"],
         theme: ["auto", "ink", "paper", "dusk"],
-        viewMode: ["grid", "spine", "shelf"]
+        viewMode: ["grid", "spine", "shelf"],
+        dialSound: ["mechanical", "classic", "paper"]
       };
       function applySettingsPatch(settings, patch) {
         let changed = false;

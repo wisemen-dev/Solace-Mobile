@@ -197,8 +197,19 @@ patch('index.html', [
           <input id="setResume" type="checkbox" />
         </div>
         <div class="settings-row">
-          <div class="settings-label">翻页表盘刻度音效<span class="hint">预览中点底栏「/ N 页」唤出翻页表盘；开启后拖动指针跨刻度时有轻微咔哒声</span></div>
+          <div class="settings-label">翻页表盘刻度音效<span class="hint">右缘划出或点底栏「/ N 页」唤出翻页表盘；开启后跨刻度有音效反馈</span></div>
           <input id="setDialTick" type="checkbox" />
+        </div>
+        <div class="settings-row" id="rowDialSound">
+          <div class="settings-label">翻页音效风格<span class="hint">选择喜欢的翻页声音，切换后自动试听</span></div>
+          <div class="dial-sound-ctrl">
+            <select id="setDialSound" class="settings-select">
+              <option value="mechanical">机械表冠</option>
+              <option value="classic">电子滴答</option>
+              <option value="paper">轻柔翻纸</option>
+            </select>
+            <button id="btnDialSoundPreview" class="btn-ghost" type="button" title="试听当前翻页音效">试听</button>
+          </div>
         </div>`]
 ])
 

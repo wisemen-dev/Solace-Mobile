@@ -1425,156 +1425,263 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
   .imm-progress { transition: none; }
 }
 
-/* ---------- 翻页表盘（dial.js，0.10.0） ----------
-   点底栏页码区（.preview-total）唤出的半圆仪表浮层，半埋于底栏上缘
-   （沉浸态底栏收起时贴屏底）。尺寸按平板面积小型化：盘面半径 84、
-   第二层级展开总高 ~120px。浮现/收起 200/160ms；指针摆动是功能性
-   指示（rAF 指数逼近，dial.js 内 reduce 检测直切）。 */
+/* ---------- 侧边翻页表冠滚轮（dial.js） ----------
+   贴屏幕右缘的极窄圆柱机械刻度脊（宽 38px），不压正文中央；左侧伴随轻盈
+   读数/章名/档位毛玻璃胶囊；右缘微光把手支持沉浸态一划直呼；收起后按需在
+   右下角留迷你出发页回跳胶囊。收起态子树一律 pointer-events:none 防穿透 */
 :root {
-  /* 翻页表盘：半透明玻璃仪表（0.10.3）。盘面不再铺实心色块——主题面板色
-     半透明 + backdrop blur，正文透出；墨色随主题极性翻转（深色主题浅墨/
-     素笺深墨），与阅读器同一套色，不再用固定黑面。 */
-  --dial-glass: color-mix(in srgb, var(--panel) 62%, transparent);
-  --dial-glass-strong: color-mix(in srgb, var(--panel) 74%, transparent);
-  --dial-rim: color-mix(in srgb, var(--muted) 58%, transparent);
+  --dial-glass: color-mix(in srgb, var(--panel) 72%, transparent);
+  --dial-glass-strong: color-mix(in srgb, var(--panel) 84%, transparent);
+  --dial-rim: color-mix(in srgb, var(--muted) 48%, transparent);
   --dial-mark-strong: var(--text);
   --dial-mark-soft: color-mix(in srgb, var(--text) 42%, transparent);
   --dial-hot: var(--accent);
-  /* 精调细弧/梳齿/当前页标签悬在 PDF 纸面上（不在玻璃盘内），墨色不能
-     跟主题极性走：玄墨/灯下的浅墨压白页几乎不可见。固定纸面深墨 */
-  --dial-refine-ink: var(--on-light);
-  /* 精调细尺在首/末段会压到深色底栏：浅色 halo 让深墨仍可辨；
-     白页上 halo 与纸面同色、几乎不可见 */
-  --dial-refine-halo: var(--on-dark);
-  --dial-shadow: rgba(0, 0, 0, .18);
-  /* 表毂（0.12.1）：比玻璃盘更实的面板色，页码压在上面始终清晰 */
-  --dial-hub: color-mix(in srgb, var(--panel) 88%, transparent);
+  --dial-shadow: rgba(0, 0, 0, .24);
 }
 [data-theme='paper'] {
-  /* 素笺是浅底：玻璃更透；点亮色用朱印压深一档，毛玻璃上更实 */
-  --dial-glass: color-mix(in srgb, var(--panel) 50%, transparent);
-  --dial-glass-strong: color-mix(in srgb, var(--panel) 62%, transparent);
+  --dial-glass: color-mix(in srgb, var(--panel) 76%, transparent);
+  --dial-glass-strong: color-mix(in srgb, var(--panel) 88%, transparent);
   --dial-hot: color-mix(in srgb, var(--accent) 90%, #000);
-  --dial-refine-ink: var(--text); /* 素笺用主题深褐，贴近纸面 */
-  --dial-refine-halo: var(--img-bg); /* 纸色 halo，白页上不可见 */
-  --dial-shadow: rgba(54, 40, 31, .14);
+  --dial-shadow: rgba(54, 40, 31, .16);
 }
-/* 旧 WebView（Chrome<111，无 color-mix）静态回落：按各主题的 panel/text/
-   muted 值给近似半透明色。支持 color-mix 的 WebView 不进本块，沿用上面
-   的动态混色（自定义属性不做语法校验，静态值必须在 @supports 里覆盖，
-   不能与 color-mix 声明并列靠先后顺序） */
 @supports not (color: color-mix(in srgb, red 50%, transparent)) {
   :root {
-    --dial-glass: rgba(11, 18, 30, .62);
-    --dial-glass-strong: rgba(11, 18, 30, .74);
-    --dial-rim: rgba(146, 156, 170, .58);
+    --dial-glass: rgba(11, 18, 30, .74);
+    --dial-glass-strong: rgba(11, 18, 30, .86);
+    --dial-rim: rgba(146, 156, 170, .48);
     --dial-mark-soft: rgba(228, 234, 241, .42);
-    --dial-hub: rgba(11, 18, 30, .88);
   }
   [data-theme='paper'] {
-    --dial-glass: rgba(229, 224, 213, .5);
-    --dial-glass-strong: rgba(229, 224, 213, .62);
-    --dial-rim: rgba(104, 87, 73, .58);
+    --dial-glass: rgba(229, 224, 213, .78);
+    --dial-glass-strong: rgba(229, 224, 213, .9);
+    --dial-rim: rgba(104, 87, 73, .48);
     --dial-mark-soft: rgba(54, 40, 31, .42);
-    --dial-hot: #882123; /* accent #972527 90% 混 10% 黑 */
-    --dial-hub: rgba(229, 224, 213, .88);
+    --dial-hot: #882123;
   }
   [data-theme='dusk'] {
-    --dial-glass: rgba(42, 27, 17, .62);
-    --dial-glass-strong: rgba(42, 27, 17, .74);
-    --dial-rim: rgba(177, 162, 145, .58);
+    --dial-glass: rgba(42, 27, 17, .74);
+    --dial-glass-strong: rgba(42, 27, 17, .86);
+    --dial-rim: rgba(177, 162, 145, .48);
     --dial-mark-soft: rgba(242, 234, 222, .42);
-    --dial-hub: rgba(42, 27, 17, .88);
   }
 }
+
+/* 滚轮浮层根容器：贴右缘居中，展开时仅滚轮本体与内嵌回跳钮可命中 */
 #pageDial {
   position: absolute;
-  left: 50%; bottom: 36px;             /* 0.10.2：贴屏底（bottom:0）会误触系统
-                                          手势指示条——上移一个手势区高度，盘的
-                                          平底仍没入底栏（46px）上缘，半埋观感
-                                          不变；沉浸态同样受益 */
-  transform: translateX(-50%) translateY(6%) scale(.96);
-  transform-origin: 50% 100%;
-  width: 264px; height: 132px; /* dial.js 垫片/几何以 264×132 为约定（中心 132,132）——改尺寸须同步 */
-  z-index: 7;                          /* 与目录面板同级：浮层互斥由让位链管 */
-  opacity: 0; pointer-events: none;
-  /* 点击表盘不出现 WebView 默认半透明蓝方块（全局 tap-highlight 收口名单
-     只覆盖按钮/列表项，div/svg 容器漏网——真机点击圆盘坐实）；数字禁选中 */
+  right: 0; top: 50%;
+  transform: translateY(-50%) translateX(26px);
+  display: flex; align-items: center; gap: 8px;
+  z-index: 7;
+  opacity: 0;
+  pointer-events: none;
   -webkit-tap-highlight-color: transparent;
   -webkit-user-select: none; user-select: none;
-  transition: opacity 200ms var(--ease-out-expo), transform 200ms var(--ease-out-expo);
+  transition: opacity 180ms var(--ease-out-expo), transform 220ms var(--ease-out-expo);
 }
 #pageDial.on {
   opacity: 1;
-  /* 根容器不接管命中：264×132 的透明框四角原本是「点了没反应」的死区。
-     仅展开态由半圆命中垫片（.dial-pad）接收手势；收起态连同全部子元素
-     强制 pointer-events:none，绝不在 z-index:7 形成隐身拦截层 */
-  pointer-events: none;
-  transform: translateX(-50%) translateY(0) scale(1);
+  transform: translateY(-50%) translateX(0);
 }
+/* 铁律：收起态全子树彻底穿透，绝不在 z-index:7 形成隐身拦截层 */
 #pageDial:not(.on),
 #pageDial:not(.on) * {
   pointer-events: none !important;
 }
-#pageDial.on .dial-pad {
-  pointer-events: all;
-}
-/* 玻璃盘面：半径 84 的半圆（168×84），底边与容器底边重合。面板色半透明
-   + backdrop blur 让正文仍可读；--dial-rim 勾形、顶部内高光造玻璃厚度。
-   pointer-events:none 保证手势仍落在 SVG 垫片上。 */
-#pageDial .dial-glass {
-  position: absolute; left: 50%; bottom: 0;
-  width: 168px; height: 84px; transform: translateX(-50%);
-  border-radius: 84px 84px 0 0;
+
+/* 圆柱玻璃表冠滚轮槽（38×268，贴紧屏幕最右缘） */
+#pageDial .dial-crown {
+  position: relative;
+  width: 38px; height: 268px;
+  border-radius: 20px 0 0 20px;
   background:
-    linear-gradient(180deg, var(--dial-glass-strong), var(--dial-glass)); /* 无 color-mix 回落 */
-  background:
-    radial-gradient(120% 96% at 50% 100%, transparent 42%,
-      color-mix(in srgb, var(--accent) 7%, transparent) 100%),
-    linear-gradient(180deg, var(--dial-glass-strong), var(--dial-glass));
+    linear-gradient(180deg,
+      var(--dial-glass-strong) 0%,
+      var(--dial-glass) 22%,
+      var(--dial-glass) 78%,
+      var(--dial-glass-strong) 100%);
   border: 1px solid var(--dial-rim);
-  border-bottom: none;
+  border-right: none;
   box-shadow:
-    0 10px 30px var(--dial-shadow); /* 无 color-mix 回落 */
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--text) 14%, transparent),
-    inset 0 10px 24px color-mix(in srgb, var(--text) 5%, transparent),
-    0 10px 30px var(--dial-shadow);
+    inset 1px 0 0 color-mix(in srgb, var(--text) 14%, transparent),
+    inset 0 18px 20px -14px rgba(0, 0, 0, .28),
+    inset 0 -18px 20px -14px rgba(0, 0, 0, .28),
+    -6px 6px 24px var(--dial-shadow);
+  backdrop-filter: blur(16px) saturate(1.18);
+  -webkit-backdrop-filter: blur(16px) saturate(1.18);
+  touch-action: none;
+  cursor: ns-resize;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+#pageDial.on .dial-crown { pointer-events: all; }
+#pageDial .dial-svg { display: block; width: 100%; height: 100%; pointer-events: none; }
+
+/* 左侧伴随读数胶囊：极轻毛玻璃，展示当前页/总页、档位、章名、进度与内嵌回跳 */
+#pageDial .dial-hud {
+  display: flex; flex-direction: column; gap: 4px;
+  min-width: 104px; max-width: 152px;
+  padding: 7px 10px;
+  border-radius: 13px;
+  background: var(--dial-glass);
+  border: 1px solid var(--dial-rim);
+  box-shadow: 0 8px 22px var(--dial-shadow);
   backdrop-filter: blur(16px) saturate(1.18);
   -webkit-backdrop-filter: blur(16px) saturate(1.18);
   pointer-events: none;
-  z-index: 0;
 }
-#pageDial svg {
-  position: absolute; inset: 0; width: 100%; height: 100%;
-  overflow: visible; cursor: pointer; touch-action: none; z-index: 1;
+#pageDial .dial-hud-top {
+  display: flex; align-items: baseline; gap: 5px;
+  font-variant-numeric: tabular-nums;
 }
-#pageDial .dial-center-num {
-  position: absolute; left: 50%; bottom: 2px; transform: translateX(-50%);
-  text-align: center; pointer-events: none; font-variant-numeric: tabular-nums;
-  line-height: 1.05; z-index: 2;
-}
-/* 0.10.2：18px 霞鹜文楷细体（与书名/标题同族）；颜色随主题墨色。
-   0.12.1：页码坐进表毂（dial.js HUB_R=27），指针不再穿过数字，光晕减到
-   一层；四位页码缩到 16px 保证整体落在半圆内 */
-#pageDial .dial-center-num .big {
-  font-size: 18px; font-weight: 400; font-family: var(--font-display);
+#pageDial .dial-hud-page {
+  font-family: var(--font-display);
+  font-size: 20px; font-weight: 500; line-height: 1.05;
   color: var(--dial-mark-strong);
-  text-shadow: 0 0 2px rgba(0, 0, 0, .2); /* 无 color-mix 回落 */
-  text-shadow: 0 0 2px color-mix(in srgb, var(--panel) 70%, transparent);
 }
-#pageDial .dial-center-num .big.long { font-size: 16px; }
-/* backdrop-filter 不可用时退回更实的半透明底（仍不是实心） */
+#pageDial .dial-hud-total {
+  font-size: 12px; color: var(--muted);
+}
+#pageDial .dial-hud-gear {
+  margin-left: auto;
+  padding: 1px 6px; border-radius: 999px;
+  font-size: 10.5px; line-height: 1.45;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  white-space: nowrap;
+  transition: background 120ms, color 120ms;
+}
+#pageDial .dial-hud-gear[data-level='1'] {
+  color: var(--dial-hot);
+  background: color-mix(in srgb, var(--dial-hot) 16%, transparent);
+}
+#pageDial .dial-hud-gear[data-level='2'] {
+  color: #fff;
+  background: var(--dial-hot);
+}
+#pageDial .dial-hud-chap {
+  font-size: 11.5px; line-height: 1.35;
+  color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  transition: color 180ms;
+}
+#pageDial .dial-hud-chap.flash { color: var(--dial-hot); }
+#pageDial .dial-hud-prog {
+  height: 2px; border-radius: 2px; overflow: hidden;
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+}
+#pageDial .dial-hud-prog i {
+  display: block; height: 100%; width: 0;
+  background: var(--dial-hot);
+  border-radius: 2px;
+}
+#pageDial .dial-hud-back {
+  margin-top: 2px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--dial-hot) 40%, transparent);
+  background: color-mix(in srgb, var(--dial-hot) 12%, transparent);
+  color: var(--dial-hot);
+  font-size: 11.5px; line-height: 1.2; text-align: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+#pageDial.on .dial-hud-back { pointer-events: auto; }
+#pageDial .dial-hud-back:active { transform: scale(0.96); }
+
+/* 右缘微光直呼把手（#dialEdge）：沉浸态一划即呼出滚轮并连续翻页，
+   视觉极克制（3×44 淡光条），标注/摘录/表盘展开态自动隐藏 */
+.dial-edge {
+  position: absolute;
+  right: 0; top: 50%; transform: translateY(-50%);
+  width: 24px; height: 152px;
+  display: flex; align-items: center; justify-content: flex-end;
+  padding-right: 4px;
+  z-index: 4;
+  touch-action: none;
+  cursor: ns-resize;
+  -webkit-tap-highlight-color: transparent;
+  transition: opacity 180ms var(--ease-out-expo);
+}
+.dial-edge[hidden] { display: none; }
+.dial-edge-pill {
+  display: block;
+  width: 3.5px; height: 44px;
+  border-radius: 999px;
+  background: var(--dial-mark-strong);
+  box-shadow: 0 0 4px var(--dial-shadow);
+  opacity: 0.24;
+  transition: opacity 150ms, width 150ms, height 150ms, background 150ms;
+}
+.dial-edge.active .dial-edge-pill {
+  width: 4.5px; height: 58px;
+  background: var(--dial-hot);
+  opacity: 0.85;
+}
+body.dial-open .dial-edge,
+body.ink-active .dial-edge,
+body.link-selecting .dial-edge {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 收起后的出发页一键回跳迷你胶囊（#dialReturn）：右下角轻量毛玻璃，不挡正文 */
+.dial-return {
+  position: absolute;
+  right: 16px;
+  bottom: calc(58px + env(safe-area-inset-bottom) + 10px);
+  z-index: 6;
+  display: flex; align-items: center; gap: 2px;
+  padding: 3px 4px 3px 10px;
+  border-radius: 999px;
+  background: var(--dial-glass-strong);
+  border: 1px solid var(--dial-rim);
+  box-shadow: 0 6px 20px var(--dial-shadow);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  transition: bottom 200ms var(--ease-out-expo), opacity 180ms var(--ease-out-expo);
+}
+body.preview-immersive .dial-return {
+  bottom: max(18px, calc(env(safe-area-inset-bottom) + 12px));
+}
+.dial-return[hidden] { display: none; }
+.dial-return-go {
+  border: none; background: transparent;
+  color: var(--dial-hot); font-size: 12.5px; font-weight: 500;
+  padding: 4px 4px; cursor: pointer; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.dial-return-go:active { opacity: 0.7; }
+.dial-return-x {
+  width: 24px; height: 24px; padding: 0; border: none; border-radius: 50%;
+  background: transparent; color: var(--muted); font-size: 12px;
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer;
+}
+.dial-return-x:active { background: color-mix(in srgb, var(--text) 12%, transparent); }
+
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  #pageDial .dial-glass { background: var(--dial-glass-strong); }
+  #pageDial .dial-crown,
+  #pageDial .dial-hud,
+  .dial-return { background: var(--panel); }
 }
-/* .sub（总页数小字）已移除——0.10.1 后续：表盘唯一数字是中心当前页 */
-/* 唤出热区的视觉暗示：页码区可点（常态无新增视觉，指针手势由 hover
-   类设备自行表现；触屏靠发现性——首次点按即见） */
 .preview-total { cursor: pointer; }
 
+/* 设置面板：翻页音效风格下拉 + 试听按钮并排 */
+.dial-sound-ctrl {
+  display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+}
+.dial-sound-ctrl .settings-select { min-width: 152px; }
+.dial-sound-ctrl .btn-ghost {
+  padding: 6px 12px; font-size: 12.5px; white-space: nowrap; flex-shrink: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  #pageDial { transition: none; }
+  #pageDial,
+  .dial-edge,
+  .dial-edge-pill,
+  .dial-return { transition: none; }
 }
 
 /* ---------- 翻页表盘接替底栏翻页钮（0.10.1） ----------
@@ -1606,4 +1713,3 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
 }
 .toast-box { bottom: calc(28px + env(safe-area-inset-bottom)); }
 .batch-bar { bottom: calc(20px + env(safe-area-inset-bottom)); }
-#pageDial { bottom: max(36px, calc(env(safe-area-inset-bottom) + 12px)); }

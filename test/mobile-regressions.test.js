@@ -1657,85 +1657,137 @@ test('摘录模式禁用单指滑动与 pan-x 边界翻页；非选词态点/划
   assert.equal(nextClicks, 1, '普通阅读态横滑应正常翻下一页')
 })
 
-/* ---- 翻页表盘关闭态不拦截、不跳页 ---- */
+/* ---- 侧边表冠滚轮：关闭态防拦截、变速拨动、出发页回跳与沉浸直呼 ---- */
 
-test('翻页表盘：垫片不硬编码 pointer-events=all；关闭后 SVG 收到指针事件也不触发跳页', () => {
+test('侧边表冠滚轮：关闭态不跳页；左拉变速翻页；收起后浮现回跳胶囊并可一键回原页；右缘直呼挂 dial-quick', () => {
   const jumped = []
-  // dial.js 依赖 dial-core.mjs 纯函数与 SVG createElementNS，用轻量替身直跑
   const source = readFileSync(new URL('../mobile-web/js/mobile/dial.js', import.meta.url), 'utf8')
-    .replace(/^import .+\r?\n/gm, '')
-  const makeNode = (tag = '') => {
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+  const dialCore = readFileSync(new URL('../mobile-web/js/mobile/dial-core.mjs', import.meta.url), 'utf8')
+    .replace(/^export /gm, '')
+  const dialSound = readFileSync(new URL('../mobile-web/js/mobile/dial-sound.mjs', import.meta.url), 'utf8')
+    .replace(/^export /gm, '')
+  const chapCore = readFileSync(new URL('../mobile-web/js/mobile/chapter-prompt.mjs', import.meta.url), 'utf8')
+    .replace(/^export /gm, '')
+
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
     const attrs = new Map()
     const listeners = new Map()
     const children = []
     const node = {
       tag,
-      id: '',
-      children,
+      id,
+      hidden: false,
       textContent: '',
       value: '',
+      dataset: {},
+      children,
       classList: stubClassList(),
       style: stubStyle(),
       setAttribute (k, v) { attrs.set(k, String(v)) },
       getAttribute (k) { return attrs.get(k) ?? null },
-      appendChild (c) { children.push(c); return c },
+      appendChild (c) { children.push(c); if (c.id) byId.set(c.id, c); return c },
       addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
       dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
       querySelector (s) {
         if (s === 'svg') return svgNode
-        if (s === 'defs') return defsNode
-        if (s === '.dial-center-num') return cNumNode
-        if (s === '.big') return bigNode
-        if (s === '#dialArcGrad') return gradNode
+        if (s === '.dial-ticks') return ticksNode
+        if (s === '.dial-rail-thumb') return thumbNode
+        if (s === '.dial-rail-chaps') return chapsNode
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
         return null
       },
-      getBoundingClientRect () { return { left: 0, top: 0, width: 264, height: 132 } },
+      getBoundingClientRect () { return { left: 462, top: 76, width: 38, height: 268 } },
       contains () { return false },
       closest () { return null },
       set innerHTML (_) {}
     }
+    if (id) byId.set(id, node)
     return node
   }
-  const overlay = makeNode('div')
+  const overlay = makeNode('div', 'previewOverlay')
   const svgNode = makeNode('svg')
-  const defsNode = makeNode('defs')
-  const cNumNode = makeNode('div')
-  const bigNode = makeNode('div')
-  const gradNode = makeNode('linearGradient')
-  const pageTotal = makeNode('span'); pageTotal.textContent = '200'
-  const pageJump = makeNode('input'); pageJump.value = '50'
+  const ticksNode = makeNode('g')
+  const thumbNode = makeNode('rect')
+  const chapsNode = makeNode('g')
+  const crownNode = makeNode('div', 'dialCrown')
+  const hudPage = makeNode('span', 'dialHudPage')
+  const hudTotal = makeNode('span', 'dialHudTotal')
+  const hudGear = makeNode('span', 'dialHudGear')
+  const hudChap = makeNode('div', 'dialHudChap')
+  const hudProg = makeNode('i', 'dialHudProg')
+  const btnBack = makeNode('button', 'btnDialBack')
+  const btnReturnGo = makeNode('button', 'btnDialReturnGo')
+  const btnReturnX = makeNode('button', 'btnDialReturnX')
+  const pageTotal = makeNode('span', 'pageTotal'); pageTotal.textContent = '400'
+  const pageJump = makeNode('input', 'pageJump'); pageJump.value = '137'
+  const selDialSound = makeNode('select', 'setDialSound'); selDialSound.value = 'paper'
+  const btnDialSoundPreview = makeNode('button', 'btnDialSoundPreview')
   const foot = makeNode('div')
-  const els = { previewOverlay: overlay, pageTotal, pageJump }
+  const docBody = makeNode('body')
   const doc = {
-    body: makeNode('body'),
-    getElementById: (id) => els[id] || null,
+    body: docBody,
+    getElementById: (id) => byId.get(id) || null,
     querySelector: (s) => (s === '.preview-foot' ? foot : null),
     createElement: (tag) => makeNode(tag),
     createElementNS: (_ns, tag) => makeNode(tag)
   }
   const win = makeNode('window')
+  win.currentPreviewId = 'doc1'
   win.solace = { isMobile: true, getLibrary: async () => ({ settings: {} }) }
-  win.matchMedia = () => ({ matches: true })
-  const dialCore = readFileSync(new URL('../mobile-web/js/mobile/dial-core.mjs', import.meta.url), 'utf8')
-    .replace(/^export /gm, '')
+  win.matchMedia = () => ({ matches: true }) // reduce=true 跳过惯性便于精确断言
   const ctx = {
     window: win, document: doc, console,
     setTimeout: () => 1, clearTimeout () {}, requestAnimationFrame: () => 1, cancelAnimationFrame () {},
-    performance: { now: () => 0 },
+    performance: { now: () => 100 },
     CustomEvent: class { constructor (type, opts = {}) { this.type = type; Object.assign(this, opts) } },
-    jumpPage: (p) => jumped.push(p)
+    jumpPage: (p) => { pageJump.value = String(p); jumped.push(p) }
   }
-  runInNewContext(`${dialCore}\n${source}`, ctx)
-  // 打开一次表盘（触发 build() 创建垫片），检查垫片挂了 dial-pad 类且不硬编码 pointer-events=all
-  foot.dispatchEvent({ type: 'click', target: { closest: (s) => (s === '.preview-total' ? {} : null) } })
-  const pad = svgNode.children.find(c => c.getAttribute('class') === 'dial-pad')
-  assert.ok(pad, '必须存在 .dial-pad 透明命中垫片')
-  assert.equal(pad.getAttribute('pointer-events'), null, '垫片不得硬编码 pointer-events="all"（会覆盖父级收起态 none）')
-  // 关闭表盘后，即便 SVG 收到指针事件也不得触发跳页
+  runInNewContext(`${chapCore}\n${dialCore}\n${dialSound}\n${source}`, ctx)
+
+  // 注入大纲与首次布局（触发右缘把手就位）
+  win.dispatchEvent({ type: 'solace-outline', detail: { items: [{ title: '第三章', page: 130, depth: 0 }, { title: '第四章', page: 160, depth: 0 }] } })
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'doc1', page: 137 } })
+  const edge = byId.get('dialEdge')
+  assert.ok(edge && !edge.hidden, '多页书应挂载右缘微光把手')
+
+  // 1. 右缘把手纵向划动：直呼表冠滚轮（挂 dial-quick 不炸开顶底栏），向左拉切入 5× 快翻档
+  const pe = (x, y) => ({ pointerId: 1, clientX: x, clientY: y, preventDefault () {}, stopPropagation () {} })
+  edge.dispatchEvent({ type: 'pointerdown', ...pe(495, 220) })
+  edge.dispatchEvent({ type: 'pointermove', ...pe(495, 206) }) // dy=+14 → 138（精调）
+  assert.equal(docBody.classList.contains('dial-open'), true)
+  assert.equal(docBody.classList.contains('dial-quick'), true, '右缘直呼应挂 dial-quick 保持沉浸')
+  assert.equal(hudPage.textContent, '138')
+  assert.equal(hudChap.textContent, '第三章')
+  // 向左拉 75px 切入 5× 快翻档，再往上滑 70px（5 格 × 5 页 = +25 页 → 163，跨进第四章）
+  edge.dispatchEvent({ type: 'pointermove', ...pe(420, 136) })
+  assert.equal(hudGear.dataset.level, '1')
+  assert.equal(hudPage.textContent, '163')
+  assert.equal(hudChap.textContent, '第四章')
+  assert.equal(btnBack.hidden, false, '离开出发页 ≥2 页应亮出内嵌回跳按钮')
+  edge.dispatchEvent({ type: 'pointerup', ...pe(420, 136) })
+  assert.equal(jumped[jumped.length - 1], 163)
+
+  // 2. 关闭滚轮：收起后右下角浮现「回到 P.137」迷你胶囊，且关闭后滚轮不再响应指针
   assert.equal(win.__dialClose(), true)
-  const ev = (x, y) => ({ pointerId: 1, clientX: x, clientY: y, preventDefault () {}, stopPropagation () {} })
-  svgNode.dispatchEvent({ type: 'pointerdown', ...ev(40, 120) })
-  svgNode.dispatchEvent({ type: 'pointermove', ...ev(220, 120) })
-  svgNode.dispatchEvent({ type: 'pointerup', ...ev(220, 120) })
-  assert.deepEqual(jumped, [], '表盘关闭后任何落在 SVG 上的指针事件均不得触发跳页')
+  const ret = byId.get('dialReturn')
+  assert.ok(ret && !ret.hidden, '收起滚轮后应浮现出发页回跳胶囊')
+  const countBefore = jumped.length
+  crownNode.dispatchEvent({ type: 'pointerdown', ...pe(480, 200) })
+  crownNode.dispatchEvent({ type: 'pointermove', ...pe(480, 120) })
+  crownNode.dispatchEvent({ type: 'pointerup', ...pe(480, 120) })
+  assert.equal(jumped.length, countBefore, '表盘关闭后落在滚轮上的指针事件不得触发跳页')
+
+  // 3. 点回跳胶囊：一键飞回出发页 137 并收起胶囊
+  btnReturnGo.dispatchEvent({ type: 'click', stopPropagation () {} })
+  assert.equal(jumped[jumped.length - 1], 137)
+  assert.equal(ret.hidden, true)
+
+  // 4. 设置页音效切换与试听不抛错（无 AudioContext 环境下静默降级）
+  selDialSound.value = 'classic'
+  selDialSound.dispatchEvent({ type: 'change' })
+  btnDialSoundPreview.dispatchEvent({ type: 'click' })
+  win.dispatchEvent({ type: 'solace-settings', detail: { dialTick: true, dialSound: 'paper' } })
+  void hudTotal; void hudProg; void btnReturnX
 })
