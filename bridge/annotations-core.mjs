@@ -6,6 +6,7 @@
 import { checkDocId } from './doc-id.mjs'
 import { createSerialQueue } from './serial-queue.mjs'
 import { readSidecarJson } from './sidecar-json.mjs'
+import { validateStroke } from './stroke-schema.mjs'
 
 export function createAnnotations ({ fs, isAlive }) {
   // docId 是入库时生成的 UUID；白名单校验防路径穿越（共用检查见 doc-id.mjs）
@@ -35,14 +36,7 @@ export function createAnnotations ({ fs, isAlive }) {
       if (!page || typeof page !== 'object' || Array.isArray(page)) throw new Error('非法页数据')
       if (!(Number.isFinite(page.w) && page.w > 0) || !(Number.isFinite(page.h) && page.h > 0)) throw new Error('非法页尺寸')
       if (!Array.isArray(page.strokes)) throw new Error('非法笔迹列表')
-      for (const s of page.strokes) {
-        if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error('非法笔迹')
-        if (s.tool !== 'pen' && s.tool !== 'hl') throw new Error('非法笔迹工具')
-        if (typeof s.color !== 'string' || !s.color) throw new Error('非法笔迹颜色')
-        if (!(Number.isFinite(s.width) && s.width > 0)) throw new Error('非法笔迹宽度')
-        if (s.pressure !== 0 && s.pressure !== 1) throw new Error('非法压感标记')
-        if (!Array.isArray(s.pts)) throw new Error('非法点集')
-      }
+      for (const s of page.strokes) validateStroke(s)
     }
   }
 

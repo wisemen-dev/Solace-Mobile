@@ -11,8 +11,11 @@ import { splitStroke } from '../mobile-web/js/mobile/ink-erase.mjs'
 import { makeLru } from '../mobile-web/js/mobile/lru-cache.mjs'
 import { groupRectsToBands } from '../mobile-web/js/mobile/bands.mjs'
 import * as inkLive from '../mobile-web/js/mobile/ink-live.mjs'
+import * as inkRender from '../mobile-web/js/mobile/ink-render.mjs'
 import * as inkZoom from '../mobile-web/js/mobile/ink-zoom.mjs'
 import * as chapPrompt from '../mobile-web/js/mobile/chapter-prompt.mjs'
+import * as sketchBg from '../mobile-web/js/mobile/sketch-bg.mjs'
+import * as scratchCore from '../mobile-web/js/mobile/scratch-core.mjs'
 
 const ID = '00000000-0000-4000-8000-000000000001'
 const layout = { docId: ID, page: 1, w: 100, h: 100, cssW: 100, cssH: 100, baseW: 100, baseH: 100 }
@@ -125,7 +128,7 @@ function uiHarness (name, expose, solace) {
   const timers = new Map()
   const context = {
     window, document, console, generateRecordMd, parseRecordMd, splitStroke, makeLru, groupRectsToBands,
-    makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, ...inkLive, ...inkZoom, ...chapPrompt,
+    makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, ...inkLive, ...inkRender, ...inkZoom, ...chapPrompt,
     pdfjsLib: {
       TextLayer: class {
         constructor ({ textContentSource }) {
@@ -2305,4 +2308,296 @@ test('R5-47 / R5-48 / R5-50：mobile.css reduced-motion、color-mix 静态回退
   }
   assert.match(css, /\.preview-zoom \.btn-ghost \+ \.btn-ghost\s*\{[^}]*border-left:\s*1px solid var\(--line\);[^}]*color-mix\(/, 'R5-47: color-mix 前须有静态回退声明')
   assert.match(css, /@media \(min-width:\s*900px\)\s*\{[\s\S]*?\.sidebar\s*\{[^}]*safe-area-inset-top/, 'R5-50: 宽屏侧栏须包含 safe-area-inset-top')
+})
+
+/* ---- F1 空白画板与 F2 书写态下拉草稿回归测试 ---- */
+
+test('boot.mjs 返回键优先级：__scratchClose 须排在 window.inkActive 之前', () => {
+  const bootSrc = readFileSync(new URL('../bridge/boot.mjs', import.meta.url), 'utf8')
+  const scratchIdx = bootSrc.indexOf('window.__scratchClose?.()')
+  const inkIdx = bootSrc.indexOf('if (window.inkActive)')
+  assert.ok(scratchIdx > 0 && inkIdx > 0 && scratchIdx < inkIdx, '返回键链中草稿关闭应优先于退出标注')
+})
+
+test('scratch-open 仲裁：阻断自动沉浸、抑制章节提醒并隐藏表冠右缘把手', () => {
+  // 1. immersive.js：scratch-open 期间不进沉浸
+  const imm = uiHarness('immersive', `({ working, body })`, {})
+  imm.element('previewOverlay').hidden = false
+  imm.context.document.body.classList.add('scratch-open')
+  assert.equal(imm.api.working(), true, 'scratch-open 期间必须处于工作态，阻止进入沉浸')
+
+  // 2. chapter-prompt.js：scratch-open 期间抑制章节总结
+  const cp = uiHarness('chapter-prompt', `({ shown: () => !!(bar && !bar.hidden) })`, {})
+  cp.element('previewOverlay').hidden = false
+  cp.context.document.body.classList.add('scratch-open')
+  cp.context.window.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'd1', page: 1 } })
+  cp.context.window.dispatchEvent({
+    type: 'solace-outline',
+    detail: { items: [{ title: '第一章', page: 1, depth: 0 }, { title: '第二章', page: 11, depth: 0 }] }
+  })
+  cp.context.window.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'd1', page: 10 } })
+  cp.context.window.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'd1', page: 11 } })
+  assert.equal(cp.api.shown(), false, 'scratch-open 期间不得弹出章节总结胶囊')
+
+  // 3. dial.js：scratch-open 期间隐藏 #dialEdge 且点击不展开表冠
+  const source = readFileSync(new URL('../mobile-web/js/mobile/dial.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+  const dialCore = readFileSync(new URL('../mobile-web/js/mobile/dial-core.mjs', import.meta.url), 'utf8').replace(/^export /gm, '')
+  const dialSound = readFileSync(new URL('../mobile-web/js/mobile/dial-sound.mjs', import.meta.url), 'utf8').replace(/^export /gm, '')
+  const chapCore = readFileSync(new URL('../mobile-web/js/mobile/chapter-prompt.mjs', import.meta.url), 'utf8').replace(/^export /gm, '')
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
+    const listeners = new Map()
+    const node = {
+      tag, id, hidden: false, textContent: '', value: '', dataset: {}, children: [],
+      classList: stubClassList(), style: stubStyle(),
+      setAttribute () {}, getAttribute () { return null },
+      appendChild (c) { node.children.push(c); if (c.id) byId.set(c.id, c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      querySelector (s) { return s.startsWith('#') ? byId.get(s.slice(1)) || null : null },
+      getBoundingClientRect () { return { left: 0, top: 0, width: 100, height: 100 } },
+      contains () { return false }, closest () { return null }, set innerHTML (_) {}
+    }
+    if (id) byId.set(id, node)
+    return node
+  }
+  const overlay = makeNode('div', 'previewOverlay')
+  const pageTotal = makeNode('span', 'pageTotal'); pageTotal.textContent = '100'
+  makeNode('input', 'pageJump').value = '5'
+  const docBody = makeNode('body')
+  const win = makeNode('window')
+  win.solace = { isMobile: true, getLibrary: async () => ({ settings: {} }) }
+  win.matchMedia = () => ({ matches: false })
+  runInNewContext(`${chapCore}\n${dialCore}\n${dialSound}\n${source}`, {
+    window: win,
+    document: { body: docBody, getElementById: id => byId.get(id) || null, querySelector: () => null, createElement: t => makeNode(t), createElementNS: (_n, t) => makeNode(t) },
+    console, setTimeout: () => 1, clearTimeout () {}, requestAnimationFrame: () => 1, cancelAnimationFrame () {},
+    performance: { now: () => 1000 }, CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } }, jumpPage () {}
+  })
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'd1', page: 5 } })
+  const edge = byId.get('dialEdge')
+  assert.equal(edge.hidden, false)
+  docBody.classList.add('scratch-open')
+  edge.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: 495, clientY: 200, preventDefault () {}, stopPropagation () {} })
+  assert.equal(docBody.classList.contains('dial-open'), false, 'scratch-open 期间右缘把手不得展开表冠')
+})
+
+test('board-library.js：运行时在 #topbarMoreMenu 首项注入 #btnBoards（零 sync 补丁）', () => {
+  const source = readFileSync(new URL('../mobile-web/js/mobile/board-library.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+  const makeNode = (tag = '', id = '') => {
+    const node = {
+      tag, id, children: [], attrs: {}, listeners: new Map(),
+      get firstElementChild () { return node.children[0] || null },
+      get firstChild () { return node.children[0] || null },
+      setAttribute (k, v) { node.attrs[k] = v },
+      addEventListener (t, fn) { const l = node.listeners.get(t) || []; l.push(fn); node.listeners.set(t, l) },
+      insertBefore (c, ref) {
+        const idx = ref ? node.children.indexOf(ref) : -1
+        if (idx >= 0) node.children.splice(idx, 0, c)
+        else node.children.push(c)
+        return c
+      }
+    }
+    return node
+  }
+  const existing = makeNode('button', 'btnPalette')
+  const menu = makeNode('div', 'topbarMoreMenu')
+  menu.children.push(existing)
+  const doc = {
+    body: makeNode('body'),
+    getElementById: (id) => (id === 'topbarMoreMenu' ? menu : null),
+    createElement: (t) => makeNode(t)
+  }
+  const win = makeNode('window')
+  runInNewContext(source.replace(/^export /gm, ''), {
+    window: win, document: doc, localStorage: { getItem: () => null, setItem () {} },
+    askChoice: async () => null, askConfirm: async () => null, askText: async () => null,
+    esc: s => String(s), fmtRel: () => '刚刚', openBoardEditor () {}, ...sketchBg
+  })
+  assert.equal(menu.children.length, 2)
+  assert.equal(menu.children[0].id, 'btnBoards', '「✎ 画板」应插入溢出菜单首项')
+  assert.equal(menu.children[1].id, 'btnPalette')
+})
+
+test('scratch-pad.js：把手显隐、轻点展开/退出标注收起、清空撤销与保存为画板', async () => {
+  const createdBoards = []
+  let clearedScratch = 0
+  let savedThumb = 0
+  const scratchSrc = readFileSync(new URL('../mobile-web/js/mobile/scratch-pad.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
+    const listeners = new Map()
+    const node = {
+      tag, id, hidden: false, disabled: false, textContent: '', value: '',
+      dataset: {}, children: [], classList: stubClassList(), style: stubStyle(),
+      setAttribute () {}, getAttribute () { return null },
+      appendChild (c) { node.children.push(c); if (c.id) byId.set(c.id, c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      querySelector (s) {
+        if (s.includes('.ink-dot')) return dotNode
+        if (s.includes('.ink-wl')) return wlNode
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+        if (s === '.scratch-stage-host') return stageHost
+        if (s === '.scratch-grip') return gripNode
+        return null
+      },
+      querySelectorAll (s) {
+        if (s === '.scratch-tool') return [penBtn, eraserBtn]
+        if (s === 'button[data-val]') return []
+        return []
+      },
+      closest () { return null }
+    }
+    if (id) byId.set(id, node)
+    return node
+  }
+  const overlay = makeNode('div', 'previewOverlay')
+  const titleEl = makeNode('span', 'previewTitle'); titleEl.textContent = '算法导论'
+  const pageJump = makeNode('input', 'pageJump'); pageJump.value = '42'
+  const stageHost = makeNode('div')
+  const gripNode = makeNode('div')
+  const dotNode = makeNode('span')
+  const wlNode = makeNode('span')
+  const penBtn = makeNode('button'); penBtn.dataset = { tool: 'pen' }
+  const eraserBtn = makeNode('button'); eraserBtn.dataset = { tool: 'eraser' }
+  const undoBtn = makeNode('button', 'btnScratchUndo')
+  const redoBtn = makeNode('button', 'btnScratchRedo')
+  const colorBtn = makeNode('button', 'btnScratchColor')
+  const widthBtn = makeNode('button', 'btnScratchWidth')
+  const bgBtn = makeNode('button', 'btnScratchBg')
+  const clearBtn = makeNode('button', 'btnScratchClear')
+  const saveBtn = makeNode('button', 'btnScratchSave')
+  const hideBtn = makeNode('button', 'btnScratchHide')
+  const undoPill = makeNode('div', 'scratchUndoPill')
+  const quickUndoBtn = makeNode('button', 'btnScratchQuickUndo')
+  makeNode('div', 'scratchPalette')
+  makeNode('div', 'scratchWidths')
+  makeNode('div', 'scratchBgPop')
+  // 让 panel.innerHTML 挂载子引用到 byId
+  const docBody = makeNode('body')
+  const win = makeNode('window')
+  win.innerWidth = 1000; win.innerHeight = 1400
+  win.inkActive = true
+  win.__inkPenState = () => ({ color: '#e03131', width: 2.5 })
+  win.toast = () => {}
+  win.solace = {
+    readScratch: async () => ({ version: 1, bg: { pattern: 'dot', paper: 'ivory', spacing: 24 }, size: { w: 1000, h: 1400 }, strokes: [] }),
+    writeScratch: async () => true,
+    clearScratch: async () => { clearedScratch++; return true },
+    createBoard: async (p) => { createdBoards.push(p); return { id: ID, ...p } },
+    setBoardThumb: async () => { savedThumb++; return true }
+  }
+
+  let surfaceStrokes = []
+  let surfaceUndo = []
+  let surfaceCfg = null
+  const mockSurfaceFactory = (cfg) => {
+    surfaceCfg = cfg
+    return {
+      setPage (s) { surfaceStrokes = s.slice() },
+      getPage () { return surfaceStrokes.slice() },
+      setBg () {}, setSize () {}, resize () {},
+      canUndo: () => surfaceUndo.length > 0,
+      canRedo: () => false,
+      clear () {
+        if (!surfaceStrokes.length) return false
+        surfaceUndo.push(surfaceStrokes.slice())
+        surfaceStrokes = []
+        cfg.onChange?.(surfaceStrokes)
+        return true
+      },
+      undo () {
+        const prev = surfaceUndo.pop()
+        if (!prev) return false
+        surfaceStrokes = prev
+        cfg.onChange?.(surfaceStrokes)
+        return true
+      },
+      redo: () => false,
+      renderThumbnail: () => 'data:image/jpeg;base64,AA=='
+    }
+  }
+
+  let obsCb = null
+  const makePanel = (tag) => {
+    const n = makeNode(tag)
+    Object.defineProperty(n, 'innerHTML', {
+      set () {},
+      get () { return '' }
+    })
+    return n
+  }
+  runInNewContext(scratchSrc, {
+    window: win,
+    document: {
+      body: docBody,
+      documentElement: { dataset: { theme: 'paper' } },
+      getElementById: (id) => byId.get(id) || null,
+      createElement: (t) => makePanel(t)
+    },
+    console,
+    localStorage: { getItem: () => null, setItem () {} },
+    setTimeout: () => 1, clearTimeout () {},
+    performance: { now: () => 1000 },
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    MutationObserver: class { constructor (cb) { obsCb = cb } observe () {} },
+    createSketchSurface: mockSurfaceFactory,
+    ...sketchBg,
+    ...scratchCore
+  })
+
+  // 确保所需按钮在 querySelector 可达
+  assert.ok(undoBtn && redoBtn && colorBtn && widthBtn && bgBtn && quickUndoBtn)
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: ID, page: 42 } })
+
+  const tab = byId.get('scratchTab')
+  const panel = byId.get('scratchPanel')
+  assert.equal(tab.hidden, false, '标注激活态应显示下拉把手')
+
+  // 轻点把手展开草稿
+  tab.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: 500, clientY: 60, preventDefault () {}, stopPropagation () {} })
+  tab.dispatchEvent({ type: 'pointerup', pointerId: 1, clientX: 500, clientY: 60 })
+  await settle()
+  assert.equal(panel.hidden, false)
+  assert.equal(docBody.classList.contains('scratch-open'), true)
+  assert.equal(tab.hidden, true, '展开态应隐藏把手')
+
+  // 模拟落笔 → 一键清空 →  quickUndo 找回 → 保存为画板
+  surfaceStrokes = [{ tool: 'pen', color: '#e03131', width: 2.5, pressure: 0, pts: [1, 1, 2, 2] }]
+  surfaceCfg.onChange(surfaceStrokes)
+  clearBtn.dispatchEvent({ type: 'click' })
+  assert.equal(surfaceStrokes.length, 0)
+  assert.equal(undoPill.hidden, false, '清空后应显示 5s 内可撤销小条')
+  quickUndoBtn.dispatchEvent({ type: 'click' })
+  assert.equal(surfaceStrokes.length, 1, '点撤销应恢复刚才清空的草稿')
+
+  saveBtn.dispatchEvent({ type: 'click' })
+  await settle()
+  assert.equal(createdBoards.length, 1)
+  assert.deepEqual(
+    { docId: createdBoards[0].origin.docId, docTitle: createdBoards[0].origin.docTitle, page: createdBoards[0].origin.page },
+    { docId: ID, docTitle: '算法导论', page: 42 }
+  )
+  assert.match(createdBoards[0].title, /^《算法导论》P\.42 草稿/)
+  assert.equal(savedThumb, 1)
+  assert.ok(clearedScratch >= 1)
+  assert.equal(panel.hidden, true, '保存后应自动收起草稿')
+  assert.equal(docBody.classList.contains('scratch-open'), false)
+
+  // 再次展开后退出手写标注：草稿自动收起
+  tab.dispatchEvent({ type: 'pointerdown', pointerId: 2, clientX: 500, clientY: 60, preventDefault () {}, stopPropagation () {} })
+  tab.dispatchEvent({ type: 'pointerup', pointerId: 2, clientX: 500, clientY: 60 })
+  assert.equal(docBody.classList.contains('scratch-open'), true)
+  win.inkActive = false
+  obsCb?.()
+  assert.equal(docBody.classList.contains('scratch-open'), false)
+  assert.equal(panel.hidden, true)
+  assert.equal(tab.hidden, true)
+  assert.equal(typeof win.__scratchClose, 'function')
+  assert.equal(hideBtn.tag, 'button')
 })

@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 新增（空白画板与书写态下拉草稿，设计书 `docs/SKETCH-BOARD-DESIGN.md`）
+- **空白画板（F1）**：顶栏 `⋯` 菜单首项注入「✎ 画板」，支持新建、浏览（缩略图 + 来源书目角标）、重命名与永久删除；提供空白/横线/方格/点阵/康奈尔 5 种纹样 × 白纸/米黄/护眼绿/深板 4 种纸色 × 3 档间距及竖/横版 A4 切换；支持多页管理、钢笔/荧光笔/橡皮、撤销重做与 1.5s 防抖自动保存（`boards-core.mjs` / `board-library.js` / `board-editor.js`）
+- **书写态下拉草稿（F2）**：阅读手写标注模式下顶栏下方挂出玻璃把手 `#scratchTab`，轻点或下拉开启顶部覆盖草稿抽屉（40%/60%/90% 三档吸附），全局持久于 `boards/scratch.json`，支持一键清空（5s 可撤销）与存为独立画板；同步接入返回键优先级与沉浸/章节提醒/表冠把手仲裁（`scratch-pad.js` / `scratch-core.mjs`）
+- **共用渲染与书写面**：从 `ink.js` 抽取纯渲染模块 `ink-render.mjs`，从 `annotations-core.mjs` 抽取 `stroke-schema.mjs`，新建 `sketch-bg.mjs` 与 `sketch-surface.js`；补齐 `boards-core`、`ink-render`、`sketch-bg`、`scratch-core` 单测及 `mobile-regressions` 仲裁回归用例
+
 ## [0.13.0] - 2026-12-12
 
 ### 版本

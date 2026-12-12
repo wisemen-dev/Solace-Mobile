@@ -66,6 +66,10 @@ preload 暴露、平板端 bridge/boot.mjs 组装），渲染代码零感知平�
   2026-11-13 起 excerpt 可选 `color`（标记色号 0..4，缺省 0=琥珀，旧数据
   免迁移）；色值在 mobile.css `--lnk-c0..4`，色数与 bridge/constants.mjs
   的 LINK_COLOR_COUNT、link.js 的 LNK_COLORS 三处同步
+- 空白画板与下拉草稿（`boards/`）：移动端专有侧车目录，存放 `index.json`、
+  `<uuid>.json`、`<uuid>.thumb.jpg` 与全局临时草稿 `scratch.json`（随整库搬运、
+  桌面端静默忽略；通用孤儿清扫不碰 `boards/`，仅 `boards-core.mjs` 首次访问
+  自清 `.tmp` 残留）
 
 ## 渲染层补丁清单（scripts/sync-www.mjs）
 
@@ -408,7 +412,7 @@ index.html +1（`#btnLink`「🔗 链接」）、notespanel.js +4（行徽标钩
 - 免任何运行时权限
 - debug 包可被 adb 读写（`npm run push:library` 依赖此）
 - 卸载应用随之删除——重要资料库请保持桌面端为母本
-- 手写标注（`annotations/`）与摘录链接锚点（`links/`）没有桌面端母本：
+- 手写标注（`annotations/`）、摘录链接锚点（`links/`）与空白画板/草稿（`boards/`）没有桌面端母本：
   **卸载应用即永久丢失**，覆盖安装（`adb install -r`）/ 杀进程 / 重启
   设备都不丢
 

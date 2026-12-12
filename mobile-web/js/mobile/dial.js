@@ -616,7 +616,7 @@ function initDial () {
     overlay.appendChild(edgeEl)
 
     edgeEl.addEventListener('pointerdown', (e) => {
-      if (open || window.inkActive || window.linkSelecting) return
+      if (open || window.inkActive || window.linkSelecting || document.body.classList.contains('scratch-open')) return
       if (edgePtr) return
       e.preventDefault()
       e.stopPropagation()
@@ -630,7 +630,7 @@ function initDial () {
       e.stopPropagation()
       if (!edgePtr.active) {
         // R5-44：双指并发下表盘已由另一指打开或正在拖动时，放弃把手接管防覆盖
-        if (open || drag || window.inkActive || window.linkSelecting) {
+        if (open || drag || window.inkActive || window.linkSelecting || document.body.classList.contains('scratch-open')) {
           edgePtr = null
           edgeEl.classList.remove('active')
           return
@@ -667,7 +667,7 @@ function initDial () {
 
   function syncEdgeHandle () {
     const t = Number(document.getElementById('pageTotal')?.textContent) || 0
-    if (t <= 1 || overlay.hidden) {
+    if (t <= 1 || overlay.hidden || document.body.classList.contains('scratch-open')) {
       if (edgeEl) edgeEl.hidden = true
       return
     }
@@ -758,12 +758,13 @@ function initDial () {
   // R5-41：章节总结胶囊与右下角回跳胶囊同位互斥，章提示出现时主动让位
   window.addEventListener('solace-chapter-prompt-show', hideReturnPill)
 
-  // 进标注/摘录模式自动清空出发页锚点（R5-42：不能仅停定时器而留过期锚点）
+  // 进标注/摘录模式自动清空出发页锚点（R5-42）；草稿展开时同步隐藏右缘把手
   if (typeof MutationObserver !== 'undefined') {
     new MutationObserver(() => {
       if (document.body.classList.contains('ink-active') || document.body.classList.contains('link-selecting')) {
         clearOrigin()
       }
+      syncEdgeHandle()
     }).observe(document.body, { attributes: true, attributeFilter: ['class'] })
   }
 }

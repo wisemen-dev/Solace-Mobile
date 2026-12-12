@@ -52,6 +52,7 @@ function resetBook () {
 // 守卫（§5.1）：创作模式中、表盘拖动中、对话框开着、预览没开——都不打扰
 function suppressed () {
   return window.inkActive || window.linkSelecting ||
+    document.body.classList.contains('scratch-open') ||
     document.body.classList.contains('dial-open') ||
     !!document.querySelector('dialog[open]') || !overlay || overlay.hidden
 }

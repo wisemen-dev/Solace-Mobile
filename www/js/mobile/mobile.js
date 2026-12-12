@@ -12,6 +12,9 @@ import './spine-group.js'
 import './immersive.js'
 import './dialog-motion.js'
 import './dial.js'
+import './board-library.js'
+import './board-editor.js'
+import './scratch-pad.js'
 
 const $ = (sel) => document.querySelector(sel)
 

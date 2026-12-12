@@ -12,6 +12,8 @@ import { createLibrary } from './library-core.mjs'
 import { createNotes } from './notes-core.mjs'
 import { createAnnotations } from './annotations-core.mjs'
 import { createLinks } from './links-core.mjs'
+import { createBoards } from './boards-core.mjs'
+import { checkDocId } from './doc-id.mjs'
 import { sha256Hex } from './sha256.mjs'
 import { App } from '@capacitor/app'
 import { findApps, findOlibCandidates, launchApp, pickFolder, pickPdfs, copyAndHash, hashLibraryPath } from './native.mjs'
@@ -47,6 +49,7 @@ const docAlive = (id) => lib.hasDocument(id)
 const notes = createNotes({ fs, isAlive: docAlive })
 const annotations = createAnnotations({ fs, isAlive: docAlive })
 const links = createLinks({ fs, isAlive: docAlive })
+const boards = createBoards({ fs, randomUUID })
 
 // 自动入库（Olib 下载目录补扫）：settings 随取随读，配置变更即时生效
 const watch = createWatch({ lib, fs, getSettings: () => lib.getSettings() })
@@ -324,6 +327,23 @@ const solace = {
     return r
   }),
 
+  // 空白画板与下拉草稿（移动端专有；boards/，桌面端静默忽略）
+  listBoards: gate(() => boards.list()),
+  createBoard: gate((payload) => boards.create(payload)),
+  readBoard: gate((id) => boards.read(id)),
+  writeBoard: gate((id, board) => boards.write(id, board)),
+  renameBoard: gate((id, title) => boards.rename(id, title)),
+  deleteBoard: gate((id) => boards.remove(id)),
+  setBoardThumb: gate((id, dataUrl) => boards.setThumb(id, dataUrl)),
+  getBoardThumbUrl: gate(async (id) => {
+    const safe = checkDocId(id)
+    if (!await boards.hasThumb(safe)) return null
+    return fileUrl(`boards/${safe}.thumb.jpg`)
+  }),
+  readScratch: gate(() => boards.readScratch()),
+  writeScratch: gate((data) => boards.writeScratch(data)),
+  clearScratch: gate(() => boards.clearScratch()),
+
   // 桌面端经 webUtils 转换 File 路径；平板端不提供，渲染层据此禁用拖入导入
   getStartupNotice: () => lib.getStartupNotice()
 }
@@ -342,6 +362,7 @@ ready.then(() => {
 App.addListener('appStateChange', ({ isActive }) => {
   if (isActive) { ready.then(() => watch.scan()).catch(() => {}); return }
   window.dispatchEvent(new CustomEvent('solace-ink-flush'))
+  window.dispatchEvent(new CustomEvent('solace-board-flush'))
 })
 
 // Android 返回键语义：关最上层的浮层（对话框 > 预览内浮层 > 预览 > 抽屉），都没有才
@@ -405,6 +426,10 @@ App.addListener('backButton', () => {
     }
     if (window.linkSelecting) {
       window.dispatchEvent(new CustomEvent('solace-link-cancel-request'))
+      lastBackAt = 0
+      return
+    }
+    if (window.__scratchClose?.()) {
       lastBackAt = 0
       return
     }

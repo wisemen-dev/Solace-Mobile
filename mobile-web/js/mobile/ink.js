@@ -26,6 +26,7 @@ import { askConfirm } from '../dialog.js'
 import { jumpPage } from './page-jump.mjs'
 import { splitStroke } from './ink-erase.mjs'
 import { STREAMLINE, streamlineFor, newModel, feed, liveWidth, sampleMinDist, strokeWidthForScale, eraserRadiusForScale, boxFor, boxContains, clipBox, growBox } from './ink-live.mjs'
+import { encodeStroke, strokeBox, createInkRenderer } from './ink-render.mjs'
 import { pinchFrame, clampFrame, settleScroll, computeRegion, needShift, gestureK, MARGIN_RATIO } from './ink-zoom.mjs'
 
 // 工具配置：色板与粗细按工具独立（荧光笔 5 色、笔 5 色、粗细三档；
@@ -74,6 +75,8 @@ let fadeTimer = 0        // 抬笔后短暂延迟恢复工具栏透明度，防�
 let active = false
 // mobile.js 的翻页/点按手势在标注模式下让位给绘制；getter 只读视图，单一状态源
 Object.defineProperty(window, 'inkActive', { get: () => active })
+// 供 F2 下拉草稿同步当前钢笔色与粗细
+window.__inkPenState = () => ({ color: toolMemo.pen.color, width: toolMemo.pen.width, eraserR: toolMemo.eraser.r })
 
 let lastLayout = null    // 最近一次 layout 事件 detail（含 docId/page/尺寸）
 const emptyBook = () => ({ version: 1, pages: {} }) // 空墨迹模型工厂
@@ -1015,14 +1018,7 @@ function commitStroke () {
   const key = String(lastLayout.page)
   let pageObj = book.pages[key]
   if (!pageObj) pageObj = book.pages[key] = { w: lastLayout.baseW, h: lastLayout.baseH, strokes: [] }
-  // 压感省空间：点的压力全为 0.5（手指/鼠标）时扁平存 [x,y]，否则存 [x,y,p]
-  const uniform = d.pts.every(pt => pt.p === 0.5)
-  const flat = []
-  for (const pt of d.pts) {
-    flat.push(pt.x, pt.y)
-    if (!uniform) flat.push(pt.p)
-  }
-  const stroke = { tool: d.tool, color: d.color, width: d.width, pressure: uniform ? 0 : 1, pts: flat }
+  const stroke = encodeStroke(d)
   pageObj.strokes.push(stroke)
   pushOp({ type: 'add', page: key, index: pageObj.strokes.length - 1, stroke })
   // 笔迹增量落 canvas：页内无荧光笔时静态层就是普通叠加，直接把新笔迹
@@ -1210,70 +1206,7 @@ function stopFollow () {
   if (followRaf) { cancelAnimationFrame(followRaf); followRaf = 0 }
 }
 
-function decodePts (s) {
-  const step = s.pressure ? 3 : 2
-  const out = []
-  for (let i = 0; i + 1 < s.pts.length; i += step) {
-    const x = s.pts[i], y = s.pts[i + 1]
-    if (!Number.isFinite(x) || !Number.isFinite(y)) continue
-    const p = s.pressure ? s.pts[i + 2] : 0.5
-    out.push({ x, y, p: Number.isFinite(p) ? p : 0.5 })
-  }
-  return out
-}
-
-function strokeOpts (s) {
-  const hl = s.tool === 'hl'
-  return {
-    size: s.width,
-    thinning: hl ? 0 : 0.5, // 荧光笔恒定宽度（不随速度/压感粗细）
-    smoothing: 0.5,
-    // 只管收笔后的轮廓：中心线相对采样的滞后不超过最细笔宽（见 ink-live.mjs）
-    streamline: streamlineFor(s),
-    simulatePressure: hl ? false : !s.pressure, // 无真压感：按速度模拟（重绘结果一致）
-    last: true // 末端落在真实终点
-  }
-}
-
-// 笔画轮廓缓存：perfect-freehand 的 getStroke 是重绘热路径里最贵的一步。
-// 笔画对象在擦除/撤销中是不可变的（切割产生新对象），以对象为 WeakMap
-// 键缓存 Path2D 即可跨重绘/缩放复用；页面坐标系与缩放无关，无需失效。
-// Node 测试桩没有 Path2D 时退回数组多边形（仍缓存 getStroke 结果）。
-const outlineCache = new WeakMap()
-function strokeOutline (s) {
-  if (outlineCache.has(s)) return outlineCache.get(s)
-  const pts = decodePts(s)
-  const poly = pts.length ? getStroke(pts, strokeOpts(s)) : []
-  let outline = null
-  if (poly.length) {
-    if (typeof Path2D === 'function') {
-      outline = new Path2D()
-      outline.moveTo(poly[0][0], poly[0][1])
-      for (let i = 1; i < poly.length; i++) outline.lineTo(poly[i][0], poly[i][1])
-      outline.closePath()
-    } else {
-      outline = poly
-    }
-  }
-  outlineCache.set(s, outline)
-  return outline
-}
-
-function fillPoly (ctx, poly) {
-  ctx.beginPath()
-  ctx.moveTo(poly[0][0], poly[0][1])
-  for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i][0], poly[i][1])
-  ctx.closePath()
-  ctx.fill()
-}
-
-function paintStroke (ctx, s) {
-  const outline = strokeOutline(s)
-  if (!outline) return
-  ctx.fillStyle = s.color
-  if (Array.isArray(outline)) fillPoly(ctx, outline)
-  else ctx.fill(outline)
-}
+const { paintStroke, paintStrokes: paintStrokesCore } = createInkRenderer(getStroke)
 
 // 画布复位：清位图并归还单位变换（页面坐标变换由调用方再设）
 function resetCanvas (cv) {
@@ -1283,24 +1216,11 @@ function resetCanvas (cv) {
   return ctx
 }
 
-// 笔迹包围盒缓存（页面坐标，已外扩半个笔宽）：静态层视口化后剔除区域外的
-// 笔迹。笔迹对象不可变（切割产生新对象），以对象为键
-const bboxCache = new WeakMap()
-function strokeBox (s) {
-  if (bboxCache.has(s)) return bboxCache.get(s)
-  let b = null
-  for (const pt of decodePts(s)) {
-    if (!b) b = { x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y }
-    else {
-      if (pt.x < b.x0) b.x0 = pt.x
-      if (pt.x > b.x1) b.x1 = pt.x
-      if (pt.y < b.y0) b.y0 = pt.y
-      if (pt.y > b.y1) b.y1 = pt.y
-    }
-  }
-  if (b) { const h = (s.tool === 'hl' ? 0.5 : 0.75) * s.width + 1; b.x0 -= h; b.y0 -= h; b.x1 += h; b.y1 += h }
-  bboxCache.set(s, b)
-  return b
+function getHlOff (w, h) {
+  if (!hlOff) hlOff = document.createElement('canvas')
+  if (hlOff.width !== w) hlOff.width = w
+  if (hlOff.height !== h) hlOff.height = h
+  return hlOff
 }
 
 function pageStrokes () {
@@ -1308,37 +1228,8 @@ function pageStrokes () {
   return (pageObj && pageObj.strokes) || []
 }
 
-// 把一页笔迹画进「以 rg（设备像素，页面局部）为视口」的上下文，k 是每页面
-// 单位的设备像素数。whole 为真（视口就是整页）不必剔除；否则区域外的笔迹跳过
 function paintStrokes (ctx, k, rg, strokes, whole) {
-  ctx.setTransform(k, 0, 0, k, -rg.x, -rg.y) // 之后一律页面坐标空间
-  const visible = (s) => {
-    if (whole) return true
-    const b = strokeBox(s)
-    return !!b && b.x1 * k >= rg.x && b.x0 * k <= rg.x + rg.w && b.y1 * k >= rg.y && b.y0 * k <= rg.y + rg.h
-  }
-  let hasHl = false
-  for (const s of strokes) {
-    if (s.tool === 'hl') { hasHl = true; continue }
-    if (visible(s)) paintStroke(ctx, s)
-  }
-  if (!hasHl) return
-  // 荧光笔「不叠深」：同页荧光先在不透明离屏层并集（重叠颜色恒定），再以
-  // multiply 一次性合成（压在其下的笔迹透出）；与 PDF 的相乘由 .ink-layer
-  // 的 mix-blend-mode 负责（见 mobile.css）——合起来即「不叠深、不盖字」
-  if (!hlOff) hlOff = document.createElement('canvas')
-  if (hlOff.width !== rg.w) hlOff.width = rg.w
-  if (hlOff.height !== rg.h) hlOff.height = rg.h
-  const octx = hlOff.getContext('2d')
-  octx.setTransform(1, 0, 0, 1, 0, 0)
-  octx.clearRect(0, 0, rg.w, rg.h)
-  octx.setTransform(k, 0, 0, k, -rg.x, -rg.y)
-  for (const s of strokes) if (s.tool === 'hl' && visible(s)) paintStroke(octx, s)
-  ctx.save()
-  ctx.setTransform(1, 0, 0, 1, 0, 0)
-  ctx.globalCompositeOperation = 'multiply'
-  ctx.drawImage(hlOff, 0, 0)
-  ctx.restore()
+  paintStrokesCore(ctx, k, rg, strokes, whole, getHlOff)
 }
 
 function redrawStatic () {
