@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-12
+
+### 版本
+- 版本号 0.12.0 → 0.13.0（versionCode 1300），测试 272 → **294 全绿**，vivo 平板 `PA2353` 真机实测通过
+
 ### 修复与加固（第五轮全量代码审查，批次 A–D，详见 `docs/REVIEW-FIXES.md`）
 - **交互、表冠与弹窗稳定性**：修复换书时旧 `dialDocId` 清空次书章节与回跳锚点残留；修复退场中弹窗吞掉保存 Toast 及 120ms 内双击关闭/重开弹窗竞态；为 `immersive.js`/`mobile.js` 补齐 `window` 级指针回收防止手写笔离屏锁死翻页/沉浸；修复表冠与章节提醒胶囊坐标重叠、表冠多指与外点穿透 `click`、`dial-sound` 连点试听叠音与 `closed` 上下文恢复
 - **手写标注与摘录双核心**：修复段末 `hasEOL` 整句选词手柄消失；修复双指+笔/落定态落笔导致 `penDown` 泄漏冻住工具栏；关预览主动归零 `staticCv`/`hlOff` 离屏画布释放显存；补齐摘录 `lostpointercapture` 与翻页复位 `window.linkDragging`、`commitAppend`/`saveEditor`/`openViewer`/`openEditor` 异步会话竞态、空白页保留跨页选集、右手柄行锚与窄屏标注工具栏断点
