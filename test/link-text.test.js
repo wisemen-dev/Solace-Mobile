@@ -288,3 +288,10 @@ test('placePopoverRect：优先贴选区上方、近顶翻转到下方、满屏�
     left: 300, top: 882, side: 'fallback'
   })
 })
+
+test('splitSentences：标点紧跟 \\n 时不产出零长度幻影句（Batch B）', () => {
+  const s = splitSentences('第一句。\n第二句。\n')
+  assert.equal(s.length, 2)
+  assert.deepEqual(s.map(r => '第一句。\n第二句。\n'.slice(r.start, r.end)), ['第一句。\n', '第二句。\n'])
+  assert.ok(s.every(r => r.end > r.start))
+})

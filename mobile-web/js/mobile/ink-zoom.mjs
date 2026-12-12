@@ -22,6 +22,7 @@ export const clampScale = (s, lo = ZOOM_MIN) => Math.min(ZOOM_MAX, Math.max(lo, 
 // 切换时中点下的页面内容跟着两指中点走（再经 clampFrame 约束，见下）
 export function pinchFrame (s0, d0, mid0, p1, p2) {
   const mid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 }
+  if (!(d0 > 0)) return { scale: s0, r: 1, dx: mid.x - mid0.x, dy: mid.y - mid0.y }
   const scale = clampScale(s0 * Math.hypot(p1.x - p2.x, p1.y - p2.y) / d0, Math.min(ZOOM_MIN, s0))
   return { scale, r: scale / s0, dx: mid.x - mid0.x, dy: mid.y - mid0.y }
 }

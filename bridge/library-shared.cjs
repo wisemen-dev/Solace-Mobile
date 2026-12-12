@@ -45,7 +45,7 @@ function countOpenDay (at, data) {
 // 不暴露在途导入/删除的中间态）；now 注入时钟便于单测
 function getOpenStats (openDays, now) {
   const days = openDays || {}
-  const d = now
+  const d = new Date(now)
   let opens7d = 0
   let opens30d = 0
   for (let i = 0; i < 30; i++) {

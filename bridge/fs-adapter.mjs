@@ -101,8 +101,8 @@ export function createFsAdapter ({ filesystem = Filesystem } = {}) {
           await filesystem.deleteFile({ path: abs(p), directory: DIR })
         }
         return true
-      } catch {
-        return false
+      } catch (err) {
+        return isNotFoundError(err)
       }
     }
   }

@@ -78,16 +78,13 @@ for (const lic of ['OFL.txt', 'LICENSE']) {
 cpSync(join(root, 'mobile-web/css'), join(STAGING, 'css'), { recursive: true })
 cpSync(join(root, 'mobile-web/js'), join(STAGING, 'js'), { recursive: true })
 
-/* ---- 3.5 共享纯函数层（复用优化 C3）：从桌面仓库搬运 library-shared.cjs
-   到 bridge/（git 跟踪的源码树，非 www 产物）。桌面是唯一事实源：
-   两端行为一致靠这一份文件，改共享逻辑只在桌面改、sync 搬运。
-   缺文件显式报错（桌面仓库结构变化时提示），不用锚点（整文件覆盖） ---- */
-if (!existsSync(join(SRC, 'src/main/library-shared.cjs'))) {
+/* ---- 3.5 校验桌面共享纯函数层存在（真正落盘延后到全部 staging 补丁通过后，
+   避免补丁失败时已提前改写 git 跟踪的 bridge/library-shared.cjs，破坏原子性：R5-19） ---- */
+const SHARED_SRC = join(SRC, 'src/main/library-shared.cjs')
+if (!existsSync(SHARED_SRC)) {
   console.error(`桌面仓库缺 src/main/library-shared.cjs（共享纯函数层）——请检查 ${SRC}`)
   process.exit(1)
 }
-cpSync(join(SRC, 'src/main/library-shared.cjs'), join(root, 'bridge/library-shared.cjs'))
-console.log('共享层：bridge/library-shared.cjs ← 桌面 src/main/library-shared.cjs')
 
 /* ---- 4. 移动端补丁（锚点缺失即报错，防上游改动后静默漂移） ---- */
 
@@ -220,6 +217,35 @@ patch('js/pdfjs.js', [
   ['../../../node_modules/pdfjs-dist/standard_fonts/', '../../vendor/pdfjs/standard_fonts/']
 ])
 
+// 平板专有翻页音效风格（dialSound，R5-19）：若上游桌面仓库尚未合入 dialSound，
+// 自动补齐 js/settings.js 的读取与保存绑定；若上游已合入则幂等跳过
+if (!readFileSync(join(STAGING, 'js/settings.js'), 'utf8').includes('DIAL_SOUNDS')) {
+  patch('js/settings.js', [
+    ["const COVER_SIZES = ['small', 'medium', 'large']",
+     "const COVER_SIZES = ['small', 'medium', 'large']\nconst DIAL_SOUNDS = ['mechanical', 'classic', 'paper']"],
+    ["  $('#setDialTick') && ($('#setDialTick').checked = s.dialTick === true)",
+     "  $('#setDialTick') && ($('#setDialTick').checked = s.dialTick === true)\n  $('#setDialSound') && ($('#setDialSound').value = DIAL_SOUNDS.includes(s.dialSound) ? s.dialSound : 'mechanical')"],
+    ["$('#setDialTick')?.addEventListener('change', (e) => save({ dialTick: e.target.checked }))",
+     "$('#setDialTick')?.addEventListener('change', (e) => save({ dialTick: e.target.checked }))\n$('#setDialSound')?.addEventListener('change', (e) => save({ dialSound: e.target.value }))"]
+  ])
+}
+
+// 预准备共享纯函数层内容（所有补丁验证都通过后才写入 bridge/library-shared.cjs）：
+// 兜底上游桌面尚未合入的 dialSound 枚举与 getOpenStats Date 克隆
+let sharedText = readFileSync(SHARED_SRC, 'utf8')
+const sharedCrlf = sharedText.includes('\r\n')
+sharedText = sharedText.replace(/\r\n/g, '\n')
+if (!sharedText.includes('dialSound:')) {
+  const anchor = "  viewMode: ['grid', 'spine', 'shelf']\n}"
+  if (!sharedText.includes(anchor)) {
+    throw new Error('补丁锚点缺失：library-shared.cjs (SETTINGS_ENUMS.viewMode)')
+  }
+  sharedText = sharedText.replace(anchor, "  viewMode: ['grid', 'spine', 'shelf'],\n  dialSound: ['mechanical', 'classic', 'paper']\n}")
+}
+if (sharedText.includes('  const d = now\n')) {
+  sharedText = sharedText.replace('  const d = now\n', '  const d = new Date(now)\n')
+}
+
 
 
 
@@ -266,6 +292,10 @@ try {
   process.exit(1)
 }
 rmSync(WWW_OLD, { recursive: true, force: true })
+
+// 全部 staging 校验与换入完成后再更新共享纯函数层（R5-19）
+writeFileSync(join(root, 'bridge/library-shared.cjs'), sharedCrlf ? sharedText.replace(/\n/g, '\r\n') : sharedText)
+console.log('共享层：bridge/library-shared.cjs ← 桌面 src/main/library-shared.cjs')
 
 console.log(`www/ 同步完成（源：${SRC}）`)
 console.log(`补丁：${Object.entries(patchStats).map(([f, n]) => `${f}×${n}`).join(', ')}（共${Object.values(patchStats).reduce((a, b) => a + b, 0)}）`)

@@ -155,3 +155,11 @@ test('手势画布栅格系数：整页在预算内保持原分辨率，超预�
   const k = gestureK(2710, 3507)
   assert.ok(k < 1 && Math.abs(k * k * 2710 * 3507 - GESTURE_BUDGET) < 1e-3, `系数 ${k}`)
 })
+
+test('pinchFrame：d0 === 0 时不除零产出 NaN/Infinity（Batch B）', () => {
+  const f = pinchFrame(1.5, 0, { x: 100, y: 100 }, { x: 110, y: 120 }, { x: 110, y: 120 })
+  assert.equal(f.scale, 1.5)
+  assert.equal(f.r, 1)
+  assert.equal(f.dx, 10)
+  assert.equal(f.dy, 20)
+})

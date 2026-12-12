@@ -25,12 +25,18 @@ export function createDialSoundPlayer (opts = {}) {
   let whiteBuf = null // 25ms 白噪声缓冲（机械棘齿瞬态）
   let pinkBuf = null  // 180ms 粉红暖噪缓冲（柔和纸页摩擦）
   let lastPlayAt = 0
+  let previewGen = 0
 
   function ensureCtx () {
     const Ctor = getAudioCtxCtor()
     if (!Ctor) return null
-    ac = ac || new Ctor()
-    if (ac.state === 'suspended') ac.resume?.()
+    // R5-45：AudioContext 若被系统/WebView 置为 closed 则重建并作废旧噪声缓冲
+    if (!ac || ac.state === 'closed') {
+      ac = new Ctor()
+      whiteBuf = null
+      pinkBuf = null
+    }
+    if (ac.state === 'suspended') Promise.resolve(ac.resume?.()).catch(() => {})
     return ac
   }
 
@@ -224,11 +230,12 @@ export function createDialSoundPlayer (opts = {}) {
     }
   }
 
-  // 设置页试听：先播一记普通逐页声，155ms 后补一记重刻度声，一次听清轻重层次
+  // 设置页试听：先播一记普通逐页声，155ms 后补一记重刻度声；用代数防连点/快切叠音（R5-45）
   function preview (style = DEFAULT_DIAL_SOUND) {
     const s = normalizeDialSound(style)
+    const gen = ++previewGen
     const ok = play('tick', s, { force: true })
-    if (ok) schedule(() => play('major', s, { force: true }), 155)
+    if (ok) schedule(() => { if (gen === previewGen) play('major', s, { force: true }) }, 155)
     return ok
   }
 

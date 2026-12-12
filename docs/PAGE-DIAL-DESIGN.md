@@ -1,6 +1,6 @@
 # 翻页表盘设计书（PAGE-DIAL-DESIGN）
 
-状态：**已实施验收**（0.10.0–0.12.1 为底部半圆仪表；2026-12 重构为**侧边表冠滚轮 Digital Crown** + 三套可选翻页音效，真机 `PA2353` 实测通过）。
+状态：**已实施验收**（0.10.0–0.12.0 为底部半圆仪表；2026-12 重构为**侧边表冠滚轮 Digital Crown** + 三套可选翻页音效，真机 `PA2353` 实测通过）。
 
 代码构成：
 - `mobile-web/js/mobile/dial-core.mjs`（纯函数：变速齿轮、增量滚动、圆柱 3D 透视刻度、指数衰减惯性、跨章与刻度检测）
@@ -13,10 +13,10 @@
 
 预览中的**右缘侧边翻页表冠**（不压页底正文、单手拇指自然拨动）：
 
-- **入口一（沉浸态右缘直呼）**：屏幕右缘居中的极淡微光把手（`#dialEdge`，宽 22px 隐形触控热区 + 3×44px 竖条微光指示）。按住上下划动 ≥6px 瞬间拉出滚轮并无缝接管同一指针连续滚动；挂 `body.dial-quick`（`immersive.js` 的 `working()` 放行，不弹开顶/底栏），松手惯性停稳 `1150ms` 后自动隐退。
+- **入口一（沉浸态右缘直呼）**：屏幕右缘居中的极淡微光把手（`#dialEdge`，宽 **24px** 隐形触控热区 + **3.5×44px** 竖条微光指示）。按住上下划动 ≥6px 瞬间拉出滚轮并无缝接管同一指针连续滚动；挂 `body.dial-quick`（`immersive.js` 的 `working()` 放行，不弹开顶/底栏），松手惯性停稳 `1150ms` 后自动隐退（内嵌回跳后同样重排自动隐退）。
 - **入口二（常驻展开）**：短点右缘把手 / 点底栏页码区（`.preview-total`「/ N 页」） / 长按底栏 `350ms`（位移 ≥10px 取消，不抢 `#pageJump` 输入框）。常驻态不自动收起，轻点滚轮上半区/下半区可微步 `-1` / `+1` 页。
-- **收起**：点表盘外任意处（overlay 捕获并吞掉本次 `pointerdown`，防穿透翻页或切沉浸）/ 再点 `.preview-total` / Android 返回键（`window.__dialClose` 优先消费并冲刷在途跳页）/ 换书或关闭预览。
-- **创作模式互斥**：`window.inkActive` 或 `window.linkSelecting` 期间拒绝唤出并自动隐藏回跳胶囊；打开表盘时派发 `solace-dial-open`，收起章节总结小条。
+- **收起**：点表盘外任意处（overlay 捕获并吞掉本次 `pointerdown` 及配对合成 `click`，防穿透翻页、误触按钮或切沉浸）/ 再点 `.preview-total` / Android 返回键（`window.__dialClose` 优先消费并冲刷在途跳页）/ 换书或关闭预览。
+- **创作模式互斥**：`window.inkActive` 或 `window.linkSelecting` 期间拒绝唤出并调用 `clearOrigin()` 彻底清空出发页锚点；打开表盘时派发 `solace-dial-open`，收起章节总结小条；章节提醒弹出时派发 `solace-chapter-prompt-show` 令 `#dialReturn` 主动让位不重叠；点 `#btnDialReturnGo` 跳回前派发 `solace-dial-close` 避免误触章节总结。
 - **收起态防隐身拦截**：CSS 强制 `#pageDial:not(.on), #pageDial:not(.on) * { pointer-events: none !important; }`，配合 JS 入口 `if (!open) return` 守卫，杜绝收起态拦截下方工具栏/托盘点击。
 
 ## 2. 形态与视觉
@@ -55,4 +55,4 @@
 
 ## 6. 演进历史
 
-- **0.10.0–0.12.1**：底部中央半圆仪表（两层级长按精调、玻璃化、中心表毂与双轨渐变读数弧）；形态探索原型归档于 `docs/prototype/page-dial-prototype.html`。因弧长短、遮挡页底正文、长按精调操作成本高，于 2026-12 重构为本设计书所述的侧边表冠滚轮。
+- **0.10.0–0.12.0**：底部中央半圆仪表（两层级长按精调、玻璃化、中心表毂与双轨渐变读数弧）；形态探索原型归档于 `docs/prototype/page-dial-prototype.html`。因弧长短、遮挡页底正文、长按精调操作成本高，于 2026-12 重构为本设计书所述的侧边表冠滚轮。

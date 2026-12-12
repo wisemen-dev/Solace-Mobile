@@ -101,7 +101,9 @@ export function createNotes ({ fs, now = () => new Date(), isAlive }) {
     ]
     const page = Math.floor(Number(payload.page))
     const total = Math.floor(Number(payload.total))
-    if (page >= 1 && total >= 1) lines.push(`- 位置：第 ${Math.min(page, total)} / ${total} 页`)
+    if (Number.isFinite(page) && Number.isFinite(total) && page >= 1 && total >= 1) {
+      lines.push(`- 位置：第 ${Math.min(page, total)} / ${total} 页`)
+    }
     lines.push('', '')
     await fs.writeFileAtomicText(notePath(docId, file), lines.join('\n'))
     return { file }

@@ -1136,7 +1136,7 @@
       }
       function getOpenStats(openDays, now) {
         const days = openDays || {};
-        const d = now;
+        const d = new Date(now);
         let opens7d = 0;
         let opens30d = 0;
         for (let i = 0; i < 30; i++) {
@@ -1443,8 +1443,8 @@
             await filesystem.deleteFile({ path: abs(p), directory: DIR });
           }
           return true;
-        } catch {
-          return false;
+        } catch (err) {
+          return isNotFoundError(err);
         }
       }
     };
@@ -1486,8 +1486,21 @@
     return out;
   }
   function base64ToBytes(b64) {
-    const clean = String(b64).replace(/[\r\n\s=]/g, "");
-    const out = new Uint8Array(Math.ceil(clean.length * 3 / 4));
+    if (typeof b64 !== "string") throw new Error("\u975E\u6CD5 base64 \u6570\u636E");
+    const stripped = b64.replace(/[\r\n\s]/g, "");
+    const padIdx = stripped.indexOf("=");
+    let clean;
+    if (padIdx >= 0) {
+      const pad = stripped.slice(padIdx);
+      if (pad !== "=" && pad !== "==" || stripped.length % 4 !== 0) {
+        throw new Error("\u975E\u6CD5 base64 \u6570\u636E");
+      }
+      clean = stripped.slice(0, padIdx);
+    } else {
+      clean = stripped;
+    }
+    if (clean.length % 4 === 1) throw new Error("\u975E\u6CD5 base64 \u6570\u636E");
+    const out = new Uint8Array(Math.floor(clean.length * 3 / 4));
     let o = 0;
     let buf = 0;
     let bits = 0;
@@ -1535,9 +1548,15 @@
     let legacyMigration = null;
     let cleanupQueue = [];
     let docsById = /* @__PURE__ */ new Map();
+    let committedDocsById = /* @__PURE__ */ new Map();
     function rebuildDocIndex() {
       docsById = /* @__PURE__ */ new Map();
       for (const d of data.documents) docsById.set(d.id, d);
+    }
+    function commitSnapshot() {
+      committedData = structuredClone(data);
+      committedDocsById = /* @__PURE__ */ new Map();
+      for (const d of committedData.documents) committedDocsById.set(d.id, d);
     }
     const mutationQ = createSerialQueue();
     function mutate(fn) {
@@ -1585,7 +1604,7 @@
         cleanupQueue = [];
       }
       await retryCleanupQueue();
-      committedData = structuredClone(data);
+      commitSnapshot();
     }
     async function loadRoot(opts = {}) {
       await fs2.mkdirp("files");
@@ -1593,13 +1612,15 @@
       await fs2.mkdirp("textindex");
       if (await fs2.exists("library.json")) {
         const raw = await fs2.readFileText("library.json");
+        let parsed;
         try {
-          data = JSON.parse(raw);
-          assertLibraryShape();
+          parsed = JSON.parse(raw);
+          assertLibraryShape(parsed);
         } catch (err) {
           err.code = "LIBRARY_CORRUPT";
           throw err;
         }
+        data = parsed;
       } else {
         data = {
           version: 1,
@@ -1635,10 +1656,10 @@
       return structuredClone(committedData || data);
     }
     function hasDocument(id) {
-      return docsById.has(String(id));
+      return (committedData ? committedDocsById : docsById).has(String(id));
     }
     function getDocument(id) {
-      const doc = docsById.get(String(id));
+      const doc = (committedData ? committedDocsById : docsById).get(String(id));
       return doc ? structuredClone(doc) : null;
     }
     function getSettings() {
@@ -1753,7 +1774,7 @@
     }
     async function save() {
       await fs2.writeFileAtomicText("library.json", JSON.stringify(data, null, 2));
-      committedData = structuredClone(data);
+      commitSnapshot();
     }
     const stemOf = (name) => String(name || "").replace(/\.[^.\\/]+$/, "");
     function normalizeDocuments() {
@@ -1854,34 +1875,42 @@
         return Promise.reject(new Error("\u4EC5\u652F\u6301 PDF \u6587\u4EF6"));
       }
       return (async () => {
-        const size = Number.isFinite(file.size) ? file.size : bytes.length;
+        const size = Number.isFinite(file.size) && file.size > 0 ? file.size : bytes.length;
         const hash = await sha256(bytes);
         return importWith({ fileName: name, size, hash }, async (dest) => {
           await fs2.writeB64(dest, bytesToBase64(bytes));
         });
       })();
     }
-    function importVia(meta, performCopyAndHash) {
-      return mutate(() => importViaLocked(meta, performCopyAndHash));
-    }
-    async function importViaLocked(meta, performCopyAndHash) {
-      const name = String(meta.fileName || "");
+    async function importVia(meta, performCopyAndHash) {
+      const name = String(meta?.fileName || "");
       if (!name.toLowerCase().endsWith(".pdf")) throw new Error("\u4EC5\u652F\u6301 PDF \u6587\u4EF6");
       const id = randomUUID2();
       const staging = `files/.incoming-${id}.pdf`;
+      let info;
+      try {
+        info = await performCopyAndHash(staging);
+      } catch (err) {
+        await fs2.rm(staging);
+        throw err;
+      }
+      const size = Math.floor(Number(info?.size));
+      const hash = String(info?.hash || "");
+      if (!Number.isFinite(size) || size <= 0 || !hash) {
+        await fs2.rm(staging);
+        throw new Error("\u6587\u4EF6\u5185\u5BB9\u4E3A\u7A7A\u6216\u8BFB\u53D6\u5931\u8D25\uFF0C\u672A\u5BFC\u5165");
+      }
+      try {
+        return await mutate(() => importViaCommit({ id, name, staging, size, hash }));
+      } catch (err) {
+        await fs2.rm(staging);
+        throw err;
+      }
+    }
+    async function importViaCommit({ id, name, staging, size, hash }) {
       const target = `files/${id}.pdf`;
       let committed = false;
       try {
-        let info;
-        try {
-          info = await performCopyAndHash(staging);
-        } catch (err) {
-          await fs2.rm(staging);
-          throw err;
-        }
-        const size = Math.floor(Number(info.size));
-        const hash = String(info.hash || "");
-        if (!Number.isFinite(size) || size <= 0 || !hash) throw new Error("\u6587\u4EF6\u5185\u5BB9\u4E3A\u7A7A\u6216\u8BFB\u53D6\u5931\u8D25\uFF0C\u672A\u5BFC\u5165");
         const dup = await findDuplicateAndBackfill(hash, size);
         if (dup) {
           const err = new Error(`\u4E0E\u5DF2\u5165\u5E93\u7684\u300A${dup.title}\u300B\u5185\u5BB9\u76F8\u540C`);
@@ -1921,6 +1950,7 @@
       }
     }
     function applyDocPatch(doc, patch) {
+      if (!patch || typeof patch !== "object") return;
       if ("title" in patch) {
         const t = String(patch.title == null ? "" : patch.title).trim();
         doc.title = t || stemOf(doc.fileName) || "\u672A\u547D\u540D\u6587\u6863";
@@ -2117,7 +2147,7 @@
       const doc = findDoc(id);
       page = Math.floor(Number(page));
       totalPages = Math.floor(Number(totalPages));
-      if (!(page >= 1) || !(totalPages >= 1)) return structuredClone(doc);
+      if (!Number.isFinite(page) || !Number.isFinite(totalPages) || page < 1 || totalPages < 1) return structuredClone(doc);
       doc.progress = { page: Math.min(page, totalPages), totalPages, at: now().toISOString() };
       await save();
       return structuredClone(doc);
@@ -2209,11 +2239,20 @@
           entries[id] = e;
         }
         if (!invalid) return { version: 1, entries };
+        let archived = false;
         try {
           await fs2.rename("textindex/index.json", await nextCorruptName("textindex/index.json"));
+          archived = true;
         } catch {
         }
-        return { version: 1, entries };
+        const cleaned = { version: 1, entries };
+        if (archived && Object.keys(entries).length) {
+          try {
+            await fs2.writeFileAtomicText("textindex/index.json", JSON.stringify(cleaned));
+          } catch {
+          }
+        }
+        return cleaned;
       }
       try {
         await fs2.rename("textindex/index.json", await nextCorruptName("textindex/index.json"));
@@ -2283,23 +2322,25 @@
     }
     async function readShardPages(id) {
       const cached = shardCache.get(id);
-      if (cached) return cached.pages;
+      if (cached) return { status: "ok", pages: cached.pages };
       let raw;
       try {
         raw = await fs2.readFileText(`textindex/${id}.json`);
       } catch (err) {
-        if (isNotFoundError(err)) return null;
+        if (isNotFoundError(err)) return { status: "missing" };
         throw err;
       }
       let obj;
       try {
         obj = JSON.parse(raw);
       } catch {
-        return null;
+        return { status: "corrupt" };
       }
-      if (!obj || !Array.isArray(obj.pages)) return null;
+      if (!obj || !Array.isArray(obj.pages) || !obj.pages.every((p) => typeof p === "string")) {
+        return { status: "corrupt" };
+      }
       cacheShard(id, obj.pages);
-      return obj.pages;
+      return { status: "ok", pages: obj.pages };
     }
     let latestSearchToken = 0;
     async function searchTextIndex(kw, token) {
@@ -2310,7 +2351,7 @@
       });
       else await mutate(() => migrateLegacyTextIndex());
       if (token !== void 0 && token !== latestSearchToken) return {};
-      const live = new Set(data.documents.map((d) => d.id));
+      const live = new Set((committedData || data).documents.map((d) => d.id));
       const hits = {};
       const stale = [];
       const staleMeta = /* @__PURE__ */ new Map();
@@ -2318,14 +2359,15 @@
       for (let i = 0; i < ids.length; i++) {
         if (token !== void 0 && token !== latestSearchToken) return {};
         const id = ids[i];
-        let pages;
+        let shard;
         try {
-          pages = await readShardPages(id);
+          shard = await readShardPages(id);
         } catch {
           continue;
         }
         if (token !== void 0 && token !== latestSearchToken) return {};
-        if (pages) {
+        if (shard.status === "ok") {
+          const pages = shard.pages;
           for (let n = 0; n < pages.length; n++) {
             if (pages[n].includes(needle)) {
               hits[id] = n + 1;
@@ -2333,7 +2375,7 @@
             }
           }
         } else {
-          stale.push(id);
+          stale.push({ id, reason: shard.status });
           staleMeta.set(id, textIndexMeta.entries[id]);
         }
         if ((i & 15) === 15) {
@@ -2344,9 +2386,13 @@
       if (stale.length) {
         mutate(async () => {
           let changed = false;
-          for (const id of stale) {
+          for (const { id, reason } of stale) {
             if (textIndexMeta.entries[id] !== staleMeta.get(id)) continue;
-            if (await fs2.exists(`textindex/${id}.json`)) continue;
+            if (reason === "missing") {
+              if (await fs2.exists(`textindex/${id}.json`)) continue;
+            } else {
+              await fs2.rm(`textindex/${id}.json`);
+            }
             delete textIndexMeta.entries[id];
             dropShardCache(id);
             changed = true;
@@ -2539,9 +2585,15 @@
       await save();
       return true;
     }
+    const MOBILE_DIAL_SOUNDS = ["mechanical", "classic", "paper"];
     async function updateSettings(patch) {
       if (typeof data.settings !== "object" || data.settings === null || Array.isArray(data.settings)) data.settings = {};
-      const changed = import_library_shared.default.applySettingsPatch(data.settings, patch || {});
+      const safePatch = patch && typeof patch === "object" ? patch : {};
+      let changed = import_library_shared.default.applySettingsPatch(data.settings, safePatch);
+      if (!import_library_shared.default.SETTINGS_ENUMS?.dialSound && "dialSound" in safePatch && MOBILE_DIAL_SOUNDS.includes(safePatch.dialSound) && data.settings.dialSound !== safePatch.dialSound) {
+        data.settings.dialSound = safePatch.dialSound;
+        changed = true;
+      }
       if (changed) await save();
       return structuredClone(data.settings);
     }
@@ -2660,7 +2712,9 @@
       ];
       const page = Math.floor(Number(payload.page));
       const total = Math.floor(Number(payload.total));
-      if (page >= 1 && total >= 1) lines.push(`- \u4F4D\u7F6E\uFF1A\u7B2C ${Math.min(page, total)} / ${total} \u9875`);
+      if (Number.isFinite(page) && Number.isFinite(total) && page >= 1 && total >= 1) {
+        lines.push(`- \u4F4D\u7F6E\uFF1A\u7B2C ${Math.min(page, total)} / ${total} \u9875`);
+      }
       lines.push("", "");
       await fs2.writeFileAtomicText(notePath(docId, file), lines.join("\n"));
       return { file };
@@ -2935,6 +2989,7 @@
   var SolaceNative = registerPlugin("SolaceNative");
   async function findApps(keyword) {
     const r = await SolaceNative.findApps({ keyword: String(keyword || "") });
+    if (r && r.error) throw new Error(r.error);
     return r.apps || [];
   }
   var OLIB_KEYWORDS = ["olib", "open_library", "openlibrary", "open library"];
@@ -2957,7 +3012,7 @@
   }
   async function pickFolder() {
     const r = await SolaceNative.pickFolder();
-    if (r && !r.canceled) {
+    if (r && !r.canceled && (!r.name || r.name === "\u6240\u9009\u6587\u4EF6\u5939")) {
       try {
         const tail = decodeURIComponent(String(r.uri)).split("/").filter(Boolean).pop() || "";
         const name = tail.replace(/^primary:/, "").split("/").pop();
@@ -3152,11 +3207,11 @@
           }
         }
         await saveState();
+        lastScanAt = Date.now();
       } catch (err) {
         reportError(`\u81EA\u52A8\u5165\u5E93\uFF1A${err && err.message || err}\uFF08\u53EF\u5230\u8BBE\u7F6E \u2192 \u8D44\u6599\u5E93 \u91CD\u65B0\u9009\u62E9\u6587\u4EF6\u5939\uFF09`);
       } finally {
         scanning = false;
-        lastScanAt = Date.now();
         settleSignal?.();
       }
     }
@@ -3347,7 +3402,7 @@
     // 设置
     updateSettings: gate(async (patch) => {
       const s2 = await lib.updateSettings(patch);
-      if ("watchEnabled" in patch || "watchTreeUri" in patch) {
+      if (patch && typeof patch === "object" && ("watchEnabled" in patch || "watchTreeUri" in patch)) {
         watch.scan({ force: true }).catch(() => {
         });
       }
@@ -3444,7 +3499,7 @@
   });
   App.addListener("appStateChange", ({ isActive }) => {
     if (isActive) {
-      watch.scan().catch(() => {
+      ready.then(() => watch.scan()).catch(() => {
       });
       return;
     }
@@ -3455,20 +3510,66 @@
     const origShowModal = HTMLDialogElement.prototype.showModal;
     HTMLDialogElement.prototype.showModal = function(...args) {
       origShowModal.apply(this, args);
-      if (!dialogStack.includes(this)) dialogStack.push(this);
+      const idx = dialogStack.indexOf(this);
+      if (idx >= 0) dialogStack.splice(idx, 1);
+      dialogStack.push(this);
     };
     document.addEventListener("close", (e) => {
       const i = dialogStack.indexOf(e.target);
       if (i >= 0) dialogStack.splice(i, 1);
     }, true);
   }
+  function topOpenDialog() {
+    while (dialogStack.length) {
+      const d = dialogStack[dialogStack.length - 1];
+      if (d && d.open && d.isConnected !== false) return d;
+      dialogStack.pop();
+    }
+    return null;
+  }
   var lastBackAt = 0;
   App.addListener("backButton", () => {
-    const dlg = dialogStack[dialogStack.length - 1];
+    const dlg = topOpenDialog();
     if (dlg) {
       const ev = new CustomEvent("solace-close-request", { cancelable: true });
       dlg.dispatchEvent(ev);
       if (!ev.defaultPrevented) dlg.close();
+      lastBackAt = 0;
+      return;
+    }
+    const overlay = document.getElementById("previewOverlay");
+    if (overlay && !overlay.hidden) {
+      if (window.__dialClose?.()) {
+        lastBackAt = 0;
+        return;
+      }
+      if (window.__toolsClose?.()) {
+        lastBackAt = 0;
+        return;
+      }
+      if (window.linkSelecting) {
+        window.dispatchEvent(new CustomEvent("solace-link-cancel-request"));
+        lastBackAt = 0;
+        return;
+      }
+      if (window.inkActive) {
+        window.dispatchEvent(new CustomEvent("solace-ink-exit-request"));
+        lastBackAt = 0;
+        return;
+      }
+      const tocPanel = document.getElementById("tocPanel");
+      if (tocPanel && !tocPanel.hidden) {
+        tocPanel.hidden = true;
+        lastBackAt = 0;
+        return;
+      }
+      const notesPanel = document.getElementById("notesPanel");
+      if (notesPanel && !notesPanel.hidden) {
+        document.getElementById("btnNotes")?.click();
+        lastBackAt = 0;
+        return;
+      }
+      document.getElementById("btnPreviewClose")?.click();
       lastBackAt = 0;
       return;
     }
@@ -3480,30 +3581,6 @@
         moreTrigger.classList.remove("on");
         moreTrigger.setAttribute("aria-expanded", "false");
       }
-      lastBackAt = 0;
-      return;
-    }
-    if (window.__dialClose?.()) {
-      lastBackAt = 0;
-      return;
-    }
-    if (window.__toolsClose?.()) {
-      lastBackAt = 0;
-      return;
-    }
-    if (window.linkSelecting) {
-      window.dispatchEvent(new CustomEvent("solace-link-cancel-request"));
-      lastBackAt = 0;
-      return;
-    }
-    if (window.inkActive) {
-      window.dispatchEvent(new CustomEvent("solace-ink-exit-request"));
-      lastBackAt = 0;
-      return;
-    }
-    const overlay = document.getElementById("previewOverlay");
-    if (overlay && !overlay.hidden) {
-      document.getElementById("btnPreviewClose")?.click();
       lastBackAt = 0;
       return;
     }

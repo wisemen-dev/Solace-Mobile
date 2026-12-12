@@ -253,10 +253,8 @@ bridge/boot.mjs（直接改）
   重复确认；改正文走「✎ 编辑」专路）：
   1. 与现有摘录完全相同（页+文字+起点 hint）的选区跳过；全重复 → toast、
      留在选词不写盘
-  2. 读 md + `parseRecordMd`：非降级 → `writeNote(generateRecordMd(合并摘录,
-     原正文))` 重建 md 头；降级 → md 原样不动、仅写侧车（与编辑器降级语义
-     一致：不重建被外改的摘录区）
-  3. `setNoteLinkEntry(合并后)` → 刷新标记 → toast → 重开查看器展示新列表
+  2. 先写侧车 `setNoteLinkEntry(合并后)`（与编辑器保存统一「先侧车后 md」顺序，避免侧车失败留下孤儿摘录头），再读 md + `parseRecordMd`：非降级 → `writeNote(generateRecordMd(合并摘录, 原正文))` 重建 md 头；降级 → md 原样不动、仅写侧车（与编辑器降级语义一致：不重建被外改的摘录区）
+  3. 刷新标记 → toast → 复核仍在同书且未进标注后再重开查看器展示新列表
 - 保存等待期间冻结托盘（防重复併入并发写）；失败留在选词可重试（幂等）
 - 取消/返回键/预览关闭：会话作废（appendTarget 清空），回阅读模式
 - 追加会话中点已链接句：照旧打开（现为查看器），关闭后回选词、选集保留
@@ -304,13 +302,13 @@ bridge/boot.mjs（直接改）
 
 | 动作 | 链路（实施值） |
 |---|---|
-| 创建 | [完成]→编辑器→[保存]→`createNote`（取时间戳名）→ `writeNote`（`generateRecordMd` 重建 md）→ `setNoteLinkEntry`（写侧车）→ 刷新标记/列表（派发 `solace-note-saved`）→ 退出选词 |
-| 编辑 | 点标记 → 读 md（`parseRecordMd` 解析）+ 侧车 → 编辑器 → [保存] → `writeNote` + `setNoteLinkEntry`（重写两者，幂等） |
+| 创建 | [完成]→编辑器→[保存]→`createNote`（取时间戳名）→ `setNoteLinkEntry`（先写侧车）→ `writeNote`（`generateRecordMd` 重建 md）→ 派发 `solace-note-saved`、退出选词并刷新标记 |
+| 编辑 | 点标记 → 读 md（`parseRecordMd` 解析）+ 侧车 → 编辑器 → [保存] → `setNoteLinkEntry` + `writeNote`（先侧车后 md，幂等） |
 | 删除 | 面板删除 → `trashNote`（扩展清侧车）+ notespanel 删除回调钩子 → 渲染侧清缓存并重绘标记 |
 | 全移除摘录 | [保存] → `setNoteLinkEntry(…, null)` 删条目 → md 同步退化成普通笔记（正文保留） |
 | 失败 | 任一步失败 → 报错、留在编辑器可重试；重试幂等（create 成功后即转 edit 态，不重复建文件） |
 
-- 无防抖需求：记录保存是显式动作（按钮）；写入顺序 .md 先、侧车后；侧车失败 → 抛错（md 已更新，重试重写两者）
+- 无防抖需求：记录保存是显式动作（按钮）；写入顺序自第四轮审查起统一为**先侧车、后 `.md`**（侧车失败时 `.md` 未被改写、不留无法剪除的摘录头；`.md` 失败时重试幂等重写两者）。
 
 ## 9. 桥接层改动
 
@@ -590,3 +588,13 @@ slop 即派 pointercancel，边界处也一样）——2026-11-21 按验证报�
 - 沉浸动画柔化与封面卡瘦身（同期另两项优化）见 CHANGELOG 0.9.1，规格
   归属各自模块（immersive/mobile.css、桌面 app.js isMobile 分支），不
   在本设计书范围。
+
+## 修订记（2026-12 防误触翻页、动态浮层与第五轮审查加固）
+
+- **防误触与托盘翻页**：摘录模式禁用单指滑动与放大态 `pan-x` 边界翻页（`mobile.js` 同步拦截 `touchstart/touchend`）；非选词态点/划 `.lnk` 标记让位不翻页；`#linkTray` 内置轻量 `‹ 页码 ›` 翻页钮承接跨页摘录。
+- **动态就近确认条与色板**：`placePopoverRect` 按选区矩形自动摆在上方/下方，消除底部三层叠罗汉；视觉色温接入 `--float-surface` 与主题 `--action`。
+- **第五轮审查修复**：
+  - `hasEOL` 段末/行末整句选区自动剥除首尾空白，修复调整手柄因尾端落 `\n` 整组消失（`R5-08`），`splitSentences` 跳过标点后换行不再产出空句；
+  - 选词与手柄拖动补齐 `lostpointercapture` 清理与 `setPointerCapture`，`buildLayer` 翻页同步复位 `window.linkDragging`（`R5-10`）；
+  - 右手柄行锚改取 `b - 1`（`R5-35`）；翻到纯图片/空白页时保留已收集的多页摘录（`R5-38`）；
+  - `commitAppend` / `saveEditor` / `openViewer` / `openEditor` 补齐会话与按钮态竞态守卫（`R5-31`、`R5-32`、`R5-34`）。

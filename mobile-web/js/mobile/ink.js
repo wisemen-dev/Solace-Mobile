@@ -454,6 +454,9 @@ window.addEventListener('solace-ink-close', async () => {
   document.body.classList.remove('ink-active') // setActive 之外的直排复位，光环类不能漏同步
   layer.hidden = true
   layer.classList.remove('ink-passive')
+  // R5-36：关预览同步释放离屏静态层与荧光合成层位图（可省 ~80 MB 显存/RAM）
+  if (staticCv) { staticCv.width = 0; staticCv.height = 0; region = null }
+  if (hlOff) { hlOff.width = 0; hlOff.height = 0 }
   syncToolbarVisibility()
   // 先冲刷再决定是否弃模型：flushSave 可能先补写重试队列（含 await），
   // 若提前同步重置 loadedDoc，守卫会把当前脏书拦下——笔迹静默丢失。
@@ -614,17 +617,19 @@ async function flushSave () {
     } else break
   }
   if (!dirty || !lastLayout || loadedDoc !== lastLayout.docId || loadState !== 'ready') return
+  const docId = loadedDoc
+  const data = book
   dirty = false
   // book 传引用：写盘在途的落笔会原样进入本次写（数据层串行化+同步
-  // stringify 保证不撕裂）；失败置回 dirty 由防抖重试
+  // stringify 保证不撕裂）；失败仅在仍属同一本书时置回 dirty（R5-33，防污染新书）
   const p = (async () => {
-    const ok = await doWrite(loadedDoc, book)
-    if (!ok) dirty = true
+    const ok = await doWrite(docId, data)
+    if (!ok && loadedDoc === docId) dirty = true
   })()
   pendingWrite = p
   p.finally(() => { if (pendingWrite === p) pendingWrite = null })
   await p
-  if (dirty) scheduleSave()
+  if (dirty && loadedDoc === docId) scheduleSave()
 }
 
 /* ================= 撤销/重做（会话级操作栈） ================= */
@@ -760,13 +765,16 @@ function onDown (e) {
   }
   if (e.button !== undefined && e.button !== 0) return
   if (suspendDrawing()) return
+  if (settling) return // 落定期间不起笔、不进入新的导航（R5-09：须先于 penDown 置位）
   const touch = e.pointerType === 'touch'
   if (e.pointerType === 'pen') {
-    penDown = true
     if (nav) endNav(true) // 手写笔落下：导航立即结束并提交（抬笔后捏合恢复可用）
+    if (settling) return  // endNav(true) 进入落定态：不得提前置 penDown 致无捕获泄漏
+    penDown = true
   } else if (touch && penDown) return // 手掌：笔在屏，绘制与导航都让位
-  if (settling) return // 落定期间不起笔、不进入新的导航
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, touch })
+  // R5-09：所有入账指针（含第二指/手写笔）均先建指针捕获，保证层外抬起能经 onUp/lostpointercapture 清理
+  try { layer.setPointerCapture?.(e.pointerId) } catch { /* 合成事件无真实指针，可忽略 */ }
   if (pointers.size >= 2) {
     // 第二指落下：进行中的笔画作废、擦除结算，进入双指导航（单指手势在本层
     // 已全部让位）。只跟踪最先的两根触摸指，第三指忽略
@@ -783,7 +791,6 @@ function onDown (e) {
     return
   }
   e.preventDefault()
-  try { layer.setPointerCapture?.(e.pointerId) } catch { /* 合成事件无真实指针，可忽略 */ }
   setToolbarFaded(true)
   if (tool === 'eraser') {
     erasing = { ptr: e.pointerId, page: String(lastLayout.page), docId: lastLayout.docId, origins: new Map(), segOrigin: new Map() }
@@ -827,11 +834,11 @@ function startStroke (e, r) {
 function onMove (e) {
   const p = pointers.get(e.pointerId)
   if (p) { p.x = e.clientX; p.y = e.clientY }
-  moveCursor(e)
   if (nav) {
     if (nav.ids.includes(e.pointerId)) onNavMove()
     return
   }
+  if (active && !settling && pointers.size <= 1) moveCursor(e)
   if (erasing) {
     if (e.pointerId !== erasing.ptr) return
     // 退出/暂挂复查（第四轮审查，同下方 drawing 分支）：退出后模型已随退出
@@ -1291,7 +1298,7 @@ function strokeBox (s) {
       if (pt.y > b.y1) b.y1 = pt.y
     }
   }
-  if (b) { const h = s.width / 2 + 1; b.x0 -= h; b.y0 -= h; b.x1 += h; b.y1 += h }
+  if (b) { const h = (s.tool === 'hl' ? 0.5 : 0.75) * s.width + 1; b.x0 -= h; b.y0 -= h; b.x1 += h; b.y1 += h }
   bboxCache.set(s, b)
   return b
 }
@@ -1404,7 +1411,7 @@ function pinchCheck (n) {
   if (n.mode !== 'pan') return
   const [a, b] = n.ids.map(id => pointers.get(id))
   const dist = Math.hypot(a.x - b.x, a.y - b.y)
-  if (Math.abs(dist - n.dist0) > Math.max(16, n.dist0 * 0.05)) beginTransform({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, dist)
+  if (Math.abs(dist - n.dist0) > Math.max(16, n.dist0 * 0.05)) beginTransform({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, Math.max(dist, 1))
 }
 
 // 切到变换模式：从此不再动滚动条。比例与平移写进 CSS 变量，PDF 画布、墨迹层、
@@ -1614,7 +1621,12 @@ function takeSnapshot (m, n) {
     ctx.drawImage(src, 0, 0, lastLayout.cssW * n.r, lastLayout.cssH * n.r)
   }
   put(pdfCanvas)
-  if (gestureCv.width) put(gestureCv)
+  if (gestureCv.width) {
+    ctx.save()
+    ctx.globalCompositeOperation = 'multiply'
+    put(gestureCv)
+    ctx.restore()
+  }
 }
 
 /* ---- 活动笔画：小画布 + 增量折线 ---- */

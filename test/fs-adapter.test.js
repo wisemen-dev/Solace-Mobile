@@ -48,3 +48,17 @@ test('mkdirp 只忽略已存在，写入目录的真故障必须上抛', async (
     else await fs.mkdirp('files')
   }
 })
+
+test('rm 在 stat 后遭遇并发已删（ENOENT/0008）仍返回 true，真实 IO 故障返回 false', async () => {
+  const fsMissing = createFsAdapter({ filesystem: {
+    stat: async () => ({ type: 'file' }),
+    deleteFile: async () => { throw missing }
+  } })
+  assert.equal(await fsMissing.rm('annotations/book.json'), true)
+
+  const fsIo = createFsAdapter({ filesystem: {
+    stat: async () => ({ type: 'file' }),
+    deleteFile: async () => { throw ioError }
+  } })
+  assert.equal(await fsIo.rm('annotations/book.json'), false)
+})

@@ -20,8 +20,22 @@ export function bytesToBase64 (bytes) {
 }
 
 export function base64ToBytes (b64) {
-  const clean = String(b64).replace(/[\r\n\s=]/g, '')
-  const out = new Uint8Array(Math.ceil(clean.length * 3 / 4))
+  if (typeof b64 !== 'string') throw new Error('非法 base64 数据')
+  const stripped = b64.replace(/[\r\n\s]/g, '')
+  // 校验 padding 合法性（禁止中间出现 '=' 或余 1 字符无法构成完整字节）
+  const padIdx = stripped.indexOf('=')
+  let clean
+  if (padIdx >= 0) {
+    const pad = stripped.slice(padIdx)
+    if ((pad !== '=' && pad !== '==') || stripped.length % 4 !== 0) {
+      throw new Error('非法 base64 数据')
+    }
+    clean = stripped.slice(0, padIdx)
+  } else {
+    clean = stripped
+  }
+  if (clean.length % 4 === 1) throw new Error('非法 base64 数据')
+  const out = new Uint8Array(Math.floor(clean.length * 3 / 4))
   let o = 0
   let buf = 0
   let bits = 0

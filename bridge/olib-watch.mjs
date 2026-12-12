@@ -191,11 +191,12 @@ export function createWatch ({ lib, fs, getSettings, listFiles = listPdfs, copyF
         }
       }
       await saveState()
+      // 仅在扫描完整结束时刷新节流时间戳（R5-25）：瞬时故障或中途取消不烧掉 30s 窗口
+      lastScanAt = Date.now()
     } catch (err) {
       reportError(`自动入库：${(err && err.message) || err}（可到设置 → 资料库 重新选择文件夹）`)
     } finally {
       scanning = false
-      lastScanAt = Date.now()
       settleSignal?.()
     }
   }

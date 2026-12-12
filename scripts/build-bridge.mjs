@@ -36,6 +36,7 @@ function replaceDir (src, dst, keep = []) {
     if (hadOld && !existsSync(dst)) {
       try { renameSync(old, dst) } catch { /* 回滚失败：old 是完整副本 */ }
     }
+    try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 清理失败忽略 */ }
     console.error(`移动端资产换入失败（${dst}）：${err.message}`)
     process.exit(1)
   }

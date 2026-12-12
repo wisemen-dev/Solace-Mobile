@@ -17,31 +17,50 @@
 export function installDialogMotion () {
   if (typeof HTMLDialogElement === 'undefined') return // node 测试桩
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-  const orig = HTMLDialogElement.prototype.close
-  if (orig.name === 'solaceWrappedClose') return // 防重复安装
-  const wrapped = function (...args) {
-    if (!this.open || this.dataset.leaving === '1') return orig.call(this, ...args)
+  const origClose = HTMLDialogElement.prototype.close
+  if (origClose.name === 'solaceWrappedClose') return // 防重复安装
+  const origShowModal = HTMLDialogElement.prototype.showModal
+  // 记录每个正在退场动画中的 dialog 对应的冲刷回调：二次 close() 或退场期内
+  // 立即 showModal() 时先同步清掉旧定时器与 .dlg-leave，防止旧定时器强关新弹窗
+  // 或因 open 仍为 true 触发 InvalidStateError（第五轮审查 R5-15）
+  const pendingFinish = new WeakMap()
+
+  const wrappedClose = function (...args) {
+    if (pendingFinish.has(this)) {
+      pendingFinish.get(this)(args)
+      return
+    }
+    if (!this.open) return origClose.apply(this, args)
     this.dataset.leaving = '1'
     this.classList.add('dlg-leave')
     let done = false
-    const finish = () => {
+    let timer = 0
+    const finish = (overrideArgs) => {
       if (done) return
       done = true
+      clearTimeout(timer)
+      pendingFinish.delete(this)
       this.removeEventListener('animationend', onEnd)
       this.classList.remove('dlg-leave')
       delete this.dataset.leaving
-      orig.call(this, ...args)
+      origClose.apply(this, overrideArgs || args)
     }
     // 只认 dlg-out（全量审查 P3）：对话框落在 180ms 进场动画内被关闭时，
     // 进场动画的 animationend 会先到——不校验名字会被它提前 finish、跳过
     // 退场动画直接消失；子元素动画同理（once 不再适用，手动摘除）
     const onEnd = (e) => { if (e.target === this && e.animationName === 'dlg-out') finish() }
+    pendingFinish.set(this, finish)
     this.addEventListener('animationend', onEnd)
-    setTimeout(finish, 160)
+    timer = setTimeout(finish, 160)
+  }
+  const wrappedShowModal = function (...args) {
+    if (pendingFinish.has(this)) pendingFinish.get(this)()
+    return origShowModal.apply(this, args)
   }
   // 具名便于上面的防重复安装判断（minifier 后仍稳定）
-  Object.defineProperty(wrapped, 'name', { value: 'solaceWrappedClose' })
-  HTMLDialogElement.prototype.close = wrapped
+  Object.defineProperty(wrappedClose, 'name', { value: 'solaceWrappedClose' })
+  HTMLDialogElement.prototype.close = wrappedClose
+  HTMLDialogElement.prototype.showModal = wrappedShowModal
   // Esc/requestClose 路径：捕获相拦 cancel（不冒泡），交给包装 close 走退场
   document.addEventListener('cancel', (e) => {
     const dlg = e.target

@@ -9,7 +9,10 @@ import { fileURLToPath } from 'node:url'
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
 const JAVA_HOME = process.env.JAVA_HOME || 'E:/Android/Studio/jbr' // 默认作者本机 JDK 21
-const GRADLE_USER_HOME = process.env.GRADLE_USER_HOME || 'E:/Android/GradleHome' // 默认 E 盘缓存
+const DEFAULT_GRADLE_HOME = 'E:/Android/GradleHome'
+// 仅在显式配置环境变量或作者本机 E 盘缓存目录存在时覆写 GRADLE_USER_HOME（R5-51），
+// 其他机器/非 Windows 环境回退 Gradle 默认目录，不再因盘符不存在失败
+const GRADLE_USER_HOME = process.env.GRADLE_USER_HOME || (existsSync(DEFAULT_GRADLE_HOME) ? DEFAULT_GRADLE_HOME : '')
 const ANDROID_HOME = process.env.ANDROID_HOME || 'E:/Android/Sdk'
 
 for (const [name, p] of [['JAVA_HOME', JAVA_HOME], ['ANDROID_HOME', ANDROID_HOME]]) {
@@ -24,18 +27,24 @@ const isWin = process.platform === 'win32'
 const cmd = isWin ? 'cmd' : './gradlew'
 const args = isWin ? ['/c', 'gradlew.bat', task, '--stacktrace'] : [task, '--stacktrace']
 
+const env = {
+  ...process.env,
+  JAVA_HOME,
+  ANDROID_HOME,
+  ANDROID_SDK_ROOT: ANDROID_HOME
+}
+if (GRADLE_USER_HOME) env.GRADLE_USER_HOME = GRADLE_USER_HOME
+
 const r = spawnSync(cmd, args, {
   cwd: join(root, 'android'),
   stdio: 'inherit',
-  env: {
-    ...process.env,
-    JAVA_HOME,
-    GRADLE_USER_HOME,
-    ANDROID_HOME,
-    ANDROID_SDK_ROOT: ANDROID_HOME
-  }
+  env
 })
 
+if (r.error) {
+  console.error(`Gradle 启动失败：${r.error.message}`)
+  process.exit(1)
+}
 if (r.status !== 0) process.exit(r.status || 1)
 const outDir = join(root, 'android/app/build/outputs/apk', task === 'assembleRelease' ? 'release' : 'debug')
 if (task === 'assembleRelease') {

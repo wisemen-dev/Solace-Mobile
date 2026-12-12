@@ -56,6 +56,7 @@ function initDial () {
   let total = 0
   let page = 1
   let floatPage = 1     // 连续浮点页码（驱动滚轮丝滑滚动与惯性）
+  let lastDocId = null  // 最近布局对应的文档 ID（无条件跟踪，防止换书漏清章节）
   let dialDocId = null
   let chapters = []     // 本书顶级章节 [{ title, page }]
   let chapterSet = new Set()
@@ -69,11 +70,11 @@ function initDial () {
   let tickOn = false    // 设置 dialTick
   let soundStyle = DEFAULT_DIAL_SOUND // 设置 dialSound（mechanical / classic / paper）
   const sound = createDialSoundPlayer()
-  let lastTickPage = 0
   let curGear = gearForPull(0, 100)
 
   // 手势与惯性状态
   let drag = null       // { id, startX, startY, lastY, t0, moved, samples: [{t,p}] }
+  let edgePtr = null    // 右缘把手活动指针 { id, x, y, t, active }（提升到作用域便于 close/关预览清）
   let momRaf = 0
   let momVel = 0
   let momLastT = 0
@@ -113,6 +114,8 @@ function initDial () {
     sound.preview(pick)
   })
   window.addEventListener('solace-settings', (e) => applySoundSettings(e.detail))
+  // 启动时预载一次音效设置，避免首次右缘直呼首帧无声
+  window.solace.getLibrary().then((d) => applySoundSettings(d?.settings)).catch(() => {})
 
   function feedbackOnPage (from, to) {
     if (from === to) return
@@ -127,7 +130,6 @@ function initDial () {
         clearTimeout(chapFlashTimer)
         chapFlashTimer = setTimeout(() => hudChap?.classList.remove('flash'), 320)
       }
-      lastTickPage = to
       return
     }
     const minor = curGear.level === 0 ? 1 : curGear.level === 1 ? 5 : 10
@@ -137,7 +139,6 @@ function initDial () {
       beep(isMaj ? 'major' : 'tick')
       if (isMaj) { try { navigator.vibrate?.(4) } catch { /* 忽略 */ } }
     }
-    lastTickPage = to
   }
 
   /* ---- 实时翻页节流 ---- */
@@ -241,7 +242,11 @@ function initDial () {
       e.stopPropagation()
       const target = originPage
       clearOrigin()
-      if (target >= 1 && target <= total) jumpPage(target)
+      if (target >= 1 && target <= total) {
+        // R5-40：通知 chapter-prompt 本次为程序化回跳，不误判成向前跨章读完
+        window.dispatchEvent(new CustomEvent('solace-dial-close', { detail: { page: target } }))
+        jumpPage(target)
+      }
     })
     returnEl.querySelector('#btnDialReturnX')?.addEventListener('click', (e) => {
       e.stopPropagation()
@@ -252,7 +257,7 @@ function initDial () {
   function showReturnPillIfNeeded () {
     if (!originPage || originDocId !== window.currentPreviewId) return
     if (Math.abs(page - originPage) < 2) { clearOrigin(); return }
-    if (window.inkActive || window.linkSelecting) { hideReturnPill(); return }
+    if (window.inkActive || window.linkSelecting) { clearOrigin(); return }
     ensureReturnPill()
     if (returnBtn) returnBtn.textContent = `↩ 回到 P.${originPage}`
     returnEl.hidden = false
@@ -270,6 +275,8 @@ function initDial () {
     flushJumpNow()
     clearOrigin()
     render()
+    // R5-43：dial-quick 态回跳后重新安排自动收起，避免滚轮滞留且沉浸隐藏顶底栏
+    if (autoClose) scheduleAutoClose()
   }
 
   /* ---- 构建 DOM ---- */
@@ -320,14 +327,26 @@ function initDial () {
       jumpBackToOrigin()
     })
     wireCrownGestures()
-    // 点表盘外收起（吞掉本次 pointerdown 防穿透翻页/切沉浸）
+    // 点表盘外收起（吞掉本次 pointerdown 及紧随其后的合成 click，防穿透误触关闭/缩放钮，R5-44）
+    let swallowClick = false
+    let swallowTimer = 0
     overlay.addEventListener('pointerdown', (e) => {
       if (!open) return
       if (drag) return
       if (!root.contains(e.target) && !e.target.closest?.('.preview-total') && !e.target.closest?.('#dialEdge')) {
         e.stopPropagation()
+        swallowClick = true
+        clearTimeout(swallowTimer)
+        swallowTimer = setTimeout(() => { swallowClick = false }, 400)
         close()
       }
+    }, true)
+    overlay.addEventListener('click', (e) => {
+      if (!swallowClick) return
+      swallowClick = false
+      clearTimeout(swallowTimer)
+      e.stopPropagation()
+      e.preventDefault()
     }, true)
   }
 
@@ -423,10 +442,11 @@ function initDial () {
     build()
     total = Number(document.getElementById('pageTotal')?.textContent) || 0
     if (total <= 1) return false
-    page = Number(document.getElementById('pageJump')?.value) || 1
+    const rawPage = Math.floor(Number(document.getElementById('pageJump')?.value))
+    page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.min(total, rawPage) : 1
     floatPage = page
-    dialDocId = window.currentPreviewId || null
-    lastTickPage = page
+    dialDocId = window.currentPreviewId || lastDocId || null
+    if (dialDocId) lastDocId = dialDocId
     lastChapIdx = -1
     curGear = gearForPull(0, total)
     autoClose = !!opts.autoClose
@@ -460,6 +480,8 @@ function initDial () {
     autoCloseTimer = 0
     stopMomentum()
     drag = null
+    edgePtr = null
+    edgeEl?.classList.remove('active')
     autoClose = false
     curGear = gearForPull(0, total)
     document.body.classList.remove('dial-open')
@@ -593,7 +615,6 @@ function initDial () {
     edgeEl.innerHTML = '<span class="dial-edge-pill" aria-hidden="true"></span>'
     overlay.appendChild(edgeEl)
 
-    let edgePtr = null // { id, x, y, t, active }
     edgeEl.addEventListener('pointerdown', (e) => {
       if (open || window.inkActive || window.linkSelecting) return
       if (edgePtr) return
@@ -608,6 +629,12 @@ function initDial () {
       e.preventDefault()
       e.stopPropagation()
       if (!edgePtr.active) {
+        // R5-44：双指并发下表盘已由另一指打开或正在拖动时，放弃把手接管防覆盖
+        if (open || drag || window.inkActive || window.linkSelecting) {
+          edgePtr = null
+          edgeEl.classList.remove('active')
+          return
+        }
         const dy = Math.abs(e.clientY - edgePtr.y)
         const dx = Math.abs(e.clientX - edgePtr.x)
         if (dy >= EDGE_DRAG_SLOP && dy >= dx * 0.7) {
@@ -690,19 +717,19 @@ function initDial () {
 
   window.addEventListener('solace-ink-layout', (e) => {
     if (!e.detail || e.detail.page == null) return
-    const docId = e.detail.docId
+    const docId = e.detail.docId || null
     const p = Number(e.detail.page) || 1
-    if (dialDocId && docId && docId !== dialDocId) {
-      // 换书：清旧书章表、在途跳页与回跳锚点
+    if (docId && ((lastDocId && docId !== lastDocId) || (dialDocId && docId !== dialDocId) || (originDocId && docId !== originDocId))) {
+      // 换书：无条件清旧书章表、在途跳页与回跳锚点，并同步到新书 docId
       chapters = []
       chapterSet = new Set()
       clearTimeout(jumpTimer); jumpTimer = 0; pendingJump = 0
       clearOrigin()
       if (open) close()
-    } else if (originDocId && docId && docId !== originDocId) {
-      chapters = []
-      chapterSet = new Set()
-      clearOrigin()
+    }
+    if (docId) {
+      lastDocId = docId
+      dialDocId = docId
     }
     syncEdgeHandle()
     if (!open) {
@@ -710,17 +737,17 @@ function initDial () {
       if (originPage && Math.abs(p - originPage) < 2) clearOrigin()
       return
     }
-    if (!dialDocId && docId) dialDocId = docId
     if (p !== page && !drag && !momRaf) {
       page = p
       floatPage = p
-      lastTickPage = p
       render()
     }
   })
 
   window.addEventListener('solace-ink-close', () => {
     clearTimeout(jumpTimer); jumpTimer = 0; pendingJump = 0
+    lastDocId = null
+    dialDocId = null
     chapters = []
     chapterSet = new Set()
     clearOrigin()
@@ -728,11 +755,14 @@ function initDial () {
     close()
   })
 
-  // 进标注/摘录模式自动藏回跳胶囊（不挡创作浮层）
+  // R5-41：章节总结胶囊与右下角回跳胶囊同位互斥，章提示出现时主动让位
+  window.addEventListener('solace-chapter-prompt-show', hideReturnPill)
+
+  // 进标注/摘录模式自动清空出发页锚点（R5-42：不能仅停定时器而留过期锚点）
   if (typeof MutationObserver !== 'undefined') {
     new MutationObserver(() => {
       if (document.body.classList.contains('ink-active') || document.body.classList.contains('link-selecting')) {
-        hideReturnPill()
+        clearOrigin()
       }
     }).observe(document.body, { attributes: true, attributeFilter: ['class'] })
   }

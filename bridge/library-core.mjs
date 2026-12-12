@@ -32,11 +32,18 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
   // 未登记文件可能是用户唯一数据，自动扫会误删（P0 修复）。
   let cleanupQueue = []
   // 文档 id → 引用索引：避免 findDoc/hasDocument/getDocument 每次都扫全表。
-  // 所有增删路径都必须重建（loadRoot/import/remove）；只读路径直接命中。
+  // docsById 跟踪事务内工作态 data；committedDocsById 仅随 committedData 同步，
+  // 供 hasDocument/getDocument/searchTextIndex 等外部只读查询使用，不暴露在途回滚窗口。
   let docsById = new Map()
+  let committedDocsById = new Map()
   function rebuildDocIndex () {
     docsById = new Map()
     for (const d of data.documents) docsById.set(d.id, d)
+  }
+  function commitSnapshot () {
+    committedData = structuredClone(data)
+    committedDocsById = new Map()
+    for (const d of committedData.documents) committedDocsById.set(d.id, d)
   }
 
   // 原子写只保护文件完整性；整个「改内存 → 写库 → 失败回滚」也必须串行。
@@ -98,7 +105,7 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
     // 删除残留重试：队列文件缺失/损坏不阻塞启动；本轮删不掉的留到下次
     try { cleanupQueue = await readCleanupQueue() } catch { cleanupQueue = [] }
     await retryCleanupQueue()
-    committedData = structuredClone(data)
+    commitSnapshot()
   }
 
   async function loadRoot (opts = {}) {
@@ -106,15 +113,18 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
     await fs.mkdirp('covers')
     await fs.mkdirp('textindex')
     if (await fs.exists('library.json')) {
-      // 读取失败是瞬时错误（磁盘/权限），不标损坏；只有解析/校验失败才是坏库
+      // 读取失败是瞬时错误（磁盘/权限），不标损坏；只有解析/校验失败才是坏库。
+      // 先落局部变量并校验结构通过后再赋给 data，防止损坏形态暴露给并发读（R5-02）
       const raw = await fs.readFileText('library.json')
+      let parsed
       try {
-        data = JSON.parse(raw)
-        assertLibraryShape()
+        parsed = JSON.parse(raw)
+        assertLibraryShape(parsed)
       } catch (err) {
         err.code = 'LIBRARY_CORRUPT'
         throw err
       }
+      data = parsed
     } else {
       data = {
         version: 1,
@@ -153,11 +163,11 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
   // 调用不应为了一个字段深拷贝整个资料库（docAlive/getDocUrl/openNote 等）。
   // 只读引用不暴露给渲染层；需要完整条目时返回单条克隆。
   function hasDocument (id) {
-    return docsById.has(String(id))
+    return (committedData ? committedDocsById : docsById).has(String(id))
   }
 
   function getDocument (id) {
-    const doc = docsById.get(String(id))
+    const doc = (committedData ? committedDocsById : docsById).get(String(id))
     return doc ? structuredClone(doc) : null
   }
 
@@ -282,7 +292,7 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
   // 临时文件 + 原子重命名：写入中断也不会留下半个坏文件
   async function save () {
     await fs.writeFileAtomicText('library.json', JSON.stringify(data, null, 2))
-    committedData = structuredClone(data)
+    commitSnapshot()
   }
 
   const stemOf = (name) => String(name || '').replace(/\.[^.\\/]+$/, '')
@@ -407,7 +417,7 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
       return Promise.reject(new Error('仅支持 PDF 文件'))
     }
     return (async () => {
-      const size = Number.isFinite(file.size) ? file.size : bytes.length
+      const size = Number.isFinite(file.size) && file.size > 0 ? file.size : bytes.length
       const hash = await sha256(bytes)
       return importWith({ fileName: name, size, hash }, async (dest) => {
         await fs.writeB64(dest, bytesToBase64(bytes))
@@ -417,30 +427,39 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
 
   // 暂存式导入（真机主路径）：复制与哈希由 performCopyAndHash(stagingPath)
   // 一次完成（内容同源），写入 files/.incoming-<id>.pdf 暂存；查重通过后
-  // 原子改名为正式副本。与「先哈希后复制」相比，登记的 hash 与副本内容
-  // 严格一致，不存在两步之间文件仍在被写入的竞态。查重不通过时删除暂存
-  function importVia (meta, performCopyAndHash) {
-    return mutate(() => importViaLocked(meta, performCopyAndHash))
-  }
-
-  async function importViaLocked (meta, performCopyAndHash) {
-    const name = String(meta.fileName || '')
+  // 原子改名为正式副本。暂存流式复制与哈希在 mutationQ 外执行（R5-23），
+  // 避免大 PDF 导入期间按秒队头阻塞 setProgress / 设置保存；查重/转正/
+  // 写库再入 mutationQ 保持串行一致。
+  async function importVia (meta, performCopyAndHash) {
+    const name = String(meta?.fileName || '')
     if (!name.toLowerCase().endsWith('.pdf')) throw new Error('仅支持 PDF 文件')
     const id = randomUUID()
     const staging = `files/.incoming-${id}.pdf`
+    let info
+    try {
+      info = await performCopyAndHash(staging)
+    } catch (err) {
+      await fs.rm(staging) // 原生失败已自清，这里兜底实现未清的情况
+      throw err
+    }
+    const size = Math.floor(Number(info?.size))
+    const hash = String(info?.hash || '')
+    if (!Number.isFinite(size) || size <= 0 || !hash) {
+      await fs.rm(staging)
+      throw new Error('文件内容为空或读取失败，未导入')
+    }
+    try {
+      return await mutate(() => importViaCommit({ id, name, staging, size, hash }))
+    } catch (err) {
+      await fs.rm(staging) // 兜底：若排队前/异常跳过 importViaCommit finally
+      throw err
+    }
+  }
+
+  async function importViaCommit ({ id, name, staging, size, hash }) {
     const target = `files/${id}.pdf`
     let committed = false
     try {
-      let info
-      try {
-        info = await performCopyAndHash(staging)
-      } catch (err) {
-        await fs.rm(staging) // 原生失败已自清，这里兜底实现未清的情况
-        throw err
-      }
-      const size = Math.floor(Number(info.size))
-      const hash = String(info.hash || '')
-      if (!Number.isFinite(size) || size <= 0 || !hash) throw new Error('文件内容为空或读取失败，未导入')
       const dup = await findDuplicateAndBackfill(hash, size)
       if (dup) {
         const err = new Error(`与已入库的《${dup.title}》内容相同`)
@@ -485,6 +504,7 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
 
   // patch 只允许改 title/categoryId/tagIds，写入侧做形状收敛（同桌面端）
   function applyDocPatch (doc, patch) {
+    if (!patch || typeof patch !== 'object') return
     if ('title' in patch) {
       const t = String(patch.title == null ? '' : patch.title).trim()
       doc.title = t || stemOf(doc.fileName) || '未命名文档'
@@ -711,7 +731,7 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
     const doc = findDoc(id)
     page = Math.floor(Number(page))
     totalPages = Math.floor(Number(totalPages))
-    if (!(page >= 1) || !(totalPages >= 1)) return structuredClone(doc)
+    if (!Number.isFinite(page) || !Number.isFinite(totalPages) || page < 1 || totalPages < 1) return structuredClone(doc)
     doc.progress = { page: Math.min(page, totalPages), totalPages, at: now().toISOString() }
     await save()
     return structuredClone(doc)
@@ -827,8 +847,18 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
         entries[id] = e
       }
       if (!invalid) return { version: 1, entries }
-      try { await fs.rename('textindex/index.json', await nextCorruptName('textindex/index.json')) } catch { /* 继续 */ }
-      return { version: 1, entries }
+      let archived = false
+      try {
+        await fs.rename('textindex/index.json', await nextCorruptName('textindex/index.json'))
+        archived = true
+      } catch { /* 继续 */ }
+      const cleaned = { version: 1, entries }
+      // 归档部分损坏的 index.json 后，将幸存有效条目尽力写回（R5-21），
+      // 避免下次重启无新写入时丢失所有幸存索引元数据
+      if (archived && Object.keys(entries).length) {
+        try { await fs.writeFileAtomicText('textindex/index.json', JSON.stringify(cleaned)) } catch { /* 下次再写 */ }
+      }
+      return cleaned
     }
     // meta 损坏不值得挡门：索引退回「无」，渲染层按需重建。备份用顺延
     // 编号（全量审查 P3：与 nextCorruptName 同策略，二次损坏不覆盖上一份）
@@ -910,21 +940,25 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
 
   async function readShardPages (id) {
     const cached = shardCache.get(id)
-    if (cached) return cached.pages
+    if (cached) return { status: 'ok', pages: cached.pages }
     let raw
     try {
       raw = await fs.readFileText(`textindex/${id}.json`)
     } catch (err) {
-      // 缺失 = 分片真丢了，返回 null 由调用方删 meta 自愈重建；
-      // I/O 故障必须上抛——返回 null 会被当成「分片损坏」删掉条目
-      if (isNotFoundError(err)) return null
+      // 缺失 = 分片真丢了，返回 missing 由调用方删 meta 自愈重建；
+      // I/O 故障必须上抛——返回缺失/损坏会误删条目
+      if (isNotFoundError(err)) return { status: 'missing' }
       throw err
     }
     let obj
-    try { obj = JSON.parse(raw) } catch { return null }
-    if (!obj || !Array.isArray(obj.pages)) return null
+    try { obj = JSON.parse(raw) } catch { return { status: 'corrupt' } }
+    // 逐项校验字符串类型（R5-03）：非字符串元素会让 cacheShard 算出 NaN 毒化
+    // 缓存计数，且在 pages[n].includes() 抛出未捕获 TypeError 中断整库搜索
+    if (!obj || !Array.isArray(obj.pages) || !obj.pages.every(p => typeof p === 'string')) {
+      return { status: 'corrupt' }
+    }
     cacheShard(id, obj.pages)
-    return obj.pages
+    return { status: 'ok', pages: obj.pages }
   }
 
   // 只回传 { docId: 首个命中页码 }；逐本 await + 周期让出，不长时间霸住
@@ -945,32 +979,33 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
     if (legacyMigration) await legacyMigration.catch(() => {})
     else await mutate(() => migrateLegacyTextIndex())
     if (token !== undefined && token !== latestSearchToken) return {}
-    const live = new Set(data.documents.map(d => d.id))
+    const live = new Set((committedData || data).documents.map(d => d.id))
     const hits = {}
     // 本函数已出 mutation 队列裸跑（全量审查 P2-2）：大库逐分片读期间，
     // 翻页进度落盘等短写不再排队等搜索整段跑完（窗口内杀进程会丢进度）。
-    // 自愈路径（分片丢失清 meta 落盘）因此不能在循环内直接写——收集
+    // 自愈路径（分片丢失/损坏清 meta 落盘）因此不能在循环内直接写——收集
     // 后回队执行，文件层安全由 per-path 写串行兜底
-    const stale = []
-    const staleMeta = new Map() // id -> 检测到分片缺失时的 meta 对象（身份校验）
+    const stale = [] // { id, reason: 'missing' | 'corrupt' }
+    const staleMeta = new Map() // id -> 检测到异常时的 meta 对象（身份校验）
     const ids = Object.keys(textIndexMeta.entries).filter(id => live.has(id) && !textIndexMeta.entries[id].failed)
     for (let i = 0; i < ids.length; i++) {
       if (token !== undefined && token !== latestSearchToken) return {}
       const id = ids[i]
-      let pages
+      let shard
       try {
-        pages = await readShardPages(id)
+        shard = await readShardPages(id)
       } catch {
         continue // 读故障：跳过本书，不动 meta（故障不该当损坏删条目）
       }
       if (token !== undefined && token !== latestSearchToken) return {}
-      if (pages) {
+      if (shard.status === 'ok') {
+        const pages = shard.pages
         for (let n = 0; n < pages.length; n++) {
           if (pages[n].includes(needle)) { hits[id] = n + 1; break }
         }
       } else {
         // 分片丢失/损坏：清掉 meta 让渲染层重新提取，索引自愈
-        stale.push(id)
+        stale.push({ id, reason: shard.status })
         staleMeta.set(id, textIndexMeta.entries[id])
       }
       if ((i & 15) === 15) {
@@ -981,11 +1016,17 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
     if (stale.length) {
       mutate(async () => {
         let changed = false
-        for (const id of stale) {
+        for (const { id, reason } of stale) {
           // 搜索裸跑期间并发 setTextIndex 可能已写入新 meta/分片：身份不同
-          // 或分片已重新出现时绝不能删（否则新索引被作废重提取）
+          // 时绝不能删（否则新索引被作废重提取）
           if (textIndexMeta.entries[id] !== staleMeta.get(id)) continue
-          if (await fs.exists(`textindex/${id}.json`)) continue
+          if (reason === 'missing') {
+            if (await fs.exists(`textindex/${id}.json`)) continue
+          } else {
+            // 损坏分片（R5-01）：坏文件仍在盘上，必须主动删掉坏分片再清 meta，
+            // 否则 exists 恒为真导致该书永久卡死在「反复读坏分片」死循环
+            await fs.rm(`textindex/${id}.json`)
+          }
           delete textIndexMeta.entries[id]
           dropShardCache(id)
           changed = true
@@ -1186,12 +1227,20 @@ export function createLibrary ({ fs, sha256, randomUUID, hashStorageFile, before
   }
 
   // 设置白名单：键集合与归一规则上移共享层（两端并集——库互搬时设置不丢）
+  const MOBILE_DIAL_SOUNDS = ['mechanical', 'classic', 'paper']
   async function updateSettings (patch) {
     // settings 被污染成原始类型时（互传/手改 library.json），严格模式下
     // `data.settings[key]=` 抛 TypeError、设置功能全瘫（全量审查 P3）——
     // 就地自愈为空对象，本次 patch 正常落；changed 判定省掉无谓写盘
     if (typeof data.settings !== 'object' || data.settings === null || Array.isArray(data.settings)) data.settings = {}
-    const changed = shared.applySettingsPatch(data.settings, patch || {})
+    const safePatch = patch && typeof patch === 'object' ? patch : {}
+    let changed = shared.applySettingsPatch(data.settings, safePatch)
+    // 纵深兜底（R5-19）：若上游共享层尚未含 dialSound，仍保留平板翻页音效白名单
+    if (!shared.SETTINGS_ENUMS?.dialSound && 'dialSound' in safePatch &&
+        MOBILE_DIAL_SOUNDS.includes(safePatch.dialSound) && data.settings.dialSound !== safePatch.dialSound) {
+      data.settings.dialSound = safePatch.dialSound
+      changed = true
+    }
     if (changed) await save()
     return structuredClone(data.settings)
   }

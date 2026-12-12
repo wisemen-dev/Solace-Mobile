@@ -61,11 +61,12 @@ function installToastBridge () {
     let dlg = null
     for (let i = toastDialogStack.length - 1; i >= 0; i--) {
       const d = toastDialogStack[i]
-      if (d && d.open && d.isConnected) { dlg = d; break }
+      // 跳过正在 120ms 退场动画中的 dialog（R5-12）：挂进退场弹窗的 toast 会随其消失
+      if (d && d.open && d.isConnected && d.dataset?.leaving !== '1') { dlg = d; break }
     }
     if (!dlg) {
       const open = typeof document.querySelectorAll === 'function'
-        ? [...document.querySelectorAll('dialog[open]')]
+        ? [...document.querySelectorAll('dialog[open]')].filter(d => d.dataset?.leaving !== '1')
         : []
       dlg = open.pop() || null
     }
@@ -211,8 +212,9 @@ window.addEventListener('resize', updatePanX)
    「手势朝向的滚动边界」上接棒（未到边界的横滑是平移，不翻页） */
 let panTouch = null // pan-x 态的活动触点 { id, x, y, scrollL, cancelled }
 previewBody.addEventListener('touchstart', (e) => {
-  // 标注/选词模式或起点在摘录标记上：彻底禁用 touch 翻页接棒，避免放大态误翻页
-  if (window.inkActive || window.linkSelecting || window.linkDragging || isLinkTarget(e.target) ||
+  // 标注/选词/表盘打开或起点在摘录标记上：彻底禁用 touch 翻页接棒，避免放大态误翻页（R5-44）
+  if (window.inkActive || window.linkSelecting || window.linkDragging ||
+      document.body.classList.contains('dial-open') || isLinkTarget(e.target) ||
       !previewBody.classList.contains('pan-x') || e.touches.length !== 1) {
     panTouch = null
     return
@@ -255,6 +257,19 @@ previewBody.addEventListener('lostpointercapture', (e) => {
   activePtrs.delete(e.pointerId)
   if (ptr && ptr.id === e.pointerId) ptr = null
 })
+// 兜底回收（R5-14）：手写笔无隐式捕获，划到顶/底栏或弹窗外抬起时 previewBody
+// 收不到 pointerup/cancel，冒泡到 window 回收残留指针，防止 activePtrs.size > 1 锁死翻页
+const cleanupWindowPtr = (e) => {
+  if (!activePtrs.has(e.pointerId)) return
+  activePtrs.delete(e.pointerId)
+  if (ptr && ptr.id === e.pointerId) ptr = null
+}
+window.addEventListener('pointerup', cleanupWindowPtr, { passive: true })
+window.addEventListener('pointercancel', cleanupWindowPtr, { passive: true })
+window.addEventListener('blur', resetPreviewGesture)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) resetPreviewGesture()
+})
 
 /* 翻页反馈（A2，2026-10-08 引入、2026-11-08 重做）：旧的 .page-fx 整层
    淡入已移除——它从 opacity 0 起步且 previewBody 背景透明，翻页瞬间把
@@ -292,7 +307,8 @@ editorText.addEventListener('input', () => { editorDirty = true })
 
 // notespanel.openOne 的移动端分支调用；content 是 .md 全文
 window.openNoteEditor = function (docId, file, title, content) {
-  if (editorSaving) return
+  // R5-45：保存中或编辑器已打开（非退场动画期）防重入，避免连点覆写并抛 InvalidStateError
+  if (editorSaving || (editorDlg.open && editorDlg.dataset?.leaving !== '1')) return
   // 迟到打开防御：notespanel 的移动分支在 await openNote 后不复核会话，
   // 期间换书/关预览时旧书正文不能在这里弹出（保存会写回旧书）
   if (!window.currentPreviewId || docId !== window.currentPreviewId) return

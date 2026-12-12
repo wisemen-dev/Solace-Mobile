@@ -234,7 +234,7 @@ const solace = {
     const s = await lib.updateSettings(patch)
     // 监视设置变化即补扫：重新启用/换目录时把期间落盘的文件收进来
     // （与桌面端 watcher.configure 的语义对齐）
-    if ('watchEnabled' in patch || 'watchTreeUri' in patch) {
+    if (patch && typeof patch === 'object' && ('watchEnabled' in patch || 'watchTreeUri' in patch)) {
       watch.scan({ force: true }).catch(() => {})
     }
     return s
@@ -336,13 +336,15 @@ ready.then(() => {
   setTimeout(() => watch.scan({ force: true }).catch(() => {}), 3000)
 }).catch(() => {}) // init 失败已有错误页兜底，这里避免额外的 unhandled rejection 噪声
 // 回后台冲刷墨迹：Android 随时可能回收进程，防抖窗口（1.5s）内的笔画必须
-// 立刻落盘。墨迹层由 ink.js 动态创建，未创建时这次派发没有监听者，无害
+// 立刻落盘。墨迹层由 ink.js 动态创建，未创建时这次派发没有监听者，无害。
+// 回前台补扫须等 ready（R5-02）：冷启动期间 init/sweepOrphans 尚未结束时
+// 抢跑 watch.scan 可能与孤儿清扫/损坏恢复竞态
 App.addListener('appStateChange', ({ isActive }) => {
-  if (isActive) { watch.scan().catch(() => {}); return }
+  if (isActive) { ready.then(() => watch.scan()).catch(() => {}); return }
   window.dispatchEvent(new CustomEvent('solace-ink-flush'))
 })
 
-// Android 返回键语义：关最上层的浮层（对话框 > 预览 > 抽屉），都没有才
+// Android 返回键语义：关最上层的浮层（对话框 > 预览内浮层 > 预览 > 抽屉），都没有才
 // 退出应用——不然看书中随手一划返回手势就把整个应用杀了。
 // 桥脚本在 body 末尾执行，DOM 已就绪
 
@@ -355,7 +357,9 @@ const dialogStack = []
   const origShowModal = HTMLDialogElement.prototype.showModal
   HTMLDialogElement.prototype.showModal = function (...args) {
     origShowModal.apply(this, args)
-    if (!dialogStack.includes(this)) dialogStack.push(this)
+    const idx = dialogStack.indexOf(this)
+    if (idx >= 0) dialogStack.splice(idx, 1)
+    dialogStack.push(this)
   }
   document.addEventListener('close', (e) => {
     const i = dialogStack.indexOf(e.target)
@@ -363,12 +367,21 @@ const dialogStack = []
   }, true)
 }
 
+function topOpenDialog () {
+  while (dialogStack.length) {
+    const d = dialogStack[dialogStack.length - 1]
+    if (d && d.open && d.isConnected !== false) return d
+    dialogStack.pop()
+  }
+  return null
+}
+
 // 「再按一次退出」的计时只在根界面有效：被浮层消费掉的返回键一律清零，
 // 否则关掉预览/抽屉后 2 秒内再按会直接退出（与防误触意图相悖）
 let lastBackAt = 0
 
 App.addListener('backButton', () => {
-  const dlg = dialogStack[dialogStack.length - 1]
+  const dlg = topOpenDialog()
   if (dlg) {
     // 先给对话框自己一个拦截机会（如笔记编辑器的未保存确认），
     // 不拦截才真正关闭
@@ -378,9 +391,47 @@ App.addListener('backButton', () => {
     lastBackAt = 0
     return
   }
-  // 顶栏溢出菜单（⋯）：先收菜单，不落穿到「再按一次退出」——菜单开着连按
-  // 两次返回会把应用关掉（真机自查 2026-10-08）。app.js 的 closeTopbarMore
-  // 未导出，这里复刻其三个动作（与下方关预览的 DOM 直操作同款纪律）
+  const overlay = document.getElementById('previewOverlay')
+  if (overlay && !overlay.hidden) {
+    // 预览层打开时优先按预览内层级逐层收起（R5-24），不再先去碰底层书库菜单：
+    // 表盘 > 工具簇 > 摘录选词 > 标注模式 > 目录/笔记面板 > 关闭预览
+    if (window.__dialClose?.()) {
+      lastBackAt = 0
+      return
+    }
+    if (window.__toolsClose?.()) {
+      lastBackAt = 0
+      return
+    }
+    if (window.linkSelecting) {
+      window.dispatchEvent(new CustomEvent('solace-link-cancel-request'))
+      lastBackAt = 0
+      return
+    }
+    if (window.inkActive) {
+      window.dispatchEvent(new CustomEvent('solace-ink-exit-request'))
+      lastBackAt = 0
+      return
+    }
+    const tocPanel = document.getElementById('tocPanel')
+    if (tocPanel && !tocPanel.hidden) {
+      tocPanel.hidden = true
+      lastBackAt = 0
+      return
+    }
+    const notesPanel = document.getElementById('notesPanel')
+    if (notesPanel && !notesPanel.hidden) {
+      // 走 #btnNotes 点击链路以执行 notespanel.js 的 closeNotes() 状态清理
+      document.getElementById('btnNotes')?.click()
+      lastBackAt = 0
+      return
+    }
+    // 走按钮链路：app.js 的 closePreviewAndRefresh 会先落库进度再刷新
+    document.getElementById('btnPreviewClose')?.click()
+    lastBackAt = 0
+    return
+  }
+  // 顶栏溢出菜单（⋯）：仅在书库主界面检查，先收菜单，不落穿到「再按一次退出」
   const topbarMore = document.getElementById('topbarMore')
   if (topbarMore && topbarMore.classList.contains('open')) {
     topbarMore.classList.remove('open')
@@ -389,36 +440,6 @@ App.addListener('backButton', () => {
       moreTrigger.classList.remove('on')
       moreTrigger.setAttribute('aria-expanded', 'false')
     }
-    lastBackAt = 0
-    return
-  }
-  // 翻页表盘开着：先收表盘（dial.js 的 __dialClose 会冲刷在途跳页）。
-  // 表盘 z7 在工具簇之上，两者同时打开时它是更上层的浮层
-  if (window.__dialClose?.()) {
-    lastBackAt = 0
-    return
-  }
-  // 阅读工具簇展开：再收簇，不关预览（TOOLS-CLUSTER-DESIGN §6 路径 6）
-  if (window.__toolsClose?.()) {
-    lastBackAt = 0
-    return
-  }
-  // 摘录链接选词模式：返回键 = 取消选词（清空选集退出）
-  if (window.linkSelecting) {
-    window.dispatchEvent(new CustomEvent('solace-link-cancel-request'))
-    lastBackAt = 0
-    return
-  }
-  // 标注模式：先退出标注（ink 退出即冲刷保存），而不是直接关预览
-  if (window.inkActive) {
-    window.dispatchEvent(new CustomEvent('solace-ink-exit-request'))
-    lastBackAt = 0
-    return
-  }
-  const overlay = document.getElementById('previewOverlay')
-  if (overlay && !overlay.hidden) {
-    // 走按钮链路：app.js 的 closePreviewAndRefresh 会先落库进度再刷新
-    document.getElementById('btnPreviewClose')?.click()
     lastBackAt = 0
     return
   }

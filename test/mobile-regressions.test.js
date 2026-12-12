@@ -6,12 +6,13 @@ import { runInNewContext } from 'node:vm'
 import { createAnnotations } from '../bridge/annotations-core.mjs'
 import { createMemFs } from './mem-fs.mjs'
 import { generateRecordMd, parseRecordMd } from '../mobile-web/js/mobile/link-md.mjs'
-import { makeFreeSelection, findRangeByText, placePopoverRect } from '../mobile-web/js/mobile/link-text.mjs'
+import { makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences } from '../mobile-web/js/mobile/link-text.mjs'
 import { splitStroke } from '../mobile-web/js/mobile/ink-erase.mjs'
 import { makeLru } from '../mobile-web/js/mobile/lru-cache.mjs'
 import { groupRectsToBands } from '../mobile-web/js/mobile/bands.mjs'
 import * as inkLive from '../mobile-web/js/mobile/ink-live.mjs'
 import * as inkZoom from '../mobile-web/js/mobile/ink-zoom.mjs'
+import * as chapPrompt from '../mobile-web/js/mobile/chapter-prompt.mjs'
 
 const ID = '00000000-0000-4000-8000-000000000001'
 const layout = { docId: ID, page: 1, w: 100, h: 100, cssW: 100, cssH: 100, baseW: 100, baseH: 100 }
@@ -61,6 +62,7 @@ function uiHarness (name, expose, solace) {
       this.offsetLeft = 0; this.offsetTop = 0
     }
     remove () {}
+    setAttribute () {}
     addEventListener (type, fn) {
       const list = this.listeners.get(type) || []
       list.push(fn)
@@ -71,7 +73,11 @@ function uiHarness (name, expose, solace) {
       for (const fn of this.listeners.get(event.type) || []) fn(event)
       return !event.defaultPrevented
     }
-    querySelector (selector) { return selector.startsWith('#') ? element(selector.slice(1)) : null }
+    querySelector (selector) {
+      if (selector.startsWith('#')) return element(selector.slice(1))
+      if (selector.startsWith('.')) return element(`${this.id || 'el'}:${selector}`)
+      return null
+    }
     querySelectorAll (selector) {
       if (selector === 'textarea, button') {
         const ids = this.id === 'linkRecordDialog'
@@ -119,7 +125,17 @@ function uiHarness (name, expose, solace) {
   const timers = new Map()
   const context = {
     window, document, console, generateRecordMd, parseRecordMd, splitStroke, makeLru, groupRectsToBands,
-    makeFreeSelection, findRangeByText, placePopoverRect, ...inkLive, ...inkZoom,
+    makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, ...inkLive, ...inkZoom, ...chapPrompt,
+    pdfjsLib: {
+      TextLayer: class {
+        constructor ({ textContentSource }) {
+          const items = textContentSource?.items || []
+          this.textDivs = items.map(it => { const el = new Element(); el.textContent = it.str || ''; return el })
+        }
+        async render () {}
+      }
+    },
+    MutationObserver: class { observe () {} disconnect () {} },
     getStroke: () => [], askConfirm: async () => true, jumpPage () {}, closeNotes () {},
     esc: text => String(text), localStorage: { getItem: () => null, setItem () {} },
     setTimeout: fn => { timers.set(++timerSeq, fn); return timerSeq },
@@ -1789,5 +1805,504 @@ test('侧边表冠滚轮：关闭态不跳页；左拉变速翻页；收起后�
   selDialSound.dispatchEvent({ type: 'change' })
   btnDialSoundPreview.dispatchEvent({ type: 'click' })
   win.dispatchEvent({ type: 'solace-settings', detail: { dialTick: true, dialSound: 'paper' } })
+
+  // 5. R5-11：关书再开第二本书，翻到第 2 页不得把新书章节清零；直切无大纲新书不得串用旧书章节
+  win.dispatchEvent({ type: 'solace-ink-close' })
+  win.currentPreviewId = 'doc2'
+  pageJump.value = '1'
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'doc2', page: 1 } })
+  win.dispatchEvent({ type: 'solace-outline', detail: { items: [{ title: '新书第一章', page: 1, depth: 0 }, { title: '新书第二章', page: 20, depth: 0 }] } })
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'doc2', page: 2 } })
+  pageJump.value = '2'
+  edge.dispatchEvent({ type: 'pointerdown', ...pe(495, 220) })
+  edge.dispatchEvent({ type: 'pointerup', ...pe(495, 220) }) // 短点把手常驻展开
+  assert.equal(hudChap.hidden, false, '第二本书翻页后章节不得被旧 dialDocId 清零')
+  assert.equal(hudChap.textContent, '新书第一章')
+  assert.equal(win.__dialClose(), true)
+  // 直接切到无大纲第三本书（无 solace-ink-close）
+  win.currentPreviewId = 'doc3'
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'doc3', page: 1 } })
+  pageJump.value = '1'
+  edge.dispatchEvent({ type: 'pointerdown', ...pe(495, 220) })
+  edge.dispatchEvent({ type: 'pointerup', ...pe(495, 220) })
+  assert.equal(hudChap.hidden, true, '无大纲新书不得沿用上一本书的章节')
+  assert.equal(win.__dialClose(), true)
   void hudTotal; void hudProg; void btnReturnX
+})
+
+test('R5-13：immersive.js 手写笔划离正文区抬起或关预览后，down 不残留、中心点按仍可切沉浸', () => {
+  const h = immersiveHarness()
+  h.api.open()
+  const host = h.element('previewBody')
+  // 模拟手写笔在正文按下，拖到顶栏外抬起（host 收不到 pointerup，冒泡到 window）
+  host.dispatchEvent({ type: 'pointerdown', pointerId: 7, clientX: 200, clientY: 200 })
+  h.context.window.dispatchEvent({ type: 'pointerup', pointerId: 7, clientX: 200, clientY: 10 })
+  h.api.tap(0.5, 0.5)
+  assert.equal(h.api.isOn(), true, 'window 兜底清空 down 后中心点按必须正常进入沉浸')
+  // 按下期间关预览再重开
+  host.dispatchEvent({ type: 'pointerdown', pointerId: 8, clientX: 200, clientY: 200 })
+  h.api.closePreview()
+  h.api.open()
+  h.api.tap(0.5, 0.5)
+  assert.equal(h.api.isOn(), true, 'solace-ink-close 必须清空 down 防止跨书卡死')
+})
+
+test('R5-14：mobile.js 手写笔划出 #previewBody 抬起后，window 兜底清空 activePtrs 不锁死后续翻页', () => {
+  let nextClicks = 0
+  const h = uiHarness('mobile', '({})', {})
+  const body = h.element('previewBody')
+  const btnNext = h.element('btnNextPage')
+  btnNext.click = () => { nextClicks++ }
+  body.dispatchEvent({ type: 'pointerdown', pointerId: 11, clientX: 300, clientY: 200 })
+  h.context.window.dispatchEvent({ type: 'pointerup', pointerId: 11, clientX: 300, clientY: 5 })
+  // 新单指左滑应正常翻下一页（若 activePtrs 残留 11，size > 1 会吃掉手势）
+  body.dispatchEvent({ type: 'pointerdown', pointerId: 12, clientX: 300, clientY: 200 })
+  body.dispatchEvent({ type: 'pointerup', pointerId: 12, clientX: 180, clientY: 202 })
+  assert.equal(nextClicks, 1)
+})
+
+test('R5-12 / R5-15：dialog-motion 双击关闭与退场重开不强关新弹窗；toast 跳过退场中 dialog', () => {
+  const dmSource = readFileSync(new URL('../mobile-web/js/mobile/dialog-motion.js', import.meta.url), 'utf8')
+    .replace(/^export /gm, '')
+  const timers = new Map()
+  let tid = 0
+  let nativeClosed = 0
+  class FakeDialog {
+    constructor () {
+      this.open = false
+      this.isConnected = true
+      this.dataset = {}
+      this.classList = stubClassList()
+      this._ls = new Map()
+    }
+    addEventListener (t, fn) { const l = this._ls.get(t) || []; l.push(fn); this._ls.set(t, l) }
+    removeEventListener (t, fn) { const l = this._ls.get(t) || []; const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1) }
+    showModal () {
+      if (this.open) throw new Error('InvalidStateError')
+      this.open = true
+    }
+    close () {
+      nativeClosed++
+      this.open = false
+    }
+  }
+  const doc = { addEventListener () {} }
+  const win = { matchMedia: () => ({ matches: false }) }
+  runInNewContext(dmSource, {
+    HTMLDialogElement: FakeDialog,
+    window: win,
+    document: doc,
+    setTimeout: (fn) => { const id = ++tid; timers.set(id, fn); return id },
+    clearTimeout: (id) => { timers.delete(id) }
+  })
+
+  // 1. 双击 close() 后立刻重开，残留定时器已被清除、不会强关新弹窗
+  const dlg = new FakeDialog()
+  dlg.showModal()
+  dlg.close()
+  assert.equal(dlg.dataset.leaving, '1')
+  assert.equal(dlg.open, true, '退场动画期间暂保持 open')
+  dlg.close() // 第二次 close 同步冲刷收尾并清掉定时器
+  assert.equal(dlg.open, false)
+  assert.equal(dlg.dataset.leaving, undefined)
+  assert.equal(dlg.classList.contains('dlg-leave'), false)
+  dlg.showModal()
+  for (const fn of [...timers.values()]) fn()
+  assert.equal(dlg.open, true, '旧 160ms 定时器不得强关重开后的弹窗')
+
+  // 2. 单次退场期内直接 showModal()：先同步冲刷旧 close，再顺利 showModal 不抛 InvalidStateError
+  dlg.close()
+  assert.equal(dlg.dataset.leaving, '1')
+  dlg.showModal()
+  assert.equal(dlg.open, true)
+  assert.equal(dlg.dataset.leaving, undefined)
+  for (const fn of [...timers.values()]) fn()
+  assert.equal(dlg.open, true)
+  assert.ok(nativeClosed >= 2)
+
+  // 3. R5-12：mobile.js toast 桥接运行时必须跳过 dataset.leaving === '1' 的退场弹窗
+  const pageToasts = []
+  const mh = uiHarness('mobile', '({ installToastBridge })', {})
+  let mountedInDlg = 0
+  const leavingDlg = {
+    open: true, isConnected: true, dataset: { leaving: '1' },
+    querySelector: () => null,
+    appendChild () { mountedInDlg++ }
+  }
+  mh.context.document.querySelectorAll = () => [leavingDlg]
+  mh.context.window.toast = (msg) => pageToasts.push(msg)
+  assert.equal(mh.api.installToastBridge(), true)
+  mh.context.window.toast('笔记已保存')
+  assert.deepEqual(pageToasts, ['笔记已保存'], '退场弹窗不应吞掉保存 toast，必须落回页面级 toast')
+  assert.equal(mountedInDlg, 0)
+})
+
+test('R5-16/17/18/46/49：mobile.css 视觉回归与 44px 触控哨兵', () => {
+  const css = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
+  assert.match(css, /\.doc-info-chip:not\(\.doc-info-tag\):not\(\.doc-info-num\)/, 'R5-16: 简介卡标签/统计胶囊不得被强调色覆盖')
+  assert.match(css, /\.doc-card:not\(\.pile-card\)/, 'R5-17: 书架透明书堆不得挂矩形阴影')
+  assert.match(css, /#pageDial \.dial-hud-gear\[data-level='2'\]\s*\{[^}]*color:\s*var\(--btn-primary-text\)/, 'R5-18: 飞跃档徽标字色须走 --btn-primary-text 保 AA 对比度')
+  assert.match(css, /\.preview-head\s*\{[^}]*z-index:\s*8/, 'R5-46: 预览顶栏 z-index 须高于目录/笔记面板(6)')
+  assert.match(css, /\.preview-zoom \.btn-ghost\s*\{[^}]*min-height:\s*44px;\s*min-width:\s*44px;/, 'R5-49: 缩放分段胶囊按钮须保持 ≥44px 触控区')
+  assert.match(css, /@media \(max-width:\s*500px\)\s*\{[^}]*\.ink-toolbar/, 'R5-37: 窄屏下标注工具栏须有紧凑断点')
+})
+
+test('R5-09 / R5-36：ink 落定态落笔不泄漏 penDown；关预览释放 staticCv/hlOff 位图', async () => {
+  const h = uiHarness('ink', `({
+    setActive,
+    onDown,
+    onUp,
+    state: () => ({ penDown, ptrs: pointers.size, settling, faded: toolbar?.classList.contains('ink-faded'), staticW: staticCv?.width, hlW: hlOff?.width }),
+    setSettling: (v) => { settling = v },
+    seedOffscreen: () => {
+      if (staticCv) { staticCv.width = 400; staticCv.height = 600 }
+      hlOff = document.createElement('canvas'); hlOff.width = 400; hlOff.height = 600
+    }
+  })`, {
+    readAnnotations: async () => null,
+    writeAnnotations: async () => true
+  })
+  h.context.window.dispatchEvent({
+    type: 'solace-ink-layout',
+    detail: { docId: 'd1', page: 1, cssW: 400, cssH: 600, baseW: 400, baseH: 600 }
+  })
+  await new Promise(r => setTimeout(r, 0))
+  h.api.setActive(true)
+  h.api.setSettling(true)
+  h.api.onDown({ pointerId: 21, pointerType: 'pen', button: 0, clientX: 50, clientY: 50, preventDefault () {} })
+  assert.equal(h.api.state().penDown, false, 'settling 期间落笔不得提前置 penDown = true')
+  assert.equal(h.api.state().ptrs, 0)
+  h.api.setSettling(false)
+  h.api.seedOffscreen()
+  h.context.window.dispatchEvent({ type: 'solace-ink-close' })
+  await new Promise(r => setTimeout(r, 0))
+  assert.equal(h.api.state().staticW, 0, '关预览须释放 staticCv 位图')
+  assert.equal(h.api.state().hlW, 0, '关预览须释放 hlOff 位图')
+})
+
+test('R5-31：link.js commitAppend 失败/重复返回后经 trayUpdate 保持第 1 页上一页按钮禁用', async () => {
+  const h = uiHarness('link', `({
+    openSelection,
+    seed: () => {
+      lastLayout = { docId: 'd1', page: 1, cssW: 400, cssH: 600, baseW: 400, baseH: 600, pageObj: { getTextContent: async () => ({ items: [] }), getViewport: () => ({}) } }
+      selections.push({ page: 1, text: '已有摘录', hint: { item: 0, char: 0 }, color: 0 })
+      trayUpdate()
+    },
+    commitAppend,
+    prevDisabled: () => tray?.querySelector('#btnLinkPrev')?.disabled,
+    doneDisabled: () => tray?.querySelector('#btnLinkDone')?.disabled
+  })`, {
+    readNoteLinks: async () => ({ version: 2, records: { 'n1.md': { excerpts: [{ page: 1, text: '已有摘录', hint: { item: 0, char: 0 }, color: 0 }] } } }),
+    readNote: async () => '正文'
+  })
+  h.element('pageTotal').textContent = '10'
+  h.element('pageJump').value = '1'
+  await h.api.openSelection({ appendTo: 'n1.md' })
+  h.api.seed()
+  assert.equal(h.api.prevDisabled(), true, '第 1 页上一页按钮初始禁用')
+  await h.api.commitAppend() // 全重复早退，走 finally
+  assert.equal(h.api.prevDisabled(), true, 'commitAppend finally 不得把第 1 页上一页按钮误启用')
+  assert.equal(h.api.doneDisabled(), false)
+})
+
+test('R5-39 / R5-41：chapter-prompt 守卫期间忽略在途旧页跨章，显示时广播让位事件', () => {
+  let yieldEvents = 0
+  const h = uiHarness('chapter-prompt', `({
+    shown: () => !!(bar && !bar.hidden)
+  })`, {})
+  h.element('previewOverlay').hidden = false
+  h.context.window.addEventListener('solace-chapter-prompt-show', () => { yieldEvents++ })
+  h.context.window.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'd1', page: 1 } })
+  h.context.window.dispatchEvent({
+    type: 'solace-outline',
+    detail: { items: [{ title: '第一章', page: 1, depth: 0 }, { title: '第二章', page: 11, depth: 0 }, { title: '第三章', page: 21, depth: 0 }] }
+  })
+  // 表盘关闭宣告跳到第 25 页，但第 15 页的在途旧渲染先落地：不得误弹「读完第一章」
+  h.context.window.dispatchEvent({ type: 'solace-dial-close', detail: { page: 25 } })
+  h.context.window.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'd1', page: 15 } })
+  assert.equal(h.api.shown(), false, '守卫期间在途旧页不得误弹章节总结')
+  h.context.window.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'd1', page: 25 } })
+  assert.equal(h.api.shown(), false, '目标页落地同样只更新基线')
+  // 真实再向前翻页跨出第一章（从第 1 页跳回后正常读到第 11 页）触发显示并广播让位
+  h.context.window.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'd1', page: 10 } })
+  h.context.window.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'd1', page: 11 } })
+  assert.equal(h.api.shown(), true)
+  assert.equal(yieldEvents, 1, '显示章节总结胶囊时须通知表盘回跳胶囊让位')
+})
+
+/* ---- 第五轮审查批次 D 回归测试与哨兵（R5-52） ---- */
+
+test('R5-52：dial.js 惯性滑行、轻触刹停、多指互斥（R5-44）、回跳重排自动收起（R5-43）与让位（R5-40/41）', () => {
+  const jumped = []
+  const dialCloseEvents = []
+  const source = readFileSync(new URL('../mobile-web/js/mobile/dial.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+  const dialCore = readFileSync(new URL('../mobile-web/js/mobile/dial-core.mjs', import.meta.url), 'utf8')
+    .replace(/^export /gm, '')
+  const dialSound = readFileSync(new URL('../mobile-web/js/mobile/dial-sound.mjs', import.meta.url), 'utf8')
+    .replace(/^export /gm, '')
+  const chapCore = readFileSync(new URL('../mobile-web/js/mobile/chapter-prompt.mjs', import.meta.url), 'utf8')
+    .replace(/^export /gm, '')
+
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
+    const attrs = new Map()
+    const listeners = new Map()
+    const children = []
+    const node = {
+      tag, id, hidden: false, textContent: '', value: '', dataset: {}, children,
+      classList: stubClassList(), style: stubStyle(),
+      setAttribute (k, v) { attrs.set(k, String(v)) },
+      getAttribute (k) { return attrs.get(k) ?? null },
+      appendChild (c) { children.push(c); if (c.id) byId.set(c.id, c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      querySelector (s) {
+        if (s === 'svg') return svgNode
+        if (s === '.dial-ticks') return ticksNode
+        if (s === '.dial-rail-thumb') return thumbNode
+        if (s === '.dial-rail-chaps') return chapsNode
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+        return null
+      },
+      getBoundingClientRect () { return { left: 462, top: 76, width: 38, height: 268 } },
+      contains () { return false },
+      closest () { return null },
+      set innerHTML (_) {}
+    }
+    if (id) byId.set(id, node)
+    return node
+  }
+  const overlay = makeNode('div', 'previewOverlay')
+  const svgNode = makeNode('svg')
+  const ticksNode = makeNode('g')
+  const thumbNode = makeNode('rect')
+  const chapsNode = makeNode('g')
+  const crownNode = makeNode('div', 'dialCrown')
+  const hudPage = makeNode('span', 'dialHudPage')
+  makeNode('span', 'dialHudTotal')
+  makeNode('span', 'dialHudGear')
+  makeNode('div', 'dialHudChap')
+  makeNode('i', 'dialHudProg')
+  const btnBack = makeNode('button', 'btnDialBack')
+  const btnReturnGo = makeNode('button', 'btnDialReturnGo')
+  makeNode('button', 'btnDialReturnX')
+  const pageTotal = makeNode('span', 'pageTotal'); pageTotal.textContent = '400'
+  const pageJump = makeNode('input', 'pageJump'); pageJump.value = '50'
+  const foot = makeNode('div')
+  const docBody = makeNode('body')
+  const doc = {
+    body: docBody,
+    getElementById: (id) => byId.get(id) || null,
+    querySelector: (s) => (s === '.preview-foot' ? foot : null),
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag)
+  }
+  const win = makeNode('window')
+  win.currentPreviewId = 'doc-m'
+  win.solace = { isMobile: true, getLibrary: async () => ({ settings: { dialTick: false, dialSound: 'paper' } }) }
+  win.matchMedia = () => ({ matches: false }) // 启用真实惯性
+  win.addEventListener('solace-dial-close', (e) => dialCloseEvents.push(e.detail?.page))
+
+  let nowMs = 1000
+  let tid = 0
+  let rid = 0
+  const timers = new Map()
+  const rafs = new Map()
+  const runRaf = (dtMs = 16) => {
+    nowMs += dtMs
+    const cur = [...rafs.entries()]
+    rafs.clear()
+    for (const [, fn] of cur) fn(nowMs)
+  }
+  const advanceTimers = (ms) => {
+    nowMs += ms
+    for (const [id, entry] of [...timers.entries()]) {
+      if (entry.at <= nowMs) {
+        timers.delete(id)
+        entry.fn()
+      }
+    }
+  }
+  const ctx = {
+    window: win, document: doc, console,
+    setTimeout: (fn, ms = 0) => { const id = ++tid; timers.set(id, { fn, at: nowMs + ms }); return id },
+    clearTimeout: (id) => { timers.delete(id) },
+    requestAnimationFrame: (fn) => { const id = ++rid; rafs.set(id, fn); return id },
+    cancelAnimationFrame: (id) => { rafs.delete(id) },
+    performance: { now: () => nowMs },
+    CustomEvent: class { constructor (type, opts = {}) { this.type = type; Object.assign(this, opts) } },
+    jumpPage: (p) => { pageJump.value = String(p); jumped.push(p) }
+  }
+  runInNewContext(`${chapCore}\n${dialCore}\n${dialSound}\n${source}`, ctx)
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'doc-m', page: 50 } })
+
+  const edge = byId.get('dialEdge')
+  const pe = (id, x, y) => ({ pointerId: id, clientX: x, clientY: y, preventDefault () {}, stopPropagation () {} })
+
+  // 1. 快甩产生惯性滑行，随后轻触表冠立即刹停
+  edge.dispatchEvent({ type: 'pointerdown', ...pe(1, 495, 250) })
+  nowMs += 15
+  edge.dispatchEvent({ type: 'pointermove', ...pe(1, 495, 200) })
+  nowMs += 15
+  edge.dispatchEvent({ type: 'pointermove', ...pe(1, 495, 110) }) // 140px in 30ms → 高速
+  const pageAtRelease = Number(hudPage.textContent)
+  edge.dispatchEvent({ type: 'pointerup', ...pe(1, 495, 110) })
+  assert.ok(rafs.size > 0, '快甩松手应启动惯性 rAF')
+  runRaf(16)
+  runRaf(16)
+  const pageMidInertia = Number(hudPage.textContent)
+  assert.ok(pageMidInertia > pageAtRelease, `惯性应继续向前滑行：${pageAtRelease} → ${pageMidInertia}`)
+
+  // 轻触滚轮刹停惯性（同时验证多指碰 #dialEdge 不劫持当前 crown 拖动：R5-44）
+  crownNode.dispatchEvent({ type: 'pointerdown', ...pe(2, 480, 180) })
+  assert.equal(rafs.size, 0, '轻触滚轮应立刻刹停惯性')
+  edge.dispatchEvent({ type: 'pointerdown', ...pe(3, 495, 200) })
+  edge.dispatchEvent({ type: 'pointermove', ...pe(3, 495, 80) })
+  assert.equal(Number(hudPage.textContent), pageMidInertia, '第二指落 #dialEdge 不得劫持活跃表冠拖动')
+  crownNode.dispatchEvent({ type: 'pointerup', ...pe(2, 480, 180) })
+  assert.equal(win.__dialClose(), true)
+
+  // 2. dial-quick 态点内嵌 #btnDialBack 仍会重排自动收起定时器（R5-43）
+  pageJump.value = '50'
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: 'doc-m', page: 50 } })
+  edge.dispatchEvent({ type: 'pointerdown', ...pe(20, 495, 240) })
+  edge.dispatchEvent({ type: 'pointermove', ...pe(20, 495, 160) })
+  edge.dispatchEvent({ type: 'pointerup', ...pe(20, 495, 160) })
+  for (let i = 0; i < 40 && rafs.size; i++) runRaf(24)
+  assert.equal(docBody.classList.contains('dial-quick'), true)
+  btnBack.dispatchEvent({ type: 'click', stopPropagation () {} })
+  assert.equal(Number(hudPage.textContent), 50, '点内嵌回跳按钮应回到出发页 50')
+  advanceTimers(1200)
+  assert.equal(docBody.classList.contains('dial-open'), false, 'R5-43：dial-quick 内嵌回跳后须自动收起')
+
+  // 3. 离开出发页后自动收起浮现 #dialReturn，点击它派发 solace-dial-close（R5-40）；
+  //    章节提醒弹出时 #dialReturn 主动隐藏让位（R5-41）
+  edge.dispatchEvent({ type: 'pointerdown', ...pe(4, 495, 240) })
+  edge.dispatchEvent({ type: 'pointermove', ...pe(4, 495, 160) })
+  edge.dispatchEvent({ type: 'pointerup', ...pe(4, 495, 160) })
+  for (let i = 0; i < 40 && rafs.size; i++) runRaf(24)
+  advanceTimers(1200)
+  const ret = byId.get('dialReturn')
+  assert.equal(ret.hidden, false, '自动收起后应显示回跳胶囊')
+  win.dispatchEvent({ type: 'solace-chapter-prompt-show' })
+  assert.equal(ret.hidden, true, 'R5-41：章节提醒显示时 #dialReturn 须隐藏让位')
+
+  // 再次打开→拖动→收起→点 #btnDialReturnGo 验证派发 solace-dial-close
+  edge.dispatchEvent({ type: 'pointerdown', ...pe(5, 495, 240) })
+  edge.dispatchEvent({ type: 'pointermove', ...pe(5, 495, 160) })
+  edge.dispatchEvent({ type: 'pointerup', ...pe(5, 495, 160) })
+  for (let i = 0; i < 40 && rafs.size; i++) runRaf(24)
+  advanceTimers(1200)
+  const beforeCloseEvents = dialCloseEvents.length
+  btnReturnGo.dispatchEvent({ type: 'click', stopPropagation () {} })
+  assert.equal(dialCloseEvents.length, beforeCloseEvents + 1, 'R5-40：点击回跳胶囊须派发 solace-dial-close 告知章节守卫')
+  void overlay
+})
+
+test('R5-52：ink.js 缩放态橡皮半径折算与收折圆钮落笔淡隐/恢复', async () => {
+  const h = uiHarness('ink', `({
+    setActive,
+    setTool: (t) => { tool = t },
+    setToolbarCollapsed,
+    onDown,
+    onMove,
+    onUp,
+    seedStroke: (pts) => {
+      book.pages['1'] = { strokes: [{ id: 's1', tool: 'pen', color: '#111', width: 2, pts }] }
+      const rect = () => ({ left: 0, top: 0, width: 1200, height: 1800 })
+      if (layer) layer.getBoundingClientRect = rect
+      if (pdfCanvas) pdfCanvas.getBoundingClientRect = rect
+    },
+    strokeCount: () => (book.pages['1']?.strokes || []).length,
+    fabFaded: () => !!toolbarFab?.classList.contains('ink-faded'),
+    fabHidden: () => !!toolbarFab?.hidden
+  })`, {
+    readAnnotations: async () => null,
+    writeAnnotations: async () => true
+  })
+  h.element('tocPanel').hidden = true
+  h.element('notesPanel').hidden = true
+  // 300% 缩放（cssW=1200, baseW=400 → scale=3）：默认橡皮半径 18 折算后为 18 / 3 = 6 页面单位
+  h.context.window.dispatchEvent({
+    type: 'solace-ink-layout',
+    detail: { docId: 'd1', page: 1, cssW: 1200, cssH: 1800, baseW: 400, baseH: 600 }
+  })
+  await new Promise(r => setTimeout(r, 0))
+  h.api.setActive(true)
+  h.api.seedStroke([100, 100, 102, 100])
+  h.api.setTool('eraser')
+  h.api.setToolbarCollapsed(true)
+  assert.equal(h.api.fabHidden(), false, '收折后应显示角落展开圆钮')
+
+  // 距笔画 12 页面单位（36 CSS px）处落橡皮：未折算(18)会误擦，3x 折算后半径 6 不应擦掉
+  h.api.onDown({ pointerId: 30, pointerType: 'pen', button: 0, clientX: 300, clientY: 336, preventDefault () {} })
+  assert.equal(h.api.fabFaded(), true, '收折态落笔须淡隐角落展开圆钮')
+  assert.equal(h.api.strokeCount(), 1, '3x 放大下距笔画 12 页面单位不得被折算后橡皮误擦')
+  // 移到距笔画 3 页面单位（y=103 → clientY=309）应命中擦除
+  h.api.onMove({ pointerId: 30, pointerType: 'pen', clientX: 300, clientY: 309, getCoalescedEvents: () => [] })
+  assert.equal(h.api.strokeCount(), 0, '进入折算半径内应准确擦除笔画')
+  h.api.onUp({ pointerId: 30, pointerType: 'pen' })
+  for (const fn of [...h.timers.values()]) fn()
+  assert.equal(h.api.fabFaded(), false, '抬笔延时后角落展开圆钮应恢复可见')
+})
+
+test('R5-52：link.js 空白页保留多页摘录选集（R5-38）与 lostpointercapture 清理（R5-10）', async () => {
+  const h = uiHarness('link', `({
+    openSelection,
+    seed: () => {
+      selections.push({ page: 1, text: '第一页摘录', hint: { item: 0, char: 0 }, color: 0 })
+    },
+    state: () => ({ selecting: !!window.linkSelecting, count: selections.length, dragging: !!window.linkDragging }),
+    triggerLostCapture: () => {
+      dragSel = { ptr: 9, page: 2, docId: 'd1', active: true, anchor: 0, cur: 1 }
+      window.linkDragging = true
+      bodyEl?.dispatchEvent({ type: 'lostpointercapture', pointerId: 9 })
+    }
+  })`, {
+    readNoteLinks: async () => ({ version: 2, records: {} })
+  })
+  h.element('pageTotal').textContent = '5'
+  h.element('pageJump').value = '1'
+  // 第 1 页有文字进入选词态
+  h.context.window.dispatchEvent({
+    type: 'solace-ink-layout',
+    detail: {
+      docId: 'd1', page: 1, cssW: 400, cssH: 600, baseW: 400, baseH: 600,
+      pageObj: { getTextContent: async () => ({ items: [{ str: '测试句子。', hasEOL: false }] }), getViewport: () => ({}) }
+    }
+  })
+  await new Promise(r => setTimeout(r, 0))
+  await h.api.openSelection()
+  h.api.seed()
+  assert.equal(h.api.state().selecting, true)
+
+  // 翻到第 2 页纯图片/空白页：已有选集必须保留，不得退出选词丢弃第一页摘录（R5-38）
+  h.element('pageJump').value = '2'
+  h.context.window.dispatchEvent({
+    type: 'solace-ink-layout',
+    detail: {
+      docId: 'd1', page: 2, cssW: 400, cssH: 600, baseW: 400, baseH: 600,
+      pageObj: { getTextContent: async () => ({ items: [] }), getViewport: () => ({}) }
+    }
+  })
+  await new Promise(r => setTimeout(r, 0))
+  assert.equal(h.api.state().selecting, true, 'R5-38：已有选集时翻到空白页不得退出选词模式')
+  assert.equal(h.api.state().count, 1, 'R5-38：已收集的跨页摘录必须保留')
+
+  // lostpointercapture 清理 window.linkDragging（R5-10）
+  h.api.triggerLostCapture()
+  assert.equal(h.api.state().dragging, false, 'R5-10：lostpointercapture 必须复位 window.linkDragging')
+})
+
+test('R5-47 / R5-48 / R5-50：mobile.css reduced-motion、color-mix 静态回退与安全区哨兵', () => {
+  const css = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
+  const rmIdx = css.lastIndexOf('@media (prefers-reduced-motion: reduce)')
+  assert.ok(rmIdx > 0, '缺少 prefers-reduced-motion 规则块')
+  const rmTail = css.slice(rmIdx)
+  for (const sel of ['.tools-trigger:active', '.doc-info-ico:active', '.doc-info-open:active', '#btnToc:active', '#pageDial .dial-hud-back:active']) {
+    assert.ok(rmTail.includes(sel), `R5-48: reduced-motion 尾部块缺少 ${sel}`)
+  }
+  assert.match(css, /\.preview-zoom \.btn-ghost \+ \.btn-ghost\s*\{[^}]*border-left:\s*1px solid var\(--line\);[^}]*color-mix\(/, 'R5-47: color-mix 前须有静态回退声明')
+  assert.match(css, /@media \(min-width:\s*900px\)\s*\{[\s\S]*?\.sidebar\s*\{[^}]*safe-area-inset-top/, 'R5-50: 宽屏侧栏须包含 safe-area-inset-top')
 })

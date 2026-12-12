@@ -60,8 +60,10 @@ function ensureDlg () {
     </dialog>`
   document.body.appendChild(wrap.firstElementChild)
   dlg = document.getElementById('docInfoDialog')
-  dlg.querySelector('#btnDocInfoClose').addEventListener('click', () => dlg.close())
-  dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close() })
+  const closeInfo = () => { seq++; dlg.close() }
+  dlg.addEventListener('close', () => { seq++; openCard = null })
+  dlg.querySelector('#btnDocInfoClose').addEventListener('click', closeInfo)
+  dlg.addEventListener('click', (e) => { if (e.target === dlg) closeInfo() })
   dlg.querySelector('#btnDocInfoOpen').addEventListener('click', () => act('[data-action="preview-doc"]'))
   dlg.querySelector('#btnDocInfoEdit').addEventListener('click', () => act('[data-action="edit-doc"]'))
   dlg.querySelector('#btnDocInfoDel').addEventListener('click', () => act('[data-action="del-doc"]'))
@@ -71,6 +73,7 @@ function ensureDlg () {
 // 删除确认（含笔记处理勾选）、打开与命中跳页全部走 app.js 原路径
 function act (selector) {
   const card = openCard
+  seq++
   dlg.close()
   if (!card || !card.isConnected || !card.querySelector(selector)) {
     window.toast?.('书目已变化，请重试')
@@ -124,7 +127,9 @@ async function openInfo (docId, card) {
 
   // 封面缩略直接复用卡上已加载位图（§2 决策 8，零额外 IO）
   const img = card.querySelector('.doc-cover-img')
-  dlg.querySelector('#docInfoCover').src = img ? img.src : ''
+  const coverEl = dlg.querySelector('#docInfoCover')
+  if (img) coverEl.src = img.src
+  else coverEl.removeAttribute('src')
 
   dlg.querySelector('#docInfoTitle').textContent = doc.title
   const authorRow = dlg.querySelector('#docInfoAuthor')
@@ -147,9 +152,8 @@ async function openInfo (docId, card) {
   // 统计行先占位（三源并行装载，任一失败按 0 容错）
   dlg.querySelector('#docInfoStats').innerHTML =
     '<span class="doc-info-chip doc-info-num">…</span>'
-  // 防重入：openInfo 在途时用户关了再点等交错下 dialog 可能已开，
-  // showModal 对已开 dialog 抛 InvalidStateError 会中断内容填充
-  if (!dlg.open) dlg.showModal()
+  // 防重入：退场动画期（leaving='1'）由 dialog-motion 冲刷后再开，避免被旧定时器强关
+  if (!dlg.open || dlg.dataset.leaving === '1') dlg.showModal()
 
   // 全文命中态：主按钮变「打开 · 第 N 页」（平板封面卡不渲染徽标行——
   // 2026-11-22 上游化 isMobile 只留书名，页码改存 .doc-card 的 data-hit；

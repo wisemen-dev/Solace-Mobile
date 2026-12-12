@@ -162,6 +162,9 @@ async function buildLayer (d) {
   if (dragPending && (dragPending.docId !== d.docId || String(dragPending.page) !== String(d.page))) {
     dragPending = null
     handleDrag = null
+    window.linkDragging = false
+    dragRowY = null
+    dragRowH = 0
     if (dragBar) dragBar.hidden = true
     if (handleBox) handleBox.hidden = true
     hideColorPop()
@@ -182,7 +185,13 @@ async function buildLayer (d) {
     entry = { tc, items: tc.items, pageText: text, spans }
     textCache.set(key, entry)
   }
-  // TextLayer 只会往容器里 append：不清空会逐页/逐次累积
+  // TextLayer 只会往容器里 append：不清空会逐页/逐次累积；同页重建前若在拖手柄先复位防断链
+  if (handleDrag) {
+    handleDrag = null
+    window.linkDragging = false
+    dragRowY = null
+    dragRowH = 0
+  }
   layer.textContent = ''
   const tl = new pdfjsLib.TextLayer({
     textContentSource: entry.tc,
@@ -198,11 +207,11 @@ async function buildLayer (d) {
   // 整页不绘制（span 仍在、可点），要等下一次 layout 才突然出现
   layer.hidden = false
   renderMarkers(d)
-  // L10 降级：选词模式下遇到没有文字的页 → 提示并退出（无文字书不建层的
-  // 懒建规则与选词强建冲突时：强建一次、发现无字即退）
+  // L10 降级：选词模式下遇到没有文字的页 → 提示；若已有跨页选集或追加目标
+  // 则保留选词态（R5-38），允许用户继续点托盘 ‹/› 跳过纯图/空白页
   if (window.linkSelecting && !tl.textDivs.length) {
     window.toast?.('本页没有可选择的文字，翻到有文字的页面再试')
-    closeSelection(true)
+    if (!selections.length && !appendTarget) closeSelection(true)
   }
 }
 
@@ -521,11 +530,17 @@ function placeHandles (d) {
   const entry = textCache.get(`${d.docId}:${d.page}`)
   const layerRect = layer.getBoundingClientRect()
   if (!entry || (!layerRect.width && !layerRect.height)) { handleBox.hidden = true; return }
+  // R5-08：端点若落在 hasEOL 插入的 \n 或尾随空白上，向内收缩到首/末可见字，
+  // 避免 locateOffsets 越界返回 null 导致两端手柄整组隐藏
+  let offA = dragPending.a
+  let offB = dragPending.b - 1
+  const pt = entry.pageText || ''
+  while (offA < offB && /\s/.test(pt[offA])) offA++
+  while (offB > offA && /\s/.test(pt[offB])) offB--
   let ok = true
   for (const el of handleBox.children) {
     const end = el.dataset.end
-    // b 是开区间右端：手柄贴末字 [b-1, b) 的右缘
-    const off = end === 'a' ? dragPending.a : dragPending.b - 1
+    const off = end === 'a' ? offA : offB
     const rc = endpointCharRect(entry, off)
     if (!rc) { ok = false; break }
     el.style.left = ((end === 'a' ? rc.x0 : rc.x1) - layerRect.x) + 'px'
@@ -577,10 +592,12 @@ function trayUpdate () {
   if (pgEl) pgEl.textContent = curP && totP ? `${curP}/${totP}` : (curP ? `${curP}` : '')
   const prevBtn = tray.querySelector('#btnLinkPrev')
   const nextBtn = tray.querySelector('#btnLinkNext')
-  if (prevBtn) prevBtn.disabled = !curP || curP <= 1
-  if (nextBtn) nextBtn.disabled = !curP || (totP > 0 && curP >= totP)
+  const cancelBtn = tray.querySelector('#btnLinkCancel')
+  if (prevBtn) prevBtn.disabled = appendSaving || !curP || curP <= 1
+  if (nextBtn) nextBtn.disabled = appendSaving || !curP || (totP > 0 && curP >= totP)
+  if (cancelBtn) cancelBtn.disabled = appendSaving
   const done = tray.querySelector('#btnLinkDone')
-  done.disabled = selections.length === 0
+  done.disabled = appendSaving || selections.length === 0
   done.textContent = appendTarget ? '併入' : '完成'
 }
 
@@ -811,10 +828,15 @@ function onLayerTap (e) {
   if (!r) return
   const text = normalizeText(entry.pageText.slice(r.start, r.end))
   if (!text) return
-  const hint = offsetToItem(entry.spans, r.start)
+  // R5-08：剥离句子首尾空白（含 hasEOL 的 \n），让待确认区间紧贴可见字符
+  let a = r.start
+  let b = r.end
+  while (a < b && /\s/.test(entry.pageText[a])) a++
+  while (b > a && /\s/.test(entry.pageText[b - 1])) b--
+  const hint = offsetToItem(entry.spans, a)
   // 整句预选（§6.6 修订）：与自由选区同一条确认链（小条 + 步进 + 手柄 +
   // 入选/取消），不再直接入集——选词模式下不存在「无确认入集」，误点可反悔
-  dragPending = { docId: lastLayout.docId, page: lastLayout.page, a: r.start, b: r.end, text, hint, color: pickColor }
+  dragPending = { docId: lastLayout.docId, page: lastLayout.page, a, b, text, hint, color: pickColor }
   ensureDragBar()
   ensureHandles()
   dragBar.hidden = false
@@ -1107,12 +1129,13 @@ bodyEl?.addEventListener('pointerdown', (e) => {
     }
     const hr = hEl.getBoundingClientRect()
     handleGrabDy = Number.isFinite(hr.height) ? e.clientY - (hr.top + hr.height / 2) : 0
-    const movingOff = handleDrag.end === 'a' ? dragPending.a : dragPending.b
+    const movingOff = handleDrag.end === 'a' ? dragPending.a : Math.max(dragPending.a, dragPending.b - 1)
     // 行锚：常规项走行锚；大项（height>30 无行锚）退端点字符矩形定行（D2 ②）
     const anchor = rowAnchorForOffset(movingOff) || charLineAnchorForOffset(movingOff)
     dragRowY = anchor ? anchor.y : null
     dragRowH = anchor ? anchor.h : 0
     window.linkDragging = true
+    try { layer.setPointerCapture?.(e.pointerId) } catch { /* 合成事件无真实指针 */ }
     try { navigator.vibrate?.(8) } catch { /* 无振动模块忽略 */ }
     return
   }
@@ -1175,7 +1198,8 @@ bodyEl?.addEventListener('pointermove', (e) => {
         dragPending.b = t
         handleDrag.end = handleDrag.end === 'a' ? 'b' : 'a'
       }
-      const anchor = rowAnchorForOffset(dragPending[handleDrag.end])
+      const anchorOff = handleDrag.end === 'a' ? dragPending.a : Math.max(dragPending.a, dragPending.b - 1)
+      const anchor = rowAnchorForOffset(anchorOff)
       if (anchor) { dragRowY = anchor.y; dragRowH = anchor.h }
       if (!dragRaf) {
         dragRaf = requestAnimationFrame(() => {
@@ -1291,7 +1315,7 @@ bodyEl?.addEventListener('pointerup', (e) => {
     return
   }
 }, true)
-bodyEl?.addEventListener('pointercancel', (e) => {
+const onSelCancel = (e) => {
   clearTimeout(pressTimer)
   pressTimer = null
   press = null
@@ -1299,14 +1323,16 @@ bodyEl?.addEventListener('pointercancel', (e) => {
   if (selPtrs.size < 2) selScroll = null
   if (flick && e.pointerId === flick.id) { flick = null; flickScrolled = false }
   if (handleDrag && e.pointerId === handleDrag.ptr) {
-    settleHandleAdjust() // D3：系统取消同样重算，半调状态收尾 + 重放手柄
+    settleHandleAdjust() // D3：系统取消/捕获丢失同样重算，半调状态收尾 + 重放手柄
   }
   if (dragSel && e.pointerId === dragSel.ptr) {
     dragSel = null
     window.linkDragging = false
     if (lastLayout) renderMarkers(lastLayout)
   }
-}, true)
+}
+bodyEl?.addEventListener('pointercancel', onSelCancel, true)
+bodyEl?.addEventListener('lostpointercapture', onSelCancel, true)
 // 系统长按菜单（复制/分享）：选词与拖选期间全部抑制
 bodyEl?.addEventListener('contextmenu', (e) => {
   if (window.linkSelecting || window.linkDragging) e.preventDefault()
@@ -1336,17 +1362,16 @@ function ensureViewer () {
     </dialog>`
   document.body.appendChild(wrap.firstElementChild)
   viewDlg = document.getElementById('linkViewDialog')
-  viewDlg.querySelector('#btnLinkViewClose').addEventListener('click', () => viewDlg.close())
-  // 查看器无脏状态：Esc（cancel）与返回键（solace-close-request）都直接关——
-  // boot.mjs 对未 preventDefault 的 close-request 自动 close，此处无需接管
+  viewDlg.querySelector('#btnLinkViewClose').addEventListener('click', () => { if (!viewDeleting) viewDlg.close() })
+  viewDlg.addEventListener('solace-close-request', (e) => { if (viewDeleting) e.preventDefault() })
   viewDlg.querySelector('#btnLinkViewEdit').addEventListener('click', () => {
-    if (!viewCtx) return
+    if (!viewCtx || viewDeleting) return
     const { docId, file } = viewCtx
     viewDlg.close()
     openEditor({ mode: 'edit', docId, file, fromViewer: true }).catch(() => {})
   })
   viewDlg.querySelector('#btnLinkViewAppend').addEventListener('click', () => {
-    if (!viewCtx) return
+    if (!viewCtx || viewDeleting) return
     const { docId, file } = viewCtx
     viewDlg.close()
     if (lastLayout && lastLayout.docId === docId) openSelection({ appendTo: file }).catch(() => {})
@@ -1357,6 +1382,8 @@ function ensureViewer () {
     if (!viewCtx || viewDeleting) return
     const { docId, file } = viewCtx
     viewDeleting = true
+    const btns = [...viewDlg.querySelectorAll('button')]
+    btns.forEach(b => { b.disabled = true })
     try {
       const ok = await askConfirm({ title: '删除这条摘录记录？', text: '摘录引用与批注将一并删除，正文标记随之消失。', okText: '删除' })
       if (!ok) return
@@ -1370,6 +1397,7 @@ function ensureViewer () {
       window.toast?.(`删除失败：${err.message || err}`) // 查看器留在原地可重试
     } finally {
       viewDeleting = false
+      btns.forEach(b => { b.disabled = false })
     }
   })
 }
@@ -1427,6 +1455,9 @@ async function openViewer (docId, file) {
     if (!rec || (!rec.excerpts.length && !rec.summary)) { window.toast?.('记录已不存在'); return }
     const ld = await loadRecordMd(docId, file)
     if (ld.error) { window.toast?.(`读取失败：${ld.error.message || ld.error}`); return }
+    // R5-34：读取期间关预览/换书或查看器已打开则放弃弹出
+    if (!lastLayout || lastLayout.docId !== docId) return
+    if (viewDlg.open && viewDlg.dataset?.leaving !== '1') return
     const { raw, parsed, degraded } = ld
     viewCtx = { docId, file, degraded }
     viewDlg.querySelector('#linkViewTitle').textContent = rec.summary
@@ -1503,12 +1534,12 @@ async function commitAppend () {
     // 数据已落盘，标记渲染失败不该把追加报成失败（fire-and-forget）
     if (lastLayout && lastLayout.docId === docId) buildLayer(lastLayout).catch(() => {})
     window.dispatchEvent(new CustomEvent('solace-note-saved', { detail: { docId } }))
-    openViewer(docId, file).catch(() => {})
+    if (lastLayout && lastLayout.docId === docId && !window.inkActive) openViewer(docId, file).catch(() => {})
   } catch (err) {
     window.toast?.(`追加失败：${err.message || err}`) // 留在选词，重试幂等（合并结果一致）
   } finally {
     appendSaving = false
-    trayBtns.forEach(b => { b.disabled = false })
+    trayUpdate()
   }
 }
 
@@ -1592,6 +1623,8 @@ async function openEditor (opts = {}) {
       const ld = await loadRecordMd(opts.docId, opts.file)
       if (ld.error) { window.toast?.(`读取失败：${ld.error.message || ld.error}`); return }
       if (edSaving) return // 读笔记期间另一条编辑流程可能已经开始保存
+      if (!lastLayout || lastLayout.docId !== opts.docId) return
+      if (edDlg.open && edDlg.dataset?.leaving !== '1') return
       const { parsed, degraded } = ld
       // 正文被外部改过（无【摘录】/【总结】头）→ 降级：按普通笔记保存，锚点保留不动
       edCtx = {
@@ -1618,6 +1651,7 @@ async function openEditor (opts = {}) {
       edDlg.querySelector('#linkRecordText').value = ''
       edDlg.querySelector('#linkRecordTitle').textContent = `写总结 · ${opts.chapter.title.slice(0, 20)}`
     } else {
+      if (!lastLayout) return
       edCtx = {
         mode: 'create',
         flow: 'create', // 流程来源（mode 会在建文件后转 edit 防重复建，flow 不变）
@@ -1632,6 +1666,7 @@ async function openEditor (opts = {}) {
     }
     edDirty = false
     edExcerptsTouched = false
+    if (edDlg.open && edDlg.dataset?.leaving !== '1') return
     renderChips()
     edDlg.showModal()
     setTimeout(() => edDlg.querySelector('#linkRecordText').focus(), 60)
@@ -1695,12 +1730,13 @@ async function saveEditor () {
     edDirty = false
     edDlg.close()
     window.toast?.('记录已保存')
-    linksCache.delete(docId)
-    await loadLinks(docId)
-    if (lastLayout && lastLayout.docId === docId) await buildLayer(lastLayout)
     window.dispatchEvent(new CustomEvent('solace-note-saved', { detail: { docId } }))
-    // 仅创建流程完成才退出选词：编辑已链接句保存时保留累积选集（§6.3 防误丢）
-    if (edCtx.flow === 'create' && window.linkSelecting) closeSelection(true)
+    // 仅创建流程完成才退出选词（skip rebuild，由下方唯一一次 buildLayer 统一重建，R5-32）
+    if (edCtx.flow === 'create' && window.linkSelecting) closeSelection(true, false)
+    linksCache.delete(docId)
+    await loadLinks(docId).catch(() => {})
+    // 数据已落盘，后续标记重建失败不得反过来报「保存失败」
+    if (lastLayout && lastLayout.docId === docId) buildLayer(lastLayout).catch(() => {})
     // 来源是查看器的编辑：保存后回看最新内容（§6.7）；摘录被全删则记录已
     // 退化为普通笔记——无内容可看，说明后不重开（总结记录锚点恒在，恒回看）
     if (edCtx.fromViewer) {

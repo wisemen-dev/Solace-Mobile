@@ -105,12 +105,13 @@ sync-www.mjs 末尾日志**动态统计**每文件补丁数，增删补丁时同
     为 settings.js 可选链绑定——桌面无此 DOM 静默跳过；此处仅注入 DOM）
 10. 预览顶栏 `#btnNotes` 行整替为阅读工具簇 `#toolsCluster`（v0.5.2，设计书
     `docs/TOOLS-CLUSTER-DESIGN.md`）：标注/链接/笔记三钮收进一条三条杠圆钮，
-    点开向下展开三个纯图标圆钮。三钮 ID 不变，preview.js/ink.js/link.js
-    的绑定照旧生效
-11. 设置「阅读与索引」分区在 setResume 行后追加「翻页表盘刻度音效」行
-    （v0.10.0，设计书 `docs/PAGE-DIAL-DESIGN.md`）：`#setDialTick` checkbox；
-    绑定为桌面 settings.js 的可选链（上游化，桌面无此 DOM 静默跳过），
-    白名单键 `dialTick` 在共享层 library-shared.cjs
+    点开**水平向左展开**三个纯图标圆钮（同时隐藏同排目录胶囊让位）。三钮 ID 不变，
+    preview.js/ink.js/link.js 的绑定照旧生效
+11. 设置「阅读与索引」分区在 setResume 行后追加「翻页表盘刻度音效」与「翻页音效风格」两行
+    （v0.10.0 / 2026-12，设计书 `docs/PAGE-DIAL-DESIGN.md`）：`#setDialTick` checkbox、
+    `#setDialSound` select（`mechanical` / `classic` / `paper`）与 `#btnDialSoundPreview` 试听钮；
+    `sync-www.mjs` 对上游尚未合入 `dialSound` 的 `js/settings.js` 与 `library-shared.cjs` 做幂等补丁，
+    并在全部 staging 补丁通过后才落盘 `bridge/library-shared.cjs`
 
 ### js/pdfjs.js（4 处）
 路径差异（node_modules → vendor/）：pdf.min.mjs / worker / cmaps /
@@ -136,7 +137,7 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
 | relocate | 指针文件 | 固定位置 | 应用专属目录即一切 |
 | Typora/外部程序 | spawn | 内置编辑器 | 沙箱无外部程序 |
 | 手写标注 | ❌ 不渲染（`annotations/` 静默共存） | ✅ 墨迹层（笔/荧光笔/橡皮） | 平板端手写笔场景专有 |
-| 沉浸式阅读 | ❌ | ✅ 顶/底栏 3s 自动收起、正文区扩展满屏，中心区点按切换（immersive.js） | 触屏无 hover 常驻工具栏是持续视觉噪声；桌面靠 hover 即现即走 |
+| 沉浸式阅读 | ❌ | ✅ 顶/底栏覆盖式浮层 3s 自动滑出、正文常占满屏零缩放跳动，中心区点按切换（immersive.js） | 触屏无 hover 常驻工具栏是持续视觉噪声；桌面靠 hover 即现即走 |
 | 封面交互 | 点封面 = 直接预览；悬停浮现三小钮 | 点封面 = 图书简介卡（先看后开），三动作（打开/编辑/删除）收进卡内、封面三小钮隐藏 | 触屏误触即开书 + 小钮不显眼；简介卡动作程序化点击卡内隐藏原钮复用本文件全部业务流（doc-info.js，零补丁，DOC-INFO-DESIGN） |
 | Ctrl+K | 键盘 | ⌘K 按钮 | 无键盘（按钮本就存在） |
 
@@ -196,8 +197,14 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
   `olib-watch` 跳过这类文件并每文件只提示一次（不把下载半截稿当稳定
   文件，也不让完整文件被 0/0 状态表短路）。
 - **Java 插件**（android/.../SolaceNativePlugin.java）：文件 IO 走单线程
-  执行器——插件方法默认主线程执行，枚举/读大文件必须让出；
-  call.resolve 线程安全。
+  执行器——插件方法默认主线程执行，枚举/读大文件必须让出；回包统一经
+  `Bridge.execute` 派发至 Capacitor 桥线程保证 `savedCalls` 线程安全；
+  `handleOnDestroy()` 释放线程池；`pickFolder`/`pickPdfs` 设 `AtomicBoolean` 互斥并捕获
+  `ActivityNotFoundException | SecurityException`。
+- **Android 15 Edge-to-Edge**：`capacitor.config.json` 启用
+  `android.adjustMarginsForEdgeToEdge: "auto"`，在 API 35+ 自动按系统栏与刘海边距
+  偏移 WebView 并消费 `WindowInsets`，防止旧 WebView `env(safe-area-inset-*)` 返回 0 致重叠，
+  同时避免新 WebView 双重留白。
 - **调试基建**：`scripts/cdp-eval.mjs` 连 WebView DevTools 直接在页面里
   求值（Runtime.evaluate 不支持顶层 await，表达式要自带 async IIFE）。
   配合 `adb shell uiautomator dump` 驱动原生 UI（SAF 选择器）。
@@ -205,27 +212,26 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
   `ANDROID_SERIAL`——原脚本不带序列号，adb 会以「more than one device」
   失败；`adb forward` 单独走 `stdio:'ignore'` 一支（捕获输出在本机会失败）。
 
-## 三套主题的配色纪律（2026-10-19 重做）
+## 三套主题的配色纪律（2026-10-19 重做，2026-12 视觉体系精修）
 
-配色的权威定义在**桌面仓库** `src/renderer/css/style.css` 的 `[data-theme]`
-变量块，平板端经 `sync-www` 原样搬运；本仓库只在 `mobile-web/css/mobile.css`
-补「移动层专有」的令牌。改配色的纪律：
+配色的基础结构来自桌面 `src/renderer/css/style.css` 的 `[data-theme]` 变量块，
+平板端在 `mobile-web/css/mobile.css` 对三套主题做了系统性精修与移动层令牌扩展
+（完整色值表、四级按钮体系与组件规范见 **`docs/UI-THEME-SYSTEM-DESIGN.md`**）：
 
-- **先定性格，再定颜色**。三套主题的明度阶梯必须彼此不同（旧版 ink 与
-  dusk 的 card/hover 仅差 0.005 L，等于同一套色换色相）：玄墨
-  0.170→0.300、灯下 0.215→0.350、素笺反向浅色阶梯
-- **强调色按色相分家**：石青 242°（玄墨）/ 靛青 250°（素笺）/ 烛光琥珀
-  68°（灯下）。素笺的强调色**不能回退成琥珀**——那样纸张与黄昏同为暖色，
-  切主题只剩明暗变化，且摘录的琥珀高亮会与强调色撞车
-- **对比度按合成背景核算**，不按名义色：`--accent-soft` 等半透明色要先
-  与 `--panel`/`--card` 合成再算（选中项文字压在 accent-soft 上是常见
-  3.x 陷阱）。目标留真机偏差余量（历史实测计算 4.09 → 真机 4.38，约 ±7%）
-- **移动层专有令牌**：`--accent-on-soft`（三套各一支）、`--action`
-  （浮层动作色，白字压底色 ≥4.5）、`--danger-flat`、`--ink-red`、
-  `--muted-soft`、`--overlay-dark` 等，桌面 style.css 中没有对应定义
+- **先定性格，再定颜色**。三套主题保持清晰明度阶梯与性格区分：
+  玄墨 `ink`（沉静夜墨 `#0a0f18` + 瓷青雾蓝 `#8ca5d4`）、
+  素笺 `paper`（暖白宣纸 `#f3efe6` + 朱印红 `#9c2b2c` + 暖褐轻漫射影替代纯黑影）、
+  灯下 `dusk`（胡桃木暖褐 `#18120d` + 旧黄铜 `#e0a54e`）。
+- **强调色与摘录高亮分离**：三主题强调色各具色相（雾蓝 / 朱印 / 旧黄铜），素笺不采用
+  琥珀强调，避免与摘录默认琥珀高亮撞车。
+- **对比度按合成背景核算**，不按名义色：`--accent-soft` 等半透明色先与 `--panel`/`--card`
+  合成再算，主动作文字统一走 `--btn-primary-text`（覆盖 `.btn-primary`、浮层主动作与表冠飞跃档），
+  确保三主题均达 WCAG AA+。
+- **移动层专有令牌**：`--accent-on-soft`、`--btn-primary-text`、`--action`（跟随 `--accent`）、
+  `--danger` / `--danger-soft`（统一收编原 `--danger-flat`）、`--rim-top`、`--shadow-sm/md/lg`、
+  `--overlay-dark`、`--float-surface` / `--float-line` / `--float-text`、`--dial-*` 等。
 - **分类色板随明暗切换**（app.js `paletteFor()`）：深色主题用高饱和亮支，
-  浅色主题用同色相深支。色板只在深色下成立是旧实现的实际状况——亮色压在
-  纸上对比度仅 1.3–2.9:1，色点与书脊色条几乎不可见
+  浅色主题用同色相深支，避免亮色压浅纸对比度不足。
 
 
 ## 动效规范（2026-10-08 成文，A5）
@@ -302,12 +308,10 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
 - **页面位置取精确值**：墨迹层要贴着页面画布摆，位置取「容器内距 +
   画布 auto 外边距」的计算样式。别用 `offsetLeft`——它是取整的，页面
   居中落在半像素上时（真机实测 140.51 对 141）墨迹层偏出半个 CSS 像素。
-- **布局事件读到的画布矩形可能还在过渡中**：进出沉浸时 `immersive.js`
-  给 `body` 挂 900ms 的 `imm-resize`，其间内距与画布宽高走 CSS 过渡；
-  这期间到达的布局事件读到的是过渡中途的盒子，按它算的区域是错的，而
-  过渡结束后不会再有布局事件。墨迹层靠「布局 400ms 后复查画布矩形」
-  兜底（`probeLayoutSettle`）。以后凡是按画布矩形定位的东西都要想到
-  这一层；别在过渡窗口里把跟随循环停掉。
+- **覆盖式沉浸与布局稳定**：2026-12 起 `.preview-head` / `.preview-foot` 改为半透明覆盖浮层，
+  进出沉浸仅滑出/淡出浮层，不再改动 `#previewBody` 尺寸（已移除旧版 `imm-resize` 900ms 过渡）；
+  但缩放落定或横竖屏旋转时画布矩形仍可能异步更新，墨迹层保留 400ms 后复查画布矩形的
+  `probeLayoutSettle` 兜底。
 - **事件契约**：`solace-ink-layout`（preview.js 取到页对象、设定画布
   尺寸之后、开始渲染之前派发，detail 带 docId / 页码 / 设备像素 w·h /
   显示 cssW·cssH / 存储坐标 baseW·baseH；页码是 `renderPage` 入口那一刻

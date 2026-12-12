@@ -85,6 +85,8 @@ function showBar (index) {
   bar.querySelector('.cp-text').textContent = st.exists ? `《${ch.title}》已总结` : `读完《${ch.title}》`
   bar.querySelector('.cp-label').textContent = st.exists ? '查看' : '写总结'
   bar.hidden = false
+  // R5-41：通知表盘回跳胶囊让位，避免右下角同坐标重叠
+  window.dispatchEvent(new CustomEvent('solace-chapter-prompt-show'))
   clearTimeout(hideTimer)
   hideTimer = setTimeout(hideBar, 6000) // 6 秒无操作自动散（§5.1）
 }
@@ -114,11 +116,13 @@ window.addEventListener('solace-ink-layout', (e) => {
     const btn = document.getElementById('btnNoteSummary')
     if (btn) btn.hidden = true
   }
-  // 表盘跳页落地的 layout：只更新基线，不按跨章提示。仅在页码吻合时吞；
-  // 若来的是真实翻页（页码不同），照常检测，守卫留给超时清理
-  if (pendingJumpPage && d.page === pendingJumpPage) {
-    pendingJumpPage = 0
-    clearTimeout(jumpGuardTimer)
+  // R5-39：表盘跳页守卫期间，在途旧页渲染落地也必须抑制跨章提示（只更新基线）；
+  // 直到目标页落地才解除守卫（超时兜底 1500ms）
+  if (pendingJumpPage) {
+    if (d.page === pendingJumpPage) {
+      pendingJumpPage = 0
+      clearTimeout(jumpGuardTimer)
+    }
     prevPage = d.page
     lastPage = d.page
     hideBar()

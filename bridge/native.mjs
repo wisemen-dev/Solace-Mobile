@@ -7,6 +7,7 @@ const SolaceNative = registerPlugin('SolaceNative')
 // 按关键字找可启动的应用（label 或包名包含关键字，大小写不敏感）
 export async function findApps (keyword) {
   const r = await SolaceNative.findApps({ keyword: String(keyword || '') })
+  if (r && r.error) throw new Error(r.error)
   return r.apps || []
 }
 
@@ -37,11 +38,11 @@ export async function launchApp (pkg) {
 }
 
 // 系统目录选择器（SAF）。返回 { canceled: true } 或 { canceled, uri, name }
-// tree URI 查 display name 常为 null（Java 侧已兜底「所选文件夹」），JS 侧
-// 再从 URI 尾段解码出真实目录名，设置面板的展示更可读
+// 原生侧已通过 buildDocumentUriUsingTree 查询真实展示名；仅在名称缺失或
+// 落回兜底文案时再从 URI 尾段解码（R5-30），不覆盖原生已拿到的可读目录名
 export async function pickFolder () {
   const r = await SolaceNative.pickFolder()
-  if (r && !r.canceled) {
+  if (r && !r.canceled && (!r.name || r.name === '所选文件夹')) {
     try {
       const tail = decodeURIComponent(String(r.uri)).split('/').filter(Boolean).pop() || ''
       const name = tail.replace(/^primary:/, '').split('/').pop()

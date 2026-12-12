@@ -33,7 +33,7 @@ function runScript ({ wipe = false, stopFails = false, findOut = '1', findFails 
         if (findFails) return { status: 1, stdout: '' }
         return { status: 0, stdout: findOut }
       }
-      if (a1.startsWith('mv ')) return { status: swapFails ? 1 : 0, stdout: '' }
+      if (a1.includes(DST) && a1.includes('.solace-incoming')) return { status: swapFails ? 1 : 0, stdout: '' }
       return { status: calls.length === 1 && stopFails ? 1 : 0, stdout: '' }
     }
   }
@@ -54,7 +54,8 @@ test('推库和 wipe 的任何写入之前先停止应用', () => {
       assert.deepEqual(calls[2], ['adb', 'push', join('desktop-user', 'AppData/Roaming/solace/SolaceLibrary'), '/storage/emulated/0/Android/data/com.molly.solacemobile/files/.solace-incoming'])
       assert.ok(String(calls[3][2]).startsWith('find '), '临时目录文件数校验（单串 find，行级计数）')
       assert.equal(calls[4][1], 'shell')
-      assert.ok(calls[4][2].startsWith(`mv ${DST} ${DST}-old`), '先挪旧库再换入')
+      assert.ok(calls[4][2].includes(`if [ -e "${DST}" ]`) && calls[4][2].includes(`mv "${DST}" "${DST}-old"`), '先校验并挪旧库再换入（R5-20）')
+      assert.ok(calls[4][2].includes(`fi && mv`) && !calls[4][2].includes('2>/dev/null;'), '首段 mv 失败必须 && 短路，禁止吞错后把新库嵌套移入旧库')
       assert.ok(calls[4][2].includes('.solace-incoming') && calls[4][2].includes('rm -rf'), '换入成功才清 -old')
     } else {
       assert.equal(calls[1][1], 'push') // 合并模式：停完直接推

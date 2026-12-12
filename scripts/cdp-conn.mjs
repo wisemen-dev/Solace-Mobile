@@ -17,7 +17,7 @@ export function cdpBootstrap ({ argv = [] } = {}) {
   // --serial <s> 优先，其次 ANDROID_SERIAL；都没有则交给 adb 自己决定
   const serialIdx = argv.indexOf('--serial')
   const SERIAL = serialIdx >= 0 ? argv[serialIdx + 1] : process.env.ANDROID_SERIAL
-  if (serialIdx >= 0 && !SERIAL) {
+  if (serialIdx >= 0 && (!SERIAL || String(SERIAL).startsWith('--'))) {
     console.error('--serial 需要跟一个设备序列号（adb devices 查看）')
     process.exit(1)
   }

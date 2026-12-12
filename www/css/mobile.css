@@ -153,6 +153,7 @@ button,
 /* 选中项文字与细腻柔底 */
 .side-list li.active {
   color: var(--accent-on-soft, var(--accent));
+  background: var(--accent-soft);
   background: color-mix(in srgb, var(--accent) 7%, transparent);
   box-shadow: inset 2.5px 0 0 var(--accent);
 }
@@ -249,11 +250,7 @@ button,
   .search { flex: 1 1 320px; min-width: 200px; }
 }
 
-/* 底栏缩放控件（桌面端新增，见 style.css 的 .preview-zoom）：随预览底栏
-   一同放大到 44px，与既有的翻页钮同规格；状态钮要能容下「适应高度」四字 */
-.preview-zoom { gap: 8px; }
-.preview-zoom .btn-ghost { padding: 11px 14px; font-size: 14px; min-width: 44px; }
-.preview-zoom .zoom-state { min-width: 76px; }
+/* 底栏缩放控件的 44px 分段胶囊规则统一定义在文末 UI 精修段（.preview-zoom） */
 
 /* ---------- 浮层与功能色令牌（平板评审 3.2）----------
    移动端有一批「不随主题走」的浮层与功能色：它们压在 PDF 页面上（不属于
@@ -868,6 +865,12 @@ body.preview-immersive .chapter-prompt {
   transition: opacity 150ms var(--ease-out-expo);
 }
 .ink-toolbar[hidden] { display: none; }
+/* R5-37：窄屏/分屏下（<500px）紧凑化 10 钮标注栏，不裁出视口也不使用 overflow 切掉 .ink-pop */
+@media (max-width: 500px) {
+  .ink-toolbar { gap: 3px; padding: 3px 5px; border-radius: 14px; }
+  .ink-btn { width: 30px; height: 30px; }
+  .ink-sep { height: 22px; }
+}
 /* 收折后的右下角轻量圆钮（#btnInkFab）：含当前工具图标 + 颜色小点 */
 .ink-fab {
   position: absolute;
@@ -1476,7 +1479,9 @@ body.ink-active #previewOverlay::after {
 .preview-head {
   position: absolute;
   top: 0; left: 0; right: 0;
-  z-index: 5;
+  /* R5-46：须高于目录/笔记面板(6)与表盘/摘录浮层(7)，否则 backdrop-filter
+     层叠上下文会把顶栏子级 .tools-menu(7) 压在打开的面板下方 */
+  z-index: 8;
   background: var(--bar-glass);
   backdrop-filter: blur(14px) saturate(1.15);
   -webkit-backdrop-filter: blur(14px) saturate(1.15);
@@ -1559,23 +1564,23 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
 }
 @supports not (color: color-mix(in srgb, red 50%, transparent)) {
   :root {
-    --dial-glass: rgba(11, 18, 30, .74);
-    --dial-glass-strong: rgba(11, 18, 30, .86);
-    --dial-rim: rgba(146, 156, 170, .48);
-    --dial-mark-soft: rgba(228, 234, 241, .42);
+    --dial-glass: rgba(16, 23, 36, .74);
+    --dial-glass-strong: rgba(16, 23, 36, .88);
+    --dial-rim: rgba(143, 157, 178, .45);
+    --dial-mark-soft: rgba(230, 235, 242, .42);
   }
   [data-theme='paper'] {
-    --dial-glass: rgba(229, 224, 213, .78);
-    --dial-glass-strong: rgba(229, 224, 213, .9);
-    --dial-rim: rgba(104, 87, 73, .48);
-    --dial-mark-soft: rgba(54, 40, 31, .42);
-    --dial-hot: #882123;
+    --dial-glass: rgba(235, 229, 217, .78);
+    --dial-glass-strong: rgba(235, 229, 217, .90);
+    --dial-rim: rgba(110, 95, 82, .45);
+    --dial-mark-soft: rgba(47, 36, 29, .42);
+    --dial-hot: #851e20;
   }
   [data-theme='dusk'] {
-    --dial-glass: rgba(42, 27, 17, .74);
-    --dial-glass-strong: rgba(42, 27, 17, .86);
-    --dial-rim: rgba(177, 162, 145, .48);
-    --dial-mark-soft: rgba(242, 234, 222, .42);
+    --dial-glass: rgba(34, 25, 18, .76);
+    --dial-glass-strong: rgba(34, 25, 18, .88);
+    --dial-rim: rgba(170, 154, 135, .45);
+    --dial-mark-soft: rgba(240, 232, 220, .42);
   }
 }
 
@@ -1615,6 +1620,11 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
       var(--dial-glass-strong) 100%);
   border: 1px solid var(--dial-rim);
   border-right: none;
+  box-shadow:
+    inset 1px 0 0 var(--rim-top),
+    inset 0 18px 20px -14px rgba(0, 0, 0, .28),
+    inset 0 -18px 20px -14px rgba(0, 0, 0, .28),
+    -6px 6px 24px var(--dial-shadow);
   box-shadow:
     inset 1px 0 0 color-mix(in srgb, var(--text) 14%, transparent),
     inset 0 18px 20px -14px rgba(0, 0, 0, .28),
@@ -1660,17 +1670,20 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
   padding: 1px 6px; border-radius: 999px;
   font-size: 10.5px; line-height: 1.45;
   color: var(--muted);
+  background: var(--btn-surface-active);
   background: color-mix(in srgb, var(--text) 8%, transparent);
   white-space: nowrap;
   transition: background 120ms, color 120ms;
 }
 #pageDial .dial-hud-gear[data-level='1'] {
   color: var(--dial-hot);
+  background: var(--accent-soft);
   background: color-mix(in srgb, var(--dial-hot) 16%, transparent);
 }
 #pageDial .dial-hud-gear[data-level='2'] {
-  color: #fff;
+  color: var(--btn-primary-text);
   background: var(--dial-hot);
+  font-weight: 600;
 }
 #pageDial .dial-hud-chap {
   font-size: 11.5px; line-height: 1.35;
@@ -1681,6 +1694,7 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
 #pageDial .dial-hud-chap.flash { color: var(--dial-hot); }
 #pageDial .dial-hud-prog {
   height: 2px; border-radius: 2px; overflow: hidden;
+  background: var(--line);
   background: color-mix(in srgb, var(--text) 14%, transparent);
 }
 #pageDial .dial-hud-prog i {
@@ -1692,7 +1706,9 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
   margin-top: 2px;
   padding: 5px 8px;
   border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--dial-hot) 40%, transparent);
+  border: 1px solid var(--dial-hot);
+  border-color: color-mix(in srgb, var(--dial-hot) 40%, transparent);
+  background: var(--accent-soft);
   background: color-mix(in srgb, var(--dial-hot) 12%, transparent);
   color: var(--dial-hot);
   font-size: 11.5px; line-height: 1.2; text-align: center;
@@ -1772,7 +1788,10 @@ body.preview-immersive .dial-return {
   display: inline-flex; align-items: center; justify-content: center;
   cursor: pointer;
 }
-.dial-return-x:active { background: color-mix(in srgb, var(--text) 12%, transparent); }
+.dial-return-x:active {
+  background: var(--btn-surface-active);
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+}
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   #pageDial .dial-crown,
@@ -1841,6 +1860,7 @@ body.preview-immersive .dial-return {
 .btn-ghost:hover {
   color: var(--text);
   background: var(--card-hover);
+  border-color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 52%, var(--line));
 }
 .btn-ghost:active {
@@ -1848,8 +1868,8 @@ body.preview-immersive .dial-return {
   background: var(--card-hover);
 }
 .btn-ghost:disabled { opacity: 0.42; box-shadow: none; }
-.btn-ghost:disabled:hover,
-.btn-ghost:disabled:active {
+.btn-ghost:not(.btn-danger):disabled:hover,
+.btn-ghost:not(.btn-danger):disabled:active {
   transform: none;
   background: var(--btn-surface);
   border-color: var(--line);
@@ -1862,6 +1882,7 @@ body.preview-immersive .dial-return {
 .side-head .btn-ghost,
 .stats-head .btn-ghost,
 .settings-head .btn-ghost,
+.doc-info-head .btn-ghost,
 #btnPreviewClose {
   background: transparent;
   border-color: transparent;
@@ -1874,6 +1895,7 @@ body.preview-immersive .dial-return {
 .side-head .btn-ghost:hover,
 .stats-head .btn-ghost:hover,
 .settings-head .btn-ghost:hover,
+.doc-info-head .btn-ghost:hover,
 #btnPreviewClose:hover {
   background: var(--btn-surface-active);
   border-color: transparent;
@@ -1883,6 +1905,7 @@ body.preview-immersive .dial-return {
 .side-head .btn-ghost:active,
 .stats-head .btn-ghost:active,
 .settings-head .btn-ghost:active,
+.doc-info-head .btn-ghost:active,
 #btnPreviewClose:active {
   background: var(--btn-surface-active);
   color: var(--accent);
@@ -1898,19 +1921,31 @@ body.preview-immersive .dial-return {
 .btn-danger {
   color: var(--danger);
   background: var(--danger-soft);
+  border-color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 32%, transparent);
   box-shadow: none;
 }
 .btn-danger:hover,
 .btn-danger:active {
   color: var(--danger);
+  background: var(--danger-soft);
   background: color-mix(in srgb, var(--danger) 18%, transparent);
+  border-color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 58%, transparent);
+}
+.btn-danger:disabled:hover,
+.btn-danger:disabled:active {
+  transform: none;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 32%, transparent);
 }
 .doc-info-ico.doc-info-del,
 #btnLinkViewDelete {
   color: var(--danger);
   background: var(--danger-soft);
+  border-color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 30%, transparent);
   box-shadow: none;
 }
@@ -1935,11 +1970,12 @@ body.preview-immersive .dial-return {
 /* 阅读顶栏目录胶囊微高光与字色对比收敛 */
 #btnToc {
   color: var(--accent-on-soft, var(--accent));
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  border: 1px solid var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
   box-shadow: inset 0 1px 0 var(--rim-top);
 }
 
-/* 2. 阅读底栏缩放分段胶囊 + 页码柔光输入 */
+/* 2. 阅读底栏缩放分段胶囊 + 页码柔光输入（保 ≥44px 触控命中区，R5-49） */
 .preview-zoom {
   gap: 0;
   border-radius: 999px;
@@ -1953,14 +1989,15 @@ body.preview-immersive .dial-return {
   border: none;
   border-radius: 0;
   box-shadow: none;
-  padding: 9px 13px;
-  min-height: 40px;
-  min-width: 42px;
+  padding: 10px 13px;
+  min-height: 44px;
+  min-width: 44px;
   font-size: 13.5px;
   color: var(--text);
 }
 .preview-zoom .btn-ghost + .btn-ghost {
-  border-left: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  border-left: 1px solid var(--line);
+  border-left-color: color-mix(in srgb, var(--line) 75%, transparent);
 }
 .preview-zoom .btn-ghost:hover {
   background: var(--btn-surface-active);
@@ -1990,8 +2027,12 @@ body.preview-immersive .dial-return {
 }
 
 /* 3. 全站表面投影、顶部 1px 微高光与状态色统一（彻底消除素笺黑影脏感） */
-.doc-card { box-shadow: var(--shadow-sm); }
-.doc-card:hover { box-shadow: var(--shadow-md); }
+.doc-card:not(.pile-card) { box-shadow: var(--shadow-sm); }
+.doc-card:not(.pile-card):hover { box-shadow: var(--shadow-md); }
+.pile-card,
+.pile-card:hover,
+.spine-mode .doc-card,
+.spine-mode .doc-card:hover { box-shadow: none; }
 .dialog { box-shadow: var(--shadow-lg), inset 0 1px 0 var(--rim-top); }
 .toc-panel,
 .topbar-more-menu,
@@ -2015,9 +2056,10 @@ body.preview-immersive .dial-return {
 .preview-body canvas { box-shadow: var(--shadow-lg); }
 .sidebar.open { box-shadow: var(--shadow-lg); }
 .doc-tag,
-.doc-info-chip {
+.doc-info-chip:not(.doc-info-tag):not(.doc-info-num) {
   color: var(--accent-on-soft, var(--accent));
-  border: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
+  border: 1px solid var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 18%, transparent);
 }
 .progress-ring.done i {
   background: conic-gradient(var(--success) calc(var(--p) * 1%), rgba(18, 22, 27, 0.5) 0);
@@ -2119,7 +2161,13 @@ body.preview-immersive .dial-return {
   .side-head .btn-ghost:active,
   .stats-head .btn-ghost:active,
   .settings-head .btn-ghost:active,
+  .doc-info-head .btn-ghost:active,
   #btnPreviewClose:active,
+  .tools-trigger:active,
+  .doc-info-ico:active,
+  .doc-info-open:active,
+  #btnToc:active,
+  #pageDial .dial-hud-back:active,
   .link-drag-bar button:active,
   .ink-fab:active,
   .link-view-dialog .dialog-foot button:active { transform: none; }
@@ -2129,8 +2177,23 @@ body.preview-immersive .dial-return {
 
 /* ---------- Android 15 edge-to-edge / 手势条安全区 ----------
    targetSdk 35 下 WebView 可能铺到系统栏下方；env() 为 0 时保持原布局，
-   有值时才加内距。沉浸态的高度 0 规则特异性更高，不受这些覆盖影响 */
-.topbar { padding-top: max(10px, env(safe-area-inset-top)); }
+   有值时才加内距。宽屏与窄屏分别对齐各自基准顶距（R5-50） */
+.sidebar {
+  padding-top: max(18px, env(safe-area-inset-top));
+  padding-bottom: max(14px, env(safe-area-inset-bottom));
+  padding-left: max(14px, env(safe-area-inset-left));
+}
+.topbar {
+  padding-top: max(14px, env(safe-area-inset-top));
+  padding-right: max(22px, env(safe-area-inset-right));
+}
+@media (max-width: 899.98px) {
+  .topbar {
+    padding-top: max(10px, env(safe-area-inset-top));
+    padding-right: max(14px, env(safe-area-inset-right));
+    padding-left: max(14px, env(safe-area-inset-left));
+  }
+}
 .preview-head {
   height: calc(54px + env(safe-area-inset-top));
   padding-top: env(safe-area-inset-top);

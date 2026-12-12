@@ -1,5 +1,6 @@
 package com.molly.solacemobile;
 
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.UriPermission;
@@ -11,6 +12,7 @@ import android.provider.OpenableColumns;
 
 import androidx.activity.result.ActivityResult;
 
+import com.getcapacitor.Bridge;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -23,9 +25,14 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.security.MessageDigest;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Solace 的少量原生能力（官方插件没有覆盖的部分）：
@@ -35,12 +42,45 @@ import java.util.concurrent.Executors;
  * - 原生流式复制 + SHA-256（内容不过 JS 桥的导入管线）
  *
  * 文件 IO 走单线程执行器：插件方法默认在主线程执行，枚举/读取大文件
- * 必须让出（call.resolve 线程安全，从工作线程回包没有问题）。
+ * 必须让出；回包统一经 Bridge.execute 派发到 Capacitor 桥线程，避免并发
+ * 访问 Bridge.savedCalls。
  */
 @CapacitorPlugin(name = "SolaceNative")
 public class SolaceNativePlugin extends Plugin {
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    // 互斥保护（R5-26）：Capacitor 单插件仅存一个 lastPluginCallId，并发双击
+    // pickFolder/pickPdfs 会覆盖并泄漏前一个 PluginCall
+    private final AtomicBoolean pickerInFlight = new AtomicBoolean(false);
+
+    @Override
+    protected void handleOnDestroy() {
+        pickerInFlight.set(false);
+        io.shutdownNow();
+        super.handleOnDestroy();
+    }
+
+    private void resolveOnBridge(PluginCall call, JSObject res) {
+        if (call == null) return;
+        Bridge b = getBridge();
+        if (b != null) b.execute(() -> call.resolve(res));
+        else call.resolve(res);
+    }
+
+    private void rejectOnBridge(PluginCall call, String msg) {
+        if (call == null) return;
+        Bridge b = getBridge();
+        if (b != null) b.execute(() -> call.reject(msg));
+        else call.reject(msg);
+    }
+
+    private void runIo(PluginCall call, Runnable task) {
+        try {
+            io.execute(task);
+        } catch (RejectedExecutionException e) {
+            rejectOnBridge(call, "插件已销毁，无法执行任务");
+        }
+    }
 
     /* ---- 应用启动（对应桌面端 spawn 外部工具） ---- */
 
@@ -49,19 +89,18 @@ public class SolaceNativePlugin extends Plugin {
         String keyword = call.getString("keyword", "");
         // 全量枚举 + 逐个 loadLabel 都是重活（Olib 检测还会按多关键字连查），
         // 必须让出主线程，否则设置面板「检测…」期间界面冻结
-        io.execute(() -> {
-            // 兜底 catch（全量审查 P3）：意外 RuntimeException 时 promise 落定
-            // 空表（与「无匹配」同形），不悬挂调用方——native.mjs 旧版曾吞
-            // error 字段，宁可空表也不给 UI 留悬挂 promise
+        runIo(call, () -> {
             try {
-                String kw = keyword == null ? "" : keyword.toLowerCase();
+                String kw = keyword == null ? "" : keyword.toLowerCase(Locale.ROOT);
                 Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
                 List<ResolveInfo> apps = getContext().getPackageManager().queryIntentActivities(main, 0);
                 JSArray out = new JSArray();
                 for (ResolveInfo app : apps) {
                     String pkg = app.activityInfo.packageName;
                     String label = String.valueOf(app.loadLabel(getContext().getPackageManager()));
-                    if (!kw.isEmpty() && !pkg.toLowerCase().contains(kw) && !label.toLowerCase().contains(kw)) continue;
+                    if (!kw.isEmpty()
+                            && !pkg.toLowerCase(Locale.ROOT).contains(kw)
+                            && !label.toLowerCase(Locale.ROOT).contains(kw)) continue;
                     JSObject o = new JSObject();
                     o.put("package", pkg);
                     o.put("label", label);
@@ -69,11 +108,11 @@ public class SolaceNativePlugin extends Plugin {
                 }
                 JSObject res = new JSObject();
                 res.put("apps", out);
-                call.resolve(res);
+                resolveOnBridge(call, res);
             } catch (Exception e) {
                 JSObject res = new JSObject();
                 try { res.put("apps", new JSArray()); res.put("error", String.valueOf(e)); } catch (Exception ignored) {}
-                call.resolve(res);
+                resolveOnBridge(call, res);
             }
         });
     }
@@ -82,13 +121,13 @@ public class SolaceNativePlugin extends Plugin {
     public void launchApp(PluginCall call) {
         String pkg = call.getString("package", "");
         // 包解析同样是 PackageManager 查询，放到 io 线程与 findApps 保持一致
-        io.execute(() -> {
+        runIo(call, () -> {
             JSObject res = new JSObject();
             try {
                 Intent intent = pkg == null ? null : getContext().getPackageManager().getLaunchIntentForPackage(pkg);
                 if (intent == null) {
                     res.put("ok", false);
-                    call.resolve(res);
+                    resolveOnBridge(call, res);
                     return;
                 }
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -98,7 +137,7 @@ public class SolaceNativePlugin extends Plugin {
                 res.put("ok", false);
                 res.put("error", String.valueOf(e.getMessage()));
             }
-            call.resolve(res);
+            resolveOnBridge(call, res);
         });
     }
 
@@ -106,14 +145,25 @@ public class SolaceNativePlugin extends Plugin {
 
     @PluginMethod
     public void pickFolder(PluginCall call) {
+        if (!pickerInFlight.compareAndSet(false, true)) {
+            call.reject("已有文件选择器正在打开");
+            return;
+        }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        startActivityForResult(call, intent, "pickFolderResult");
+        try {
+            startActivityForResult(call, intent, "pickFolderResult");
+        } catch (ActivityNotFoundException | SecurityException e) {
+            pickerInFlight.set(false);
+            call.reject("系统未提供文件夹选择器：" + e.getMessage());
+        }
     }
 
     @ActivityCallback
     private void pickFolderResult(PluginCall call, ActivityResult result) {
-        if (result.getResultCode() != android.app.Activity.RESULT_OK || result.getData() == null) {
+        pickerInFlight.set(false);
+        if (call == null) return;
+        if (result == null || result.getResultCode() != android.app.Activity.RESULT_OK || result.getData() == null) {
             JSObject canceled = new JSObject();
             canceled.put("canceled", true);
             call.resolve(canceled);
@@ -129,48 +179,68 @@ public class SolaceNativePlugin extends Plugin {
             return;
         }
         // 持久化授权与目录名查询都是磁盘 IO，统一挪到 io 线程
-        io.execute(() -> {
-            JSObject res = new JSObject();
-            // take 是否成功决定后续策略（全量审查 P3）：失败时**不释放**旧授权
-            // ——否则「新授权没拿到、旧授权又被放」，下次会话补扫必失败且用户
-            // 无从恢复；此时旧授权保留、本次会话仍可用新 URI 读
-            boolean persisted = false;
+        runIo(call, () -> {
             try {
-                getContext().getContentResolver().takePersistableUriPermission(uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                persisted = true;
-            } catch (Exception e) {
-                // 部分 ROM 不支持持久化（SecurityException）之外，个别 ROM 还会
-                // 抛其他运行时异常——io 线程 lambda 内未捕获会杀死进程（第三轮
-                // 真机 P1 同型，第四轮审查补齐：与 copyAndHash 同的全量兜底纪律）。
-                // 都按「未持久化」处理：本次会话仍可读新 URI，下次需重选
-            }
-            // 系统持久化授权有上限（旧 Android 128 个）：反复换监视目录会积累
-            // 旧授权，逼近上限后新授权静默失败——仅在本次持久化**成功**后
-            // 释放其余（含上次失败残留的旧授权，腾出配额）
-            if (persisted) {
-                for (UriPermission p : getContext().getContentResolver().getPersistedUriPermissions()) {
-                    if (p.getUri().equals(uri)) continue;
+                JSObject res = new JSObject();
+                // take 是否成功决定后续策略（全量审查 P3）：失败时**不释放**旧授权
+                // ——否则「新授权没拿到、旧授权又被放」，下次会话补扫必失败且用户
+                // 无从恢复；此时旧授权保留、本次会话仍可用新 URI 读
+                boolean persisted = false;
+                try {
+                    getContext().getContentResolver().takePersistableUriPermission(uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    persisted = true;
+                } catch (Exception e) {
+                    // 部分 ROM 不支持持久化（SecurityException）或其他运行时异常：
+                    // 按「未持久化」处理，本次会话仍可读新 URI，下次需重选
+                }
+                // 系统持久化授权有上限（旧 Android 128 个）：反复换监视目录会积累
+                // 旧授权，逼近上限后新授权静默失败——仅在本次持久化**成功**后
+                // 释放其余（含上次失败残留的旧授权，腾出配额）
+                if (persisted) {
                     try {
-                        getContext().getContentResolver().releasePersistableUriPermission(p.getUri(),
-                                Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        for (UriPermission p : getContext().getContentResolver().getPersistedUriPermissions()) {
+                            if (p.getUri().equals(uri)) continue;
+                            try {
+                                getContext().getContentResolver().releasePersistableUriPermission(p.getUri(),
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            } catch (Exception ignored) {
+                            }
+                        }
                     } catch (Exception ignored) {
                     }
                 }
+                res.put("canceled", false);
+                res.put("persisted", persisted);
+                res.put("uri", uri.toString());
+                res.put("name", queryDisplayName(uri));
+                resolveOnBridge(call, res);
+            } catch (Exception e) {
+                rejectOnBridge(call, "处理所选文件夹失败：" + e.getMessage());
             }
-            res.put("canceled", false);
-            res.put("persisted", persisted);
-            res.put("uri", uri.toString());
-            res.put("name", queryDisplayName(uri));
-            call.resolve(res);
         });
     }
 
-    private String queryDisplayName(Uri uri) {
-        try (Cursor c = getContext().getContentResolver().query(uri, null, null, null, null)) {
+    private String queryDisplayName(Uri treeUri) {
+        // 标准 SAF 需先将 tree URI 转为根 document URI 再查 DISPLAY_NAME（R5-30）
+        Uri target = treeUri;
+        try {
+            String treeId = DocumentsContract.getTreeDocumentId(treeUri);
+            if (treeId != null) {
+                target = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeId);
+            }
+        } catch (Exception ignored) {
+        }
+        try (Cursor c = getContext().getContentResolver().query(
+                target,
+                new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                null, null, null)) {
             if (c != null && c.moveToFirst()) {
                 int idx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
-                if (idx >= 0) return c.getString(idx);
+                if (idx >= 0) {
+                    String name = c.getString(idx);
+                    if (name != null && !name.trim().isEmpty()) return name;
+                }
             }
         } catch (Exception ignored) {
         }
@@ -182,7 +252,7 @@ public class SolaceNativePlugin extends Plugin {
     @PluginMethod
     public void listPdfs(PluginCall call) {
         String uri = call.getString("uri", "");
-        io.execute(() -> call.resolve(listPdfsImpl(uri)));
+        runIo(call, () -> resolveOnBridge(call, listPdfsImpl(uri)));
     }
 
     private JSObject listPdfsImpl(String uriStr) {
@@ -190,7 +260,7 @@ public class SolaceNativePlugin extends Plugin {
         JSArray files = new JSArray();
         try {
             Uri tree = Uri.parse(uriStr);
-            walkTree(tree, DocumentsContract.getTreeDocumentId(tree), files, 0);
+            walkTree(tree, DocumentsContract.getTreeDocumentId(tree), files, 0, new HashSet<>());
             res.put("files", files);
         } catch (Exception e) {
             res.put("error", "无法读取该文件夹：" + e.getMessage());
@@ -199,12 +269,11 @@ public class SolaceNativePlugin extends Plugin {
     }
 
     // 递归深度上限：下载目录通常是浅的，防环形引用/异常深目录拖死扫描。
-    // 12 层覆盖「下载器/作者/系列」这类常见嵌套；超过仍静默跳过（有上限
-    // 才能防环，Provider 不保证成树）
+    // 12 层覆盖「下载器/作者/系列」这类常见嵌套；配合 visitedDocIds 防符号环
     private static final int MAX_DEPTH = 12;
 
-    private void walkTree(Uri tree, String docId, JSArray out, int depth) throws Exception {
-        if (depth > MAX_DEPTH) return;
+    private void walkTree(Uri tree, String docId, JSArray out, int depth, Set<String> visited) throws Exception {
+        if (depth > MAX_DEPTH || docId == null || !visited.add(docId)) return;
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
         try (Cursor c = getContext().getContentResolver().query(childrenUri, new String[]{
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -213,22 +282,38 @@ public class SolaceNativePlugin extends Plugin {
                 DocumentsContract.Document.COLUMN_SIZE,
                 DocumentsContract.Document.COLUMN_LAST_MODIFIED
         }, null, null, null)) {
-            if (c == null) return;
+            if (c == null) {
+                // 根目录查询返回 null 时抛错而非静默回空列表（R5-06），
+                // 避免 olib-watch 误以为文件夹已清空而擦除全部监视状态
+                if (depth == 0) throw new IllegalStateException("系统未返回目录内容（权限可能已失效）");
+                return;
+            }
+            // 按列名查索引（R5-06）：第三方 DocumentsProvider 可能忽略 projection 返回默认列序
+            int idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+            int nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+            int mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+            int sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
+            int mtimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
+            if (idIdx < 0) {
+                if (depth == 0) throw new IllegalStateException("目录提供方缺少文档标识列");
+                return;
+            }
             while (c.moveToNext()) {
-                String id = c.getString(0);
-                String name = c.getString(1);
-                String mime = c.getString(2);
+                String id = c.getString(idIdx);
+                if (id == null) continue;
+                String name = nameIdx >= 0 ? c.getString(nameIdx) : null;
+                String mime = mimeIdx >= 0 ? c.getString(mimeIdx) : null;
                 // Provider 不提供元数据时 getLong(null) 得 0，会让「两次枚举相同」
                 // 被误判为稳定；用 -1 显式表示未知，交给 JS 跳过/提示
-                long size = c.isNull(3) ? -1 : c.getLong(3);
-                long mtime = c.isNull(4) ? -1 : c.getLong(4);
+                long size = (sizeIdx >= 0 && !c.isNull(sizeIdx)) ? c.getLong(sizeIdx) : -1;
+                long mtime = (mtimeIdx >= 0 && !c.isNull(mtimeIdx)) ? c.getLong(mtimeIdx) : -1;
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                     try {
-                        walkTree(tree, id, out, depth + 1);
+                        walkTree(tree, id, out, depth + 1, visited);
                     } catch (Exception ignored) {
                         // 单个子目录读取失败（Provider 抖动/权限受限）不中断整轮枚举
                     }
-                } else if (name != null && name.toLowerCase().endsWith(".pdf")) {
+                } else if (name != null && name.toLowerCase(Locale.ROOT).endsWith(".pdf")) {
                     JSObject o = new JSObject();
                     o.put("name", name);
                     o.put("uri", DocumentsContract.buildDocumentUriUsingTree(tree, id).toString());
@@ -247,21 +332,31 @@ public class SolaceNativePlugin extends Plugin {
 
     @PluginMethod
     public void pickPdfs(PluginCall call) {
+        if (!pickerInFlight.compareAndSet(false, true)) {
+            call.reject("已有文件选择器正在打开");
+            return;
+        }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        // 只留 application/pdf 会让 MIME 标注不规范的 provider（下载器/部分
-// 文件管理器常把 PDF 报成 application/octet-stream）的书籍在选择器里
-// 不可见；EXTRA_MIME_TYPES 两种都放行。导入侧有 .pdf 文件名防线，
-// octet-stream 里的非 PDF 会被明确拒绝，不会入库
-        intent.setType("application/pdf");
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        // 与 EXTRA_MIME_TYPES 配合使用 */*（R5-29）：只设 application/pdf 会导致部分 OEM
+        // 选择器隐藏标成 application/octet-stream 的 PDF；导入侧保留 .pdf 扩展名校验
+        intent.setType("*/*");
         intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/pdf", "application/octet-stream"});
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-        startActivityForResult(call, intent, "pickPdfsResult");
+        try {
+            startActivityForResult(call, intent, "pickPdfsResult");
+        } catch (ActivityNotFoundException | SecurityException e) {
+            pickerInFlight.set(false);
+            call.reject("系统未提供文件选择器：" + e.getMessage());
+        }
     }
 
     @ActivityCallback
     private void pickPdfsResult(PluginCall call, ActivityResult result) {
-        if (result.getResultCode() != android.app.Activity.RESULT_OK || result.getData() == null) {
+        pickerInFlight.set(false);
+        if (call == null) return;
+        if (result == null || result.getResultCode() != android.app.Activity.RESULT_OK || result.getData() == null) {
             JSObject canceled = new JSObject();
             canceled.put("canceled", true);
             call.resolve(canceled);
@@ -271,17 +366,25 @@ public class SolaceNativePlugin extends Plugin {
         Uri single = result.getData().getData();
         // 文档名/大小要走 ContentResolver 查询（磁盘 IO），挪到 io 线程，
         // 不占插件默认的主线程
-        io.execute(() -> {
-            JSObject res = new JSObject();
-            JSArray files = new JSArray();
-            if (clip != null) {
-                for (int i = 0; i < clip.getItemCount(); i++) files.put(docEntry(clip.getItemAt(i).getUri()));
-            } else if (single != null) {
-                files.put(docEntry(single));
+        runIo(call, () -> {
+            try {
+                JSObject res = new JSObject();
+                JSArray files = new JSArray();
+                if (clip != null) {
+                    for (int i = 0; i < clip.getItemCount(); i++) {
+                        ClipData.Item item = clip.getItemAt(i);
+                        Uri itemUri = item != null ? item.getUri() : null;
+                        if (itemUri != null) files.put(docEntry(itemUri));
+                    }
+                } else if (single != null) {
+                    files.put(docEntry(single));
+                }
+                res.put("canceled", false);
+                res.put("files", files);
+                resolveOnBridge(call, res);
+            } catch (Exception e) {
+                rejectOnBridge(call, "读取所选文件信息失败：" + e.getMessage());
             }
-            res.put("canceled", false);
-            res.put("files", files);
-            call.resolve(res);
         });
     }
 
@@ -300,18 +403,33 @@ public class SolaceNativePlugin extends Plugin {
             }
         } catch (Exception ignored) {
         }
-        o.put("name", name != null ? name : "document.pdf");
+        if (name == null || name.trim().isEmpty()) {
+            // 缺 DISPLAY_NAME 时仅尝试从 URI 尾段提取真实文件名，不伪造 .pdf（R5-29），
+            // 防止未知 octet-stream 非 PDF 绕过扩展名防线
+            String seg = uri.getLastPathSegment();
+            if (seg != null) {
+                int slash = seg.lastIndexOf('/');
+                if (slash >= 0) seg = seg.substring(slash + 1);
+                int colon = seg.lastIndexOf(':');
+                if (colon >= 0) seg = seg.substring(colon + 1);
+                if (!seg.trim().isEmpty()) name = seg.trim();
+            }
+        }
+        o.put("name", name != null ? name : "");
         o.put("size", size);
         return o;
     }
 
     // 资料库根（与 fs-adapter 的 Directory.External + SolaceLibrary 同一位置）。
-    // relPath 来自 JS 桥，必须限制在库内：规范路径不含库根前缀即拒绝，
-    // 防 ../ 逃逸读写库外任意应用可及路径。非法即抛 IllegalStateException
-    // （RuntimeException），由调用点既有的 catch(Exception) 转成 error 响应
+    // relPath 来自 JS 桥，必须严格落在库目录内（禁止空路径指向根本身、禁止 ../ 逃逸）。
     private File libraryFile(String relPath) {
-        File base = new File(getContext().getExternalFilesDir(null), "SolaceLibrary");
-        File f = new File(base, relPath == null ? "" : relPath);
+        File ext = getContext().getExternalFilesDir(null);
+        if (ext == null) throw new IllegalStateException("应用外部存储目录不可用");
+        if (relPath == null || relPath.trim().isEmpty()) {
+            throw new IllegalStateException("路径不能为空");
+        }
+        File base = new File(ext, "SolaceLibrary");
+        File f = new File(base, relPath);
         String baseCanonical, canonical;
         try {
             baseCanonical = base.getCanonicalPath();
@@ -319,7 +437,7 @@ public class SolaceNativePlugin extends Plugin {
         } catch (java.io.IOException e) {
             throw new IllegalStateException("路径规范化失败: " + relPath, e);
         }
-        if (!canonical.equals(baseCanonical) && !canonical.startsWith(baseCanonical + File.separator)) {
+        if (!canonical.startsWith(baseCanonical + File.separator)) {
             throw new IllegalStateException("路径越出资料库: " + relPath);
         }
         return f;
@@ -327,28 +445,35 @@ public class SolaceNativePlugin extends Plugin {
 
     // 复制的同时计算 SHA-256：一次读取完成两件事，且哈希与副本内容严格
     // 同源——彻底消除「先哈希后复制」之间文件仍在被写入的竞态
-    // （hash 与 copy 分两步时，库内登记的哈希可能与副本实际内容不符）
     @PluginMethod
     public void copyAndHash(PluginCall call) {
         String uri = call.getString("uri", "");
         String destPath = call.getString("destPath", "");
-        io.execute(() -> {
+        runIo(call, () -> {
             JSObject res = new JSObject();
-            // libraryFile 的越界拒绝必须落在 try 内：lambda 里未捕获的
-            // RuntimeException 会杀死 io 线程与整个进程（真机实测崩溃点）
             File dest = null;
+            boolean openedOut = false;
             try {
+                Uri srcUri = Uri.parse(uri == null ? "" : uri);
+                if (srcUri == null || !"content".equalsIgnoreCase(srcUri.getScheme())) {
+                    throw new IllegalStateException("仅支持 content:// 来源");
+                }
                 dest = libraryFile(destPath);
-                try (InputStream in = getContext().getContentResolver().openInputStream(Uri.parse(uri))) {
+                try (InputStream in = getContext().getContentResolver().openInputStream(srcUri)) {
                     if (in == null) throw new IllegalStateException("无法打开文件");
                     MessageDigest md = MessageDigest.getInstance("SHA-256");
-                    //noinspection ResultOfMethodCallIgnored
-                    dest.getParentFile().mkdirs();
+                    File parent = dest.getParentFile();
+                    if (parent != null) {
+                        //noinspection ResultOfMethodCallIgnored
+                        parent.mkdirs();
+                    }
                     long total = 0;
                     try (FileOutputStream out = new FileOutputStream(dest)) {
+                        openedOut = true;
                         byte[] buf = new byte[262144];
                         int n;
-                        while ((n = in.read(buf)) > 0) {
+                        while ((n = in.read(buf)) != -1) {
+                            if (n == 0) continue;
                             out.write(buf, 0, n);
                             md.update(buf, 0, n);
                             total += n;
@@ -358,13 +483,14 @@ public class SolaceNativePlugin extends Plugin {
                     res.put("hash", toHex(md.digest()));
                 }
             } catch (Exception e) {
-                if (dest != null) {
+                // 仅在已打开输出流后才清理半截文件（R5-28），避免写前故障误删已有文件
+                if (openedOut && dest != null) {
                     //noinspection ResultOfMethodCallIgnored
                     dest.delete();
                 }
                 res.put("error", "复制失败：" + e.getMessage());
             }
-            call.resolve(res);
+            resolveOnBridge(call, res);
         });
     }
 
@@ -373,7 +499,7 @@ public class SolaceNativePlugin extends Plugin {
     @PluginMethod
     public void hashLibraryPath(PluginCall call) {
         String path = call.getString("path", "");
-        io.execute(() -> {
+        runIo(call, () -> {
             JSObject res = new JSObject();
             try {
                 File src = libraryFile(path);
@@ -381,19 +507,21 @@ public class SolaceNativePlugin extends Plugin {
                     MessageDigest md = MessageDigest.getInstance("SHA-256");
                     byte[] buf = new byte[262144];
                     int n;
-                    while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+                    while ((n = in.read(buf)) != -1) {
+                        if (n > 0) md.update(buf, 0, n);
+                    }
                     res.put("hash", toHex(md.digest()));
                 }
             } catch (Exception e) {
                 res.put("error", String.valueOf(e.getMessage()));
             }
-            call.resolve(res);
+            resolveOnBridge(call, res);
         });
     }
 
     private static String toHex(byte[] bytes) {
         StringBuilder sb = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) sb.append(String.format("%02x", b));
+        for (byte b : bytes) sb.append(String.format(Locale.ROOT, "%02x", b));
         return sb.toString();
     }
 }

@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 修复与加固（第五轮全量代码审查，批次 A–D，详见 `docs/REVIEW-FIXES.md`）
+- **交互、表冠与弹窗稳定性**：修复换书时旧 `dialDocId` 清空次书章节与回跳锚点残留；修复退场中弹窗吞掉保存 Toast 及 120ms 内双击关闭/重开弹窗竞态；为 `immersive.js`/`mobile.js` 补齐 `window` 级指针回收防止手写笔离屏锁死翻页/沉浸；修复表冠与章节提醒胶囊坐标重叠、表冠多指与外点穿透 `click`、`dial-sound` 连点试听叠音与 `closed` 上下文恢复
+- **手写标注与摘录双核心**：修复段末 `hasEOL` 整句选词手柄消失；修复双指+笔/落定态落笔导致 `penDown` 泄漏冻住工具栏；关预览主动归零 `staticCv`/`hlOff` 离屏画布释放显存；补齐摘录 `lostpointercapture` 与翻页复位 `window.linkDragging`、`commitAppend`/`saveEditor`/`openViewer`/`openEditor` 异步会话竞态、空白页保留跨页选集、右手柄行锚与窄屏标注工具栏断点
+- **视觉回归与兼容性修复**：修复 `.doc-info-chip` 覆盖标签/统计胶囊、`.doc-card` 阴影误挂书架 `.pile-card`、飞跃档徽标深色主题对比度不足、`.preview-head` 层级压低工具菜单、`.preview-zoom` 按钮恢复 ≥44px 触控区；补齐 15 处 `color-mix()` 静态回退、`prefers-reduced-motion` 覆盖与宽屏侧栏安全区
+- **数据桥、Android 原生与构建脚本**：损坏/非字符串全文索引分片主动清坏分片自愈；`appStateChange` 等 `ready` 后补扫；`committedDocsById` 隔离未提交窗口；`importVia` 流式复制移出 `mutationQ` 防队头阻塞；Android 返回键预览内优先收起目录/笔记面板；`SolaceNativePlugin` 加固 SAF 异常捕获、空指针、按列名查游标、环保护、选择器互斥、`handleOnDestroy` 回收与 `Bridge.execute` 线程安全回包；启用 Capacitor 7 `adjustMarginsForEdgeToEdge: "auto"` 适配 Android 15；`sync-www` 补齐 `dialSound` 幂等补丁、`push-library --wipe` 改为 `&&` 短路、`build-apk` 解除 `E:` 盘硬编码
+
 ### 变更（UI 配色体系与按钮/组件整体视觉精修）
 - **三套主题精炼与阴影去脏**（`mobile.css`，设计书 `docs/UI-THEME-SYSTEM-DESIGN.md`）：
   微调玄墨（`#0a0f18` 夜墨底 + 瓷青雾蓝 `#8ca5d4`）、素笺（`#f3efe6` 清透宣纸 + 暖褐轻漫射影替代纯黑阴影 + 松石绿完成色 `#2f7a53`）、灯下（`#18120d` 乌木暖褐 + 旧黄铜 `#e0a54e` 降彩度），全站卡片/弹窗/浮层接入 `--shadow-sm/md/lg` 与 1px 顶部微高光 `--rim-top`

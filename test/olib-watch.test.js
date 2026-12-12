@@ -125,3 +125,26 @@ test('元数据缺失（size/mtime≤0）不自动入库，同一文件只提示
   await watch.scan({ force: true })
   assert.equal(errors.length, 1, '同一文件不重复提示')
 })
+
+test('R5-25：扫描瞬时失败不消耗 30s 节流窗，下一次非 force 扫描可立即重试', async () => {
+  let fail = true
+  let listCalls = 0
+  const errors = []
+  const watch = createWatch({
+    fs: createMemFs(),
+    getSettings: () => ({ watchTreeUri: 'content://tree', watchEnabled: true }),
+    listFiles: async () => {
+      listCalls++
+      if (fail) { fail = false; throw new Error('SAF transient') }
+      return []
+    },
+    lib: { importVia: async () => {} }
+  })
+  watch.init({ onError: m => errors.push(m) })
+  await watch.scan()
+  assert.equal(listCalls, 1)
+  assert.equal(errors.length, 1)
+  // 紧接着非 force 调用不应被 30s 节流挡住
+  await watch.scan()
+  assert.equal(listCalls, 2, '失败扫描不得刷新 lastScanAt 烧掉节流窗')
+})

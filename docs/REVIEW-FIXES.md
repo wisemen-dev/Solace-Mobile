@@ -112,3 +112,14 @@
 - `npm run apk`：桥重建（www/js/mobile 先清再拷）、cap sync、gradle debug 构建通过。
 - 同步一致性：www 副本 vs mobile-web 源逐字节 diff 一致。
 - 真机全项见上节（2026-11-02）。
+
+## 第五轮（全量代码审查，2026-12-12）
+
+按 6 个模块（M1 数据桥 / M2 Android 原生 / M3 墨迹与摘录 / M4 表冠与交互 / M5 样式与构建 / M6 测试与文档）× 7 个维度并行深度审查，交叉去重后共定位 **0 P0 / 20 P1 / 29 P2 / 18 P3**，拆为批次 A–D 逐批修复并补齐回归测试与哨兵。
+
+| 批次 | 覆盖编号 | 核心修复摘要 | 验证 |
+|---|---|---|---|
+| **批次 A** | `R5-11 ~ R5-18`、`R5-46 ~ R5-50` | 表冠换书 `lastDocId` 复位防清次书章节；toast 桥接跳过退场中 dialog；`dialog-motion` `WeakMap` 冲刷防双击/重开竞态；`immersive`/`mobile` `window` 级指针清理防手写笔离屏锁死；修 `.doc-info-chip`/`.pile-card`/飞跃档 AA 对比度/`.preview-head` z8/44px 缩放胶囊/`color-mix` 静态回退/`reduced-motion`/宽屏安全区 | `mobile-regressions` 新增回归与 CSS 哨兵 |
+| **批次 B** | `R5-08 ~ R5-10`、`R5-31 ~ R5-45` + M3 P3 | 摘录段末 `hasEOL` 剥除空白恢复手柄；`ink` `settling`/双指前 `setPointerCapture` 防工具栏永隐、关预览释放 `staticCv`/`hlOff` 显存、`flushSave` `docId` 快照、窄屏工具栏断点；`link` `lostpointercapture`/翻页清 `linkDragging`/`commitAppend`/`saveEditor`/`openViewer`/`openEditor`/空白页保选集/右手柄 `b-1`；章节提醒守卫抑制在途旧页、回跳派发 `solace-dial-close`、胶囊互斥让位、表冠多指/吞配对 `click`、`dial-sound` 试听防叠音与 `closed` 重建 | `mobile-regressions` / `link-text` / `ink-zoom` / `dial-sound` |
+| **批次 C** | `R5-01 ~ R5-07`、`R5-19 ~ R5-30`、`R5-51` + M1/M2/M5 P3 | 坏 JSON/非字符串索引分片主动删坏片自愈；`appStateChange` 等 `ready`、`loadRoot` 校验后写 `data`；`committedDocsById` 隔离回滚窗；`importVia` 出队复制；返回键按预览内层级收起 `#tocPanel`/`#notesPanel`；`olib-watch` 失败不烧节流窗；Android SAF 异常/空指针/`getColumnIndex`/环保护/`pickerInFlight`/`handleOnDestroy`/`Bridge.execute`/严格路径包含/Android 15 `adjustMarginsForEdgeToEdge: auto`；`sync-www` `dialSound` 幂等补丁与原子写共享层、`push-library --wipe` `&&` 短路、`build-apk` 条件 `GRADLE_USER_HOME` | `library-core` / `olib-watch` / `fs-adapter` / `push-library` + Gradle Java 编译 |
+| **批次 D** | `R5-52`、`R5-53` + P3 | 补齐表冠惯性/刹停/自动收起/多指、缩放橡皮与收折圆钮淡隐、空白页保选集、`DIAL_SOUNDS` 五处跨层哨兵与 `mobile.css` 哨兵；修复 `color-palette.test.js` 死函数；同步更新 `PORTING.md` / `UI-THEME-SYSTEM-DESIGN.md` / `PAGE-DIAL-DESIGN.md` / `INK-V2-DESIGN.md` / `EXCERPT-LINK-DESIGN.md` / `README.md` / `CHANGELOG.md` | 全量 `npm test` + 真机 `PA2353` 构建推送实测 |

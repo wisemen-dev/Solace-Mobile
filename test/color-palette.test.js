@@ -26,7 +26,7 @@ function countCssChannels () {
 }
 
 test('调色板三处同值：LINK_COLOR_COUNT == LNK_COLORS == CSS --lnk-c 通道数', () => {
-  const constants = Number(read('bridge/constants.mjs').match(/export const LINK_COLOR_COUNT\s*=\s*(\d+)/)[1])
+  const constants = linkColorCount()
   const linkColors = Number(read('mobile-web/js/mobile/link.js').match(/const LNK_COLORS\s*=\s*(\d+)/)[1])
   const cssChannels = countCssChannels()
   assert.ok(Number.isInteger(constants) && constants > 0, 'LINK_COLOR_COUNT 应为正整数')
@@ -35,7 +35,6 @@ test('调色板三处同值：LINK_COLOR_COUNT == LNK_COLORS == CSS --lnk-c 通�
 })
 
 test('调色板基线值固定为 5（0..4，0=琥珀缺省）——扩色须同步改本条与三处源码', () => {
-  const constants = Number(read('bridge/constants.mjs').match(/export const LINK_COLOR_COUNT\s*=\s*(\d+)/)[1])
-  assert.equal(constants, 5)
+  assert.equal(linkColorCount(), 5)
   assert.equal(countCssChannels(), 5)
 })

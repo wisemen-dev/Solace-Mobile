@@ -48,6 +48,7 @@ export function splitSentences (text) {
     while (end < text.length && /\s/.test(text[end])) end++
     out.push({ start, end })
     start = end
+    i = end - 1
   }
   if (start < text.length) out.push({ start, end: text.length })
   return out

@@ -13,7 +13,14 @@ const { port, serialIdx } = cdpBootstrap({ argv })
 const page = await cdpPage(port)
 
 const ws = new WebSocket(page.webSocketDebuggerUrl)
-await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no })
+await new Promise((ok, no) => {
+  const timer = setTimeout(() => {
+    try { ws.close() } catch { /* 忽略 */ }
+    no(new Error('CDP WebSocket 握手超时（10s）'))
+  }, 10_000)
+  ws.onopen = () => { clearTimeout(timer); ok() }
+  ws.onerror = (err) => { clearTimeout(timer); no(err) }
+})
 
 let seq = 0
 const pending = new Map()

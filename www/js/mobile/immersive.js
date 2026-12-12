@@ -13,10 +13,6 @@ const host = document.getElementById('previewBody')
 const DELAY = 3000
 let immersive = false
 let timer = 0
-let reflowTimer = 0
-let resizeWinTimer = 0
-let followRaf = 0
-let followStop = 0
 let lastPage = 0
 let bar = null
 let litTimer = 0
@@ -38,37 +34,6 @@ function working () {
 
 function previewOpen () {
   return !!(overlay && !overlay.hidden)
-}
-
-// 过渡跟随脉冲（2026-11-22 动画柔化）：栏 300ms + 画布 300ms 过渡全程
-// 每帧派发 solace-preview-follow——2026-11-13 bug1 的一次性派发只覆盖
-// padding 过渡起点，画布 width/height 过渡期间墨迹/摘录层仍需逐帧贴
-// （ink.js / link.js 各自监听该事件，新 layout 落地即停）。
-// 时间源带兜底：Node 测试沙箱无 performance 全局。
-// reduced-motion 豁免（动效规范「JS 侧安装前检测」的口径裁决）：本循环
-// 是墨迹/摘录层的**几何对齐**而非视觉动画——CSS 跳过块让过渡归零后，
-// follow 派发达到的仍是即时终态对齐，安装前检测只省每帧一次 no-op
-// 派发，不值得引入分支
-const monoNow = () => (typeof performance !== 'undefined' && performance.now)
-  ? performance.now()
-  : Date.now()
-let followFrames = 0
-function followPulse () {
-  // 帧数上限：同步 rAF 桩（Node 测试沙箱）没有时间推进，纯时间判停会
-  // 无限递归——64 帧 @60fps ≈ 1.07s，盖住 950ms 窗口即可
-  if (monoNow() >= followStop || ++followFrames > 64) {
-    followRaf = 0
-    followFrames = 0
-    return
-  }
-  window.dispatchEvent(new CustomEvent('solace-preview-follow'))
-  followRaf = requestAnimationFrame(followPulse)
-}
-function startFollowPulse (ms) {
-  const stop = monoNow() + ms
-  if (stop > followStop) followStop = stop
-  followFrames = 0
-  if (!followRaf) followRaf = requestAnimationFrame(followPulse)
 }
 
 function setImmersive (on) {
@@ -130,18 +95,9 @@ window.addEventListener('solace-ink-layout', (e) => {
 
 window.addEventListener('solace-ink-close', () => {
   clearTimeout(timer)
+  clearTimeout(litTimer)
   setImmersive(false)
-  // 预览整层已在淡出，沉浸退出的栏动画不再可见：过渡窗口立即收掉，
-  // 免得 imm-resize 残留到下一次开书（首帧 fit 的画布尺寸走 300ms 过渡）。
-  // 排空全部在途定时/循环（审查 2026-11-22 补全）：reflowTimer 迟到派发
-  // 的 resize 有 isPreviewOpen 守卫无实际后果、followPulse 每帧派发有
-  // layer 守卫，均属残留噪声——一并停干净
-  clearTimeout(resizeWinTimer)
-  clearTimeout(reflowTimer)
-  cancelAnimationFrame(followRaf)
-  followRaf = 0
-  followStop = 0
-  body.classList.remove('imm-resize')
+  down = null
   lastPage = 0
   if (bar) bar.style.width = '0%'
 })
@@ -183,6 +139,14 @@ host?.addEventListener('pointerup', (e) => {
   if (immersive) wake() // 唤出并重新计时
   else { clearTimeout(timer); setImmersive(true) } // 手动进入：立即沉浸
 })
+// 兜底回收（R5-13）：手写笔无隐式捕获，拖离 #previewBody 抬起后在 window
+// 冒泡阶段清空 down，避免后续中区点按切沉浸永久卡死
+const clearWindowDown = (e) => {
+  if (down && e.pointerId === down.id) down = null
+}
+window.addEventListener('pointerup', clearWindowDown, { passive: true })
+window.addEventListener('pointercancel', clearWindowDown, { passive: true })
+window.addEventListener('blur', () => { down = null })
 
 // 工作状态出现/消退：body class（ink-active/link-selecting/tools-open）与
 // 面板 hidden 的变化驱动——出现即唤出，全部退出且未沉浸时恢复计时
@@ -199,7 +163,10 @@ if (typeof MutationObserver !== 'undefined') {
   }
 }
 
-// 对话框关闭（showModal 打开时进不了沉浸——到点复查拦住；关闭后恢复计时）
+// 对话框关闭与输入框失焦（showModal / #pageJump 聚焦期间不进沉浸，退出后恢复计时）
 document.addEventListener('close', () => {
-  if (!immersive) schedule()
+  if (!immersive && previewOpen() && !working()) schedule()
 }, true)
+document.addEventListener('focusout', () => {
+  if (!immersive && previewOpen() && !working()) schedule()
+})

@@ -93,12 +93,11 @@ if (process.argv.includes('--wipe')) {
     console.error(`文件数校验不符：源 ${srcFiles}、平板 ${gotLines.length}（推送中断/部分失败）——旧库未动，请重跑本命令`)
     process.exit(1)
   }
-  // 换入（第四轮审查）：旧实现 rm 旧库后再 mv——mv 失败即留下不可恢复的空
-  // 窗。改为先把旧库挪到 -old 再换入：换入失败时旧库在 -old、新库在
-  // INCOMING，均完整可手工恢复；成功才清 -old（一条 shell 串保证顺序）
-  const swap = spawnSync('adb',
-    adb(['shell', `mv ${DST} ${DST_OLD} 2>/dev/null; mv ${INCOMING} ${DST} && rm -rf ${DST_OLD}`]),
-    { stdio: 'inherit' })
+  // 换入（第四轮审查 + R5-20 加固）：先判断 DST 是否存在，存在则清旧 -old 并
+  // mv 到 -old（全部用 && 短路，防止首段 mv 失败时次段把 INCOMING 嵌套移进
+  // DST/.solace-incoming 却返回 0 并删掉 -old）；换入成功才清 -old
+  const swapCmd = `if [ -e "${DST}" ]; then rm -rf "${DST_OLD}" && mv "${DST}" "${DST_OLD}"; fi && mv "${INCOMING}" "${DST}" && rm -rf "${DST_OLD}"`
+  const swap = spawnSync('adb', adb(['shell', swapCmd]), { stdio: 'inherit' })
   if (swap.status !== 0) {
     console.error(`\n换入失败：旧库（若存在）已挪至 ${DST_OLD}、新库在 ${INCOMING}，两者均完整——排除故障后重跑本命令`)
     process.exit(swap.status || 1)

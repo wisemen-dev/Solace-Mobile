@@ -827,3 +827,131 @@ test('hasDocument/getDocument/getSettings：轻量读取且不暴露内部引用
   settings.theme = 'paper'
   assert.equal(lib.getSettings().theme, 'auto', 'getSettings 必须返回浅拷贝')
 })
+
+/* ---- 第五轮审查批次 C 回归测试（R5-01 / R5-03 / R5-21 / R5-22 / R5-23 / P3） ---- */
+
+test('R5-01 & R5-03：坏 JSON 与非字符串 pages 分片不中断搜索，且主动删坏分片完成自愈', async () => {
+  const { fs, lib } = createHarness()
+  await lib.init()
+  const badJson = await lib.importFile({ fileName: '坏JSON.pdf', bytes: new Uint8Array([1, 2, 3]) })
+  const badElem = await lib.importFile({ fileName: '非字符串.pdf', bytes: new Uint8Array([4, 5, 6]) })
+  const good = await lib.importFile({ fileName: '正常.pdf', bytes: new Uint8Array([7, 8, 9]) })
+  await lib.setTextIndex(badJson.id, { pages: ['alpha'], ver: 2 })
+  await lib.setTextIndex(badElem.id, { pages: ['alpha'], ver: 2 })
+  await lib.setTextIndex(good.id, { pages: ['needle hit'], ver: 2 })
+
+  // 破坏盘上两个分片（且清缓存通过重启实例模拟）
+  await fs.writeFileAtomicText(`textindex/${badJson.id}.json`, '{broken json')
+  await fs.writeFileAtomicText(`textindex/${badElem.id}.json`, JSON.stringify({ pages: [123, null] }))
+
+  const lib2 = createHarness({ fs }).lib
+  await lib2.init()
+  const hits = await lib2.searchTextIndex('needle')
+  assert.deepEqual(hits, { [good.id]: 1 }, '坏分片不得抛出 TypeError 中断其它书籍命中')
+
+  // 等异步自愈 mutate 落盘（借 getTextIndexStatus 排在 mutationQ 后）
+  const status = await lib2.getTextIndexStatus()
+  assert.equal(status[badJson.id], undefined, '坏 JSON 分片必须从 meta 清除以便重建')
+  assert.equal(status[badElem.id], undefined, '非字符串 pages 分片必须从 meta 清除以便重建')
+  assert.equal(await fs.exists(`textindex/${badJson.id}.json`), false, '盘上坏 JSON 分片必须被删除')
+  assert.equal(await fs.exists(`textindex/${badElem.id}.json`), false, '盘上非字符串分片必须被删除')
+  assert.ok(status[good.id], '正常分片保留')
+})
+
+test('R5-21：部分损坏的 textindex/index.json 归档后应将幸存有效条目写回磁盘', async () => {
+  const { fs, lib } = createHarness()
+  await lib.init()
+  const a = await lib.importFile({ fileName: 'A.pdf', bytes: PDF_A })
+  await lib.setTextIndex(a.id, { pages: ['hello'], ver: 2 })
+  await fs.writeFileAtomicText('textindex/index.json', JSON.stringify({
+    version: 1,
+    entries: {
+      [a.id]: { ver: 2, failed: false, at: '2026-10-01T00:00:00.000Z' },
+      'not-a-uuid': { ver: 2 },
+      '00000000-0000-4000-8000-000000000099': null
+    }
+  }))
+
+  const lib2 = createHarness({ fs }).lib
+  await lib2.init()
+  assert.equal(await fs.exists('textindex/index.json.corrupt'), true, '损坏原件应归档留证')
+  assert.equal(await fs.exists('textindex/index.json'), true, '幸存有效条目应写回 index.json')
+
+  // 再次重启且期间无任何新写入，幸存条目仍应保留
+  const lib3 = createHarness({ fs }).lib
+  await lib3.init()
+  const status = await lib3.getTextIndexStatus()
+  assert.equal(status[a.id]?.ver, 2)
+  assert.equal(Object.keys(status).length, 1)
+})
+
+test('R5-22：removeDoc 落盘失败窗口内 hasDocument/getDocument 只暴露已提交状态', async () => {
+  const { fs, lib } = createHarness()
+  await lib.init()
+  const a = await lib.importFile({ fileName: 'A.pdf', bytes: PDF_A })
+  let aliveDuringSave = null
+  const origWrite = fs.writeFileAtomicText
+  fs.writeFileAtomicText = async (p, text) => {
+    if (p === 'library.json') {
+      aliveDuringSave = lib.hasDocument(a.id)
+      throw new Error('ENOSPC')
+    }
+    return origWrite(p, text)
+  }
+  await assert.rejects(() => lib.removeDoc(a.id), /ENOSPC/)
+  assert.equal(aliveDuringSave, true, 'save 尚未提交前 hasDocument 不得提前返回 false')
+  assert.equal(lib.hasDocument(a.id), true, '失败回滚后文档仍在')
+})
+
+test('R5-23：importVia 在 mutationQ 外执行慢复制，不阻塞并发 setProgress', async () => {
+  const { fs, lib } = createHarness()
+  await lib.init()
+  const a = await lib.importFile({ fileName: 'A.pdf', bytes: PDF_A })
+
+  let releaseCopy
+  const copyStarted = new Promise(r => { releaseCopy = r })
+  let finishCopy
+  const copyGate = new Promise(r => { finishCopy = r })
+
+  const importing = lib.importVia({ fileName: 'Big.pdf' }, async (staging) => {
+    releaseCopy()
+    await copyGate
+    await fs.writeB64(staging, bytesToBase64(new Uint8Array([9, 8, 7])))
+    return { size: 3, hash: await realSha(new Uint8Array([9, 8, 7])) }
+  })
+
+  await copyStarted
+  // 复制阻塞期间，setProgress 应能立即完成而不会被 mutationQ 队头阻塞
+  const updated = await lib.setProgress(a.id, 3, 10)
+  assert.equal(updated.progress.page, 3)
+
+  finishCopy()
+  const imported = await importing
+  assert.equal(imported.fileName, 'Big.pdf')
+})
+
+test('M1 P3：getOpenStats 不原地修改 Date，setProgress/createNote 拦截 Infinity，base64 严格校验', async () => {
+  const sharedMod = (await import('../bridge/library-shared.cjs')).default
+  const d = new Date('2026-10-15T12:00:00Z')
+  const before = d.getTime()
+  sharedMod.getOpenStats({ '2026-10-15': 2 }, d)
+  assert.equal(d.getTime(), before, 'getOpenStats 不得原地修改调用方 Date')
+
+  const { fs, lib } = createHarness()
+  await lib.init()
+  const a = await lib.importFile({ fileName: 'ZeroSize.pdf', size: 0, bytes: PDF_A })
+  assert.equal(a.size, PDF_A.length, 'size === 0 时应回退 bytes.length')
+  await lib.setProgress(a.id, Infinity, 10)
+  assert.equal(lib.getDocument(a.id).progress, undefined, 'Infinity 页码不得写入')
+  await lib.updateDoc(a.id, null)
+  assert.equal(lib.getDocument(a.id).title, 'ZeroSize', 'null patch 不得抛错')
+
+  const notes = createNotes({ fs })
+  const n = await notes.create(a.id, { title: '书', page: Infinity, total: 10 })
+  const body = await notes.read(a.id, n.file)
+  assert.ok(!body.includes('Infinity'), '笔记模板不得写入 Infinity 页码')
+
+  assert.throws(() => base64ToBytes(null), /非法 base64/)
+  assert.throws(() => base64ToBytes('QQ=A'), /非法 base64/)
+  assert.throws(() => base64ToBytes('A'), /非法 base64/)
+})

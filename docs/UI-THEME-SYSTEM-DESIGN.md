@@ -74,10 +74,11 @@
 - **圆形触发器与菜单（`.tools-trigger`、`.tools-menu`、`.doc-info-ico`、`.link-view-dialog .dialog-foot button`）**：统一 `--shadow-md`、`--rim-top` 与按压缩放 `scale(0.93)`。
 
 ### 3.3 表单、卡片与开关
-- **设置页滑动开关（Toggle Switch）**：对 `.settings-row input[type='checkbox']` 采用纯 CSS `appearance: none` 实现 38×22px 胶囊轨道 + 18px 柔和圆形滑珠（开启态轨道切 `--accent`，兼容 `focus-visible` 与 `prefers-reduced-motion`），DOM 结构与 `checked` 逻辑零改动。
+- **设置页滑动开关（Toggle Switch）**：对 `.settings-row input[type='checkbox']` 采用纯 CSS `appearance: none` 实现 **42×24px** 胶囊轨道 + **18px** 柔和圆形滑珠（配 `--shadow-sm` 轻影，开启态轨道切 `--accent`，兼容 `focus-visible` 与 `prefers-reduced-motion`），DOM 结构与 `checked` 逻辑零改动。
 - **下拉框与输入框**：`.settings-select`、`.field input/select`、`.field-input`、`.search` 统一 10px 圆角（搜索框保持全圆胶囊）、柔和描边与 `0 0 0 3px var(--accent-soft)` 聚焦柔光环；下拉框配主题自适应细三角指示。
-- **卡片与面板**：`.doc-card` 增静态 `--shadow-sm`，`.dialog` / `.toc-panel` / `.topbar-more-menu` / `.batch-bar` / `.toast` 统一 `--shadow-md / lg` + `--rim-top` 顶部 1px 内高光。
+- **卡片与面板**：`.doc-card:not(.pile-card)` 增静态 `--shadow-sm`（书架 `.pile-card` 与书脊 `.spine-mode .doc-card` 显式压回 `box-shadow: none`），`.dialog` / `.toc-panel` / `.topbar-more-menu` / `.batch-bar` / `.toast` 统一 `--shadow-md / lg` + `--rim-top` 顶部 1px 内高光。
 - **侧栏与设置导航选中态**：克制的 `2.5px` 左侧指示条 + 极轻 `var(--accent-soft)` 柔底与 `--accent-on-soft` 字色。
+- **图书简介卡芯片分级**：分类芯片（`.doc-info-chip:not(.doc-info-tag):not(.doc-info-num)`）使用强调柔底，标签（`.doc-info-tag`）保持中性，统计（`.doc-info-num`）保持清晰无强调染色。
 
 ---
 
@@ -85,4 +86,4 @@
 
 - **摘录 5 色通道锁定**：`--lnk-c0..4` 保持 5 通道不变，确保 `test/color-palette.test.js` 零冲突。
 - **触控与隐藏守卫**：保留全部 44px 触控目标与 `[hidden] { display: none !important; }` 纪律。
-- **前庭安全与旧 WebView 回退**：新增过渡/按压缩放全部进入 `@media (prefers-reduced-motion: reduce)` 关断块；`color-mix()` 与 `backdrop-filter` 提供 `@supports` 静态色回退。
+- **前庭安全与旧 WebView 回退**：新增过渡/按压缩放全部进入文末 `@media (prefers-reduced-motion: reduce)` 关断块；每处行内 `color-mix()` 前均声明静态属性回退，并为无 `backdrop-filter` / `color-mix()` 的旧 WebView 提供 `@supports` 静态色回退。
