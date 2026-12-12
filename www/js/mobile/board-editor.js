@@ -1,7 +1,9 @@
 // 空白画板编辑器（F1）：全屏 <dialog>，复用 createSketchSurface，支持多页、
 // 换背景、横竖版（空白单页）、自动保存与缩略图生成。
-import { askConfirm, askText } from '../dialog.js'
+import { askChoice, askConfirm, askText } from '../dialog.js'
 import { createSketchSurface } from './sketch-surface.js'
+import { promptBoardRename } from './board-title.mjs'
+import { isPointNearRect } from './sketch-zoom.mjs'
 import {
   BG_PATTERNS, BG_PATTERN_LABELS, BG_PAPER_IDS, BG_PAPERS, BG_SPACINGS,
   normalizeBg, paperPalette, adaptPenColorForPaper
@@ -39,6 +41,8 @@ function saveToolState () {
   try { localStorage.setItem(TOOL_STATE_KEY, JSON.stringify(toolMemo)) } catch { /* 忽略 */ }
 }
 
+const TOOLBAR_RESTORE_DELAY_MS = 950
+
 let dlg = null
 let surface = null
 let board = null
@@ -49,10 +53,21 @@ let saveTimer = 0
 let pendingWrite = null
 let failToastAt = 0
 let fadeTimer = 0
+let toolbarCollapsed = false
+let toolbarFaded = false
+let activeBarRect = null
+let resizeRaf = 0
+let orientTimer = 0
+let stageResizeObs = null
 let closing = false
 let onClosedCb = null
 
 const icon = paths => `<svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`
+const TOOL_ICONS = {
+  pen: icon('<path d="M13.2 3.4l3.4 3.4L7.4 16H4v-3.4z"/><path d="M11.4 5.2l3.4 3.4"/>'),
+  hl: icon('<path d="M12.3 2.8l4.9 4.9-6 6-4.9-4.9z"/><path d="M6.3 8.8l-1.9 3.9 2.9 2.9 3.9-1.9"/><path d="M3.6 17.6h8.8"/>'),
+  eraser: icon('<rect x="5.6" y="6.9" width="8.8" height="6.2" rx="1.5" transform="rotate(-45 9.3 9.3)"/><path d="M7.1 6.9v6.2" transform="rotate(-45 9.3 9.3)"/><path d="M3.4 16.6h13.2"/>')
+}
 
 function ensureDlg () {
   if (dlg) return
@@ -63,6 +78,7 @@ function ensureDlg () {
         <button id="btnBoardBack" class="btn-ghost" title="返回画板库" aria-label="返回">←</button>
         <button id="boardEdTitle" class="board-title-btn" title="点按重命名"></button>
         <span class="board-head-spacer"></span>
+        <button id="btnBoardZoom" class="btn-ghost board-zoom-btn" title="双指缩放或拖拽，点按恢复适应屏幕">100%</button>
         <div class="board-pop-anchor">
           <button id="btnBoardBg" class="btn-ghost" title="画板背景">背景</button>
           <div id="boardBgPop" class="board-pop board-bg-pop" hidden></div>
@@ -102,7 +118,12 @@ function ensureDlg () {
         </div>
         <span class="ink-sep"></span>
         <button class="ink-btn ink-danger" id="btnBoardClear" title="清空本页" aria-label="清空本页">${icon('<path d="M4 6h12"/><path d="M8 6V4h4v2"/><path d="M6.5 6l.7 10a1 1 0 0 0 1 .9h3.6a1 1 0 0 0 1-.9L13.5 6"/>')}</button>
+        <button class="ink-btn" id="btnBoardCollapse" title="收起工具栏" aria-label="收起工具栏">${icon('<path d="M5.5 7.5L10 12l4.5-4.5"/><path d="M5.5 13.5h9"/>')}</button>
       </div>
+      <button id="btnBoardFab" class="ink-fab board-fab" hidden title="展开画板工具栏" aria-label="展开画板工具栏">
+        <span class="ink-fab-ico" id="boardFabIco">${TOOL_ICONS.pen}</span>
+        <i class="ink-fab-dot" id="boardFabDot"></i>
+      </button>
     </dialog>`
   document.body.appendChild(wrap.firstElementChild)
   dlg = document.getElementById('boardEditorDialog')
@@ -112,15 +133,17 @@ function ensureDlg () {
       toolMemo.tool = btn.dataset.tool
       saveToolState()
       closeToolPops()
+      setToolbarFaded(false, true)
       syncToolbarUI()
     })
   })
-  dlg.querySelector('#btnBoardUndo').addEventListener('click', () => { closeToolPops(); surface?.undo() })
-  dlg.querySelector('#btnBoardRedo').addEventListener('click', () => { closeToolPops(); surface?.redo() })
-  dlg.querySelector('#btnBoardColor').addEventListener('click', () => toggleToolPop('boardPalette'))
-  dlg.querySelector('#btnBoardWidth').addEventListener('click', () => toggleToolPop('boardWidths'))
+  dlg.querySelector('#btnBoardUndo').addEventListener('click', () => { closeToolPops(); setToolbarFaded(false, true); surface?.undo() })
+  dlg.querySelector('#btnBoardRedo').addEventListener('click', () => { closeToolPops(); setToolbarFaded(false, true); surface?.redo() })
+  dlg.querySelector('#btnBoardColor').addEventListener('click', () => { setToolbarFaded(false, true); toggleToolPop('boardPalette') })
+  dlg.querySelector('#btnBoardWidth').addEventListener('click', () => { setToolbarFaded(false, true); toggleToolPop('boardWidths') })
   dlg.querySelector('#btnBoardClear').addEventListener('click', async () => {
     closeToolPops()
+    setToolbarFaded(false, true)
     if (!surface || !surface.getPage().length) return
     const res = await askConfirm({
       title: '清空当前画板页？',
@@ -129,20 +152,32 @@ function ensureDlg () {
     })
     if (res) surface.clear()
   })
+  dlg.querySelector('#btnBoardCollapse').addEventListener('click', () => setToolbarCollapsed(true))
+  dlg.querySelector('#btnBoardFab').addEventListener('click', () => setToolbarCollapsed(false))
 
   dlg.querySelector('#btnBoardBack').addEventListener('click', () => requestClose())
   dlg.querySelector('#boardEdTitle').addEventListener('click', async () => {
     if (!board) return
-    const next = await askText('重命名画板', board.title)
-    if (next === null) return
-    const trimmed = next.trim()
-    if (!trimmed) { window.toast?.('名称不能为空'); return }
-    board.title = trimmed
-    dlg.querySelector('#boardEdTitle').textContent = trimmed
+    const res = await promptBoardRename({
+      currentTitle: board.title,
+      excludeId: board.id,
+      askText,
+      askChoice,
+      listBoards: () => window.solace.listBoards(),
+      toast: window.toast
+    })
+    if (!res) return
+    board.title = res.title
+    dlg.querySelector('#boardEdTitle').textContent = res.title
     markDirty()
-    flushSave()
+    await flushSave()
+    if (res.autoSuffixed) window.toast?.(`已重命名为《${res.title}》`)
   })
 
+  dlg.querySelector('#btnBoardZoom').addEventListener('click', () => {
+    closeHeaderPops()
+    surface?.resetView()
+  })
   dlg.querySelector('#btnBoardBg').addEventListener('click', (e) => {
     e.stopPropagation()
     const pop = dlg.querySelector('#boardBgPop')
@@ -270,6 +305,29 @@ function syncToolbarUI () {
   }
   dlg.querySelector('#btnBoardUndo').disabled = !(surface && surface.canUndo())
   dlg.querySelector('#btnBoardRedo').disabled = !(surface && surface.canRedo())
+  const fabIco = dlg.querySelector('#boardFabIco')
+  if (fabIco && TOOL_ICONS[toolMemo.tool]) fabIco.innerHTML = TOOL_ICONS[toolMemo.tool]
+  const fabDot = dlg.querySelector('#boardFabDot')
+  if (fabDot) {
+    fabDot.hidden = toolMemo.tool === 'eraser'
+    if (toolMemo.tool !== 'eraser') fabDot.style.background = toolMemo[toolMemo.tool].color
+  }
+  syncToolbarVisibility()
+}
+
+function syncToolbarVisibility () {
+  if (!dlg) return
+  const tb = dlg.querySelector('#boardToolbar')
+  const fab = dlg.querySelector('#btnBoardFab')
+  if (tb) tb.hidden = toolbarCollapsed
+  if (fab) fab.hidden = !toolbarCollapsed
+}
+
+function setToolbarCollapsed (on) {
+  toolbarCollapsed = !!on
+  if (toolbarCollapsed) closeToolPops()
+  setToolbarFaded(false, true)
+  syncToolbarVisibility()
 }
 
 function buildBgPop () {
@@ -337,6 +395,13 @@ function saveCurrentPageToBoard () {
   histories[pageIdx] = surface.getHistory()
 }
 
+function syncZoomUI (v) {
+  const btn = dlg?.querySelector('#btnBoardZoom')
+  if (!btn || !v) return
+  btn.textContent = `${Math.round(v.zoom * 100)}%`
+  btn.classList.toggle('on', !v.isDefault)
+}
+
 function loadPageIntoSurface (idx) {
   pageIdx = Math.max(0, Math.min(board.pages.length - 1, idx))
   surface.setPage(board.pages[pageIdx]?.strokes || [], { resetHistory: false })
@@ -349,6 +414,7 @@ function goPage (nextIdx) {
   if (!board || !surface) return
   if (nextIdx < 0 || nextIdx >= board.pages.length || nextIdx === pageIdx) return
   saveCurrentPageToBoard()
+  surface.resetView()
   loadPageIntoSurface(nextIdx)
   flushSave()
 }
@@ -359,6 +425,7 @@ function addPage () {
   saveCurrentPageToBoard()
   board.pages.splice(pageIdx + 1, 0, { strokes: [] })
   histories.splice(pageIdx + 1, 0, { undo: [], redo: [] })
+  surface.resetView()
   loadPageIntoSurface(pageIdx + 1)
   markDirty()
   flushSave()
@@ -377,6 +444,7 @@ async function deletePage () {
   board.pages.splice(pageIdx, 1)
   histories.splice(pageIdx, 1)
   const target = Math.min(pageIdx, board.pages.length - 1)
+  surface.resetView()
   loadPageIntoSurface(target)
   markDirty()
   flushSave()
@@ -399,18 +467,44 @@ function flipOrientation () {
   if (board.pages.length !== 1 || surface.getPage().length) return
   board.size = { w: board.size.h, h: board.size.w }
   surface.setSize(board.size)
+  surface.resetView()
   markDirty()
   flushSave()
 }
 
-function setToolbarFaded (on) {
-  const tb = dlg?.querySelector('#boardToolbar')
-  if (!tb) return
+function applyBarFaded (on) {
+  toolbarFaded = !!on
+  dlg?.querySelector('#boardToolbar')?.classList.toggle('ink-faded', toolbarFaded)
+  dlg?.querySelector('#btnBoardFab')?.classList.toggle('ink-faded', toolbarFaded)
+}
+
+function setToolbarFaded (on, immediate = false) {
   clearTimeout(fadeTimer)
-  if (on) {
-    tb.classList.add('ink-faded')
+  fadeTimer = 0
+  if (on || immediate) {
+    applyBarFaded(!!on)
   } else {
-    fadeTimer = setTimeout(() => tb.classList.remove('ink-faded'), 180)
+    fadeTimer = setTimeout(() => { fadeTimer = 0; applyBarFaded(false) }, TOOLBAR_RESTORE_DELAY_MS)
+  }
+}
+
+function handleDrawStateChange (active, pt) {
+  if (active) {
+    const barEl = toolbarCollapsed ? dlg?.querySelector('#btnBoardFab') : dlg?.querySelector('#boardToolbar')
+    activeBarRect = barEl?.getBoundingClientRect?.() || null
+    if (pt && activeBarRect && isPointNearRect(pt.clientX, pt.clientY, activeBarRect)) {
+      setToolbarFaded(true)
+    }
+    return
+  }
+  activeBarRect = null
+  if (toolbarFaded) setToolbarFaded(false)
+}
+
+function handleDrawMove (pt) {
+  if (!pt || !activeBarRect) return
+  if (isPointNearRect(pt.clientX, pt.clientY, activeBarRect)) {
+    setToolbarFaded(true)
   }
 }
 
@@ -445,7 +539,28 @@ async function flushSave () {
   try { await next } finally { if (pendingWrite === next) pendingWrite = null }
 }
 
-const onResize = () => surface?.resize()
+function scheduleResize () {
+  if (!surface || !dlg?.open) return
+  if (typeof requestAnimationFrame !== 'function') {
+    surface.resize()
+    return
+  }
+  if (resizeRaf) return
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0
+    if (dlg?.open) surface?.resize()
+  })
+}
+
+const onResize = () => scheduleResize()
+const onOrientChange = () => {
+  scheduleResize()
+  clearTimeout(orientTimer)
+  orientTimer = setTimeout(() => {
+    orientTimer = 0
+    scheduleResize()
+  }, 150)
+}
 const onBgFlush = () => { if (dlg?.open && board) flushSave() }
 window.addEventListener('solace-board-flush', onBgFlush)
 window.addEventListener('solace-ink-flush', onBgFlush)
@@ -456,6 +571,7 @@ async function requestClose () {
   try {
     closeHeaderPops()
     closeToolPops()
+    setToolbarFaded(false, true)
     saveCurrentPageToBoard()
     await flushSave()
     if (board && surface) {
@@ -470,6 +586,14 @@ async function requestClose () {
       } catch { /* 缩略图失败不阻断退出 */ }
     }
     window.removeEventListener('resize', onResize)
+    window.removeEventListener('orientationchange', onOrientChange)
+    window.visualViewport?.removeEventListener?.('resize', onResize)
+    if (typeof cancelAnimationFrame === 'function' && resizeRaf) cancelAnimationFrame(resizeRaf)
+    resizeRaf = 0
+    clearTimeout(orientTimer)
+    orientTimer = 0
+    stageResizeObs?.disconnect?.()
+    stageResizeObs = null
     surface?.destroy()
     surface = null
     board = null
@@ -500,6 +624,7 @@ export async function openBoardEditor (boardId, { onClosed } = {}) {
   histories = board.pages.map(() => ({ undo: [], redo: [] }))
   pageIdx = 0
   dirty = false
+  setToolbarFaded(false, true)
   onClosedCb = onClosed || null
 
   // 打开画板时自动保证默认笔色与纸张明暗适配
@@ -514,16 +639,26 @@ export async function openBoardEditor (boardId, { onClosed } = {}) {
     host,
     size: board.size,
     bg: board.bg,
+    stagePad: { top: 16, right: 16, bottom: 68, left: 16 },
     getTool: () => {
       const t = toolMemo.tool
       return t === 'eraser' ? { tool: 'eraser', r: toolMemo.eraser.r } : { tool: t, ...toolMemo[t] }
     },
     onChange: () => markDirty(),
     onHistoryChange: () => syncToolbarUI(),
-    onSwipePage: (delta) => goPage(pageIdx + delta),
-    onDrawStateChange: (on) => setToolbarFaded(on),
-    allowSwipePage: true
+    onDrawStateChange: handleDrawStateChange,
+    onDrawMove: handleDrawMove,
+    onViewChange: (v) => syncZoomUI(v),
+    allowZoom: true,
+    allowSwipePage: false
   })
   loadPageIntoSurface(0)
   window.addEventListener('resize', onResize)
+  window.addEventListener('orientationchange', onOrientChange)
+  window.visualViewport?.addEventListener?.('resize', onResize)
+  if (typeof ResizeObserver !== 'undefined') {
+    stageResizeObs?.disconnect?.()
+    stageResizeObs = new ResizeObserver(() => scheduleResize())
+    stageResizeObs.observe(host)
+  }
 }

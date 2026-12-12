@@ -8,6 +8,11 @@ import { isNotFoundError } from './file-errors.mjs'
 import { createSerialQueue } from './serial-queue.mjs'
 import { readSidecarJson } from './sidecar-json.mjs'
 import { validateStroke } from './stroke-schema.mjs'
+import {
+  normalizeBoardTitle,
+  hasBoardTitleConflict,
+  dedupeBoardTitle
+} from '../mobile-web/js/mobile/board-title.mjs'
 
 export const BOARD_PATTERNS = Object.freeze(['blank', 'lined', 'grid', 'dot', 'cornell'])
 export const BOARD_PAPERS = Object.freeze(['white', 'ivory', 'green', 'slate'])
@@ -32,8 +37,7 @@ export function createBoards ({ fs, randomUUID, now = () => new Date() }) {
   }
 
   function normalizeTitle (title) {
-    const t = String(title ?? '').trim().slice(0, 80)
-    return t || '未命名画板'
+    return normalizeBoardTitle(title)
   }
 
   function validateBg (bg) {
@@ -281,6 +285,7 @@ export function createBoards ({ fs, randomUUID, now = () => new Date() }) {
     validateBoard(board)
     return q.run(async () => {
       const idx = await loadIndex()
+      board.title = dedupeBoardTitle(board.title, idx.boards)
       await fs.mkdirp('boards')
       await fs.writeFileAtomicText(boardPath(id), JSON.stringify(board))
       upsertIndex(idx, board)
@@ -327,6 +332,7 @@ export function createBoards ({ fs, randomUUID, now = () => new Date() }) {
     validateBoard(snap)
     return q.run(async () => {
       const idx = await loadIndex()
+      snap.title = dedupeBoardTitle(snap.title, idx.boards, safeId)
       await fs.mkdirp('boards')
       await fs.writeFileAtomicText(boardPath(safeId), JSON.stringify(snap))
       upsertIndex(idx, snap)
@@ -340,6 +346,12 @@ export function createBoards ({ fs, randomUUID, now = () => new Date() }) {
     const nextTitle = normalizeTitle(title)
     return q.run(async () => {
       const idx = await loadIndex()
+      if (hasBoardTitleConflict(nextTitle, idx.boards, safeId)) {
+        const err = new Error(`已存在同名画板「${nextTitle}」`)
+        err.code = 'BOARD_TITLE_CONFLICT'
+        err.suggestedTitle = dedupeBoardTitle(nextTitle, idx.boards, safeId)
+        throw err
+      }
       const p = boardPath(safeId)
       if (!await fs.exists(p)) throw new Error('画板不存在')
       const raw = await fs.readFileText(p)

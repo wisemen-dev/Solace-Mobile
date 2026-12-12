@@ -612,9 +612,26 @@ function initScratch () {
   const onFlush = () => flushSave()
   window.addEventListener('solace-board-flush', onFlush)
   window.addEventListener('solace-ink-flush', onFlush)
-  window.addEventListener('resize', () => {
-    if (open) applyHeightRatio(curRatio)
-  })
+  const syncViewportLayout = () => {
+    if (!open) return
+    if (surface && !surface.getPage().length) {
+      const nextSize = scratchSheetSize(window.innerWidth, window.innerHeight)
+      if (nextSize.w !== curSize.w || nextSize.h !== curSize.h) {
+        curSize = nextSize
+        surface.setSize(curSize)
+      }
+    }
+    applyHeightRatio(curRatio)
+  }
+  const handleViewportChange = () => {
+    if (!open) return
+    syncViewportLayout()
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => syncViewportLayout())
+    }
+  }
+  window.addEventListener('resize', handleViewportChange)
+  window.addEventListener('orientationchange', handleViewportChange)
 
   if (typeof MutationObserver !== 'undefined') {
     new MutationObserver(() => {

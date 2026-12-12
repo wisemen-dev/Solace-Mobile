@@ -2974,6 +2974,35 @@
     return { read, readPruned, pruneOrphans, setEntry, removeEntry, settled: () => writeQ.settled() };
   }
 
+  // mobile-web/js/mobile/board-title.mjs
+  var BOARD_TITLE_MAX = 80;
+  var DEFAULT_BOARD_TITLE = "\u672A\u547D\u540D\u753B\u677F";
+  function normalizeBoardTitle(title) {
+    const t = String(title ?? "").trim().slice(0, BOARD_TITLE_MAX);
+    return t || DEFAULT_BOARD_TITLE;
+  }
+  function hasBoardTitleConflict(title, boards2, excludeId = null) {
+    const target = normalizeBoardTitle(title).toLowerCase();
+    const list = Array.isArray(boards2) ? boards2 : [];
+    for (const b of list) {
+      if (!b || b.id === excludeId) continue;
+      if (normalizeBoardTitle(b.title).toLowerCase() === target) return true;
+    }
+    return false;
+  }
+  function dedupeBoardTitle(title, boards2, excludeId = null) {
+    const desired = normalizeBoardTitle(title);
+    if (!hasBoardTitleConflict(desired, boards2, excludeId)) return desired;
+    const stripped = desired.replace(/\s*\(\d+\)$/, "").trim();
+    const base = stripped || desired;
+    for (let n = 2; ; n++) {
+      const suffix = ` (${n})`;
+      const headMax = Math.max(1, BOARD_TITLE_MAX - suffix.length);
+      const cand = base.slice(0, headMax).trimEnd() + suffix;
+      if (!hasBoardTitleConflict(cand, boards2, excludeId)) return cand;
+    }
+  }
+
   // bridge/boards-core.mjs
   var BOARD_PATTERNS = Object.freeze(["blank", "lined", "grid", "dot", "cornell"]);
   var BOARD_PAPERS = Object.freeze(["white", "ivory", "green", "slate"]);
@@ -2993,8 +3022,7 @@
       return `boards/${checkDocId(id)}.thumb.jpg`;
     }
     function normalizeTitle(title) {
-      const t = String(title ?? "").trim().slice(0, 80);
-      return t || "\u672A\u547D\u540D\u753B\u677F";
+      return normalizeBoardTitle(title);
     }
     function validateBg(bg) {
       if (!bg || typeof bg !== "object" || Array.isArray(bg)) throw new Error("\u975E\u6CD5\u753B\u677F\u80CC\u666F");
@@ -3224,6 +3252,7 @@
       validateBoard(board);
       return q.run(async () => {
         const idx = await loadIndex();
+        board.title = dedupeBoardTitle(board.title, idx.boards);
         await fs2.mkdirp("boards");
         await fs2.writeFileAtomicText(boardPath(id), JSON.stringify(board));
         upsertIndex(idx, board);
@@ -3268,6 +3297,7 @@
       validateBoard(snap);
       return q.run(async () => {
         const idx = await loadIndex();
+        snap.title = dedupeBoardTitle(snap.title, idx.boards, safeId);
         await fs2.mkdirp("boards");
         await fs2.writeFileAtomicText(boardPath(safeId), JSON.stringify(snap));
         upsertIndex(idx, snap);
@@ -3280,6 +3310,12 @@
       const nextTitle = normalizeTitle(title);
       return q.run(async () => {
         const idx = await loadIndex();
+        if (hasBoardTitleConflict(nextTitle, idx.boards, safeId)) {
+          const err = new Error(`\u5DF2\u5B58\u5728\u540C\u540D\u753B\u677F\u300C${nextTitle}\u300D`);
+          err.code = "BOARD_TITLE_CONFLICT";
+          err.suggestedTitle = dedupeBoardTitle(nextTitle, idx.boards, safeId);
+          throw err;
+        }
         const p = boardPath(safeId);
         if (!await fs2.exists(p)) throw new Error("\u753B\u677F\u4E0D\u5B58\u5728");
         const raw = await fs2.readFileText(p);

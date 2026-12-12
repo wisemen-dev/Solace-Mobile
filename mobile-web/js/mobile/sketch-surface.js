@@ -9,6 +9,10 @@ import {
 import { splitStroke } from './ink-erase.mjs'
 import { encodeStroke, createInkRenderer } from './ink-render.mjs'
 import { drawBackground, normalizeBg } from './sketch-bg.mjs'
+import {
+  fitBoardRect, clampSketchPan, stepPinchPan,
+  rasterDimensions, isNearDefaultView, remapViewOnResize
+} from './sketch-zoom.mjs'
 
 export function createSketchSurface ({
   host,
@@ -19,7 +23,11 @@ export function createSketchSurface ({
   onHistoryChange,
   onSwipePage,
   onDrawStateChange,
+  onDrawMove,
+  onViewChange,
+  stagePad = 16,
   allowSwipePage = false,
+  allowZoom = false,
   fixedViewport = false
 }) {
   let pageSize = { w: Math.max(1, Number(size?.w) || 1000), h: Math.max(1, Number(size?.h) || 1414) }
@@ -51,6 +59,12 @@ export function createSketchSurface ({
   const { paintStroke, paintStrokes } = createInkRenderer(getStroke)
 
   let metrics = { cssW: 300, cssH: 400, W: 300, H: 400, k: 0.3, cssPerUnit: 0.3 }
+  let fit = fitBoardRect(host.clientWidth || 300, host.clientHeight || 400, pageSize.w, pageSize.h, stagePad)
+  let view = { zoom: 1, panX: fit.centerX, panY: fit.centerY }
+  let settledZoom = 1
+  let viewInitialized = false
+  let pinchNav = null
+  let suppressDrawUntilAllUp = false
   let drawing = null
   let erasing = null
   let rafPending = false
@@ -58,15 +72,72 @@ export function createSketchSurface ({
   let swipeNav = null
   const pointers = new Map()
   let destroyed = false
+  const eventTarget = allowZoom ? host : stage
+
+  function emitView () {
+    if (!allowZoom || !onViewChange) return
+    const hw = Math.max(1, host.clientWidth || 300)
+    const hh = Math.max(1, host.clientHeight || 400)
+    onViewChange({
+      zoom: view.zoom,
+      panX: view.panX,
+      panY: view.panY,
+      isDefault: isNearDefaultView({
+        zoom: view.zoom,
+        panX: view.panX,
+        panY: view.panY,
+        baseW: fit.baseW,
+        baseH: fit.baseH,
+        hostW: hw,
+        hostH: hh,
+        centerX: fit.centerX,
+        centerY: fit.centerY
+      })
+    })
+  }
+
+  function applySettledView ({ forceRedraw = false } = {}) {
+    if (destroyed) return
+    const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1))
+    const visW = Math.max(1, Math.round(fit.baseW * view.zoom))
+    const visH = Math.max(1, Math.round(fit.baseH * view.zoom))
+    stage.style.left = '0px'
+    stage.style.top = '0px'
+    stage.style.width = visW + 'px'
+    stage.style.height = visH + 'px'
+    stage.style.transform = `translate3d(${Math.round(view.panX)}px, ${Math.round(view.panY)}px, 0)`
+    settledZoom = view.zoom
+    const { W, H } = rasterDimensions(visW, visH, dpr)
+    const sizeChanged = bgCv.width !== W || bgCv.height !== H
+    metrics = {
+      cssW: visW,
+      cssH: visH,
+      W,
+      H,
+      k: W / pageSize.w,
+      cssPerUnit: visW / pageSize.w
+    }
+    if (sizeChanged || forceRedraw) {
+      for (const cv of [bgCv, staticCv, liveCv]) {
+        cv.width = W
+        cv.height = H
+      }
+      redrawBg()
+      redrawStatic()
+    }
+    emitView()
+  }
 
   function computeMetrics () {
     const hw = Math.max(1, host.clientWidth || 300)
     const hh = Math.max(1, host.clientHeight || 400)
     let cssW, cssH, left, top
     if (fixedViewport) {
-      cssW = hw
-      cssH = Math.max(1, Math.round(cssW * (pageSize.h / pageSize.w)))
-      left = 0
+      const vh = Math.max(hh, window.innerHeight || hh)
+      const s = Math.min(hw / pageSize.w, vh / pageSize.h)
+      cssW = Math.max(1, Math.round(pageSize.w * s))
+      cssH = Math.max(1, Math.round(pageSize.h * s))
+      left = Math.max(0, Math.round((hw - cssW) / 2))
       top = 0
     } else {
       const s = Math.min(hw / pageSize.w, hh / pageSize.h)
@@ -90,8 +161,35 @@ export function createSketchSurface ({
     }
   }
 
-  function resize () {
+  function resize ({ forceRedraw = false } = {}) {
     if (destroyed) return
+    if (allowZoom) {
+      if (viewInitialized && (!host.clientWidth || !host.clientHeight)) return
+      const hw = Math.max(1, host.clientWidth || 300)
+      const hh = Math.max(1, host.clientHeight || 400)
+      pinchNav = null
+      const wasDefault = !viewInitialized || isNearDefaultView({
+        zoom: view.zoom,
+        panX: view.panX,
+        panY: view.panY,
+        baseW: fit.baseW,
+        baseH: fit.baseH,
+        hostW: fit.hostW,
+        hostH: fit.hostH,
+        centerX: fit.centerX,
+        centerY: fit.centerY
+      })
+      const nextFit = fitBoardRect(hw, hh, pageSize.w, pageSize.h, stagePad)
+      if (wasDefault) {
+        view = { zoom: 1, panX: nextFit.centerX, panY: nextFit.centerY }
+      } else {
+        view = remapViewOnResize({ view, oldFit: fit, newFit: nextFit })
+      }
+      fit = nextFit
+      viewInitialized = true
+      applySettledView({ forceRedraw })
+      return
+    }
     const next = computeMetrics()
     metrics = next
     stage.style.left = next.left + 'px'
@@ -104,6 +202,17 @@ export function createSketchSurface ({
     }
     redrawBg()
     redrawStatic()
+  }
+
+  function resetView () {
+    if (!allowZoom || destroyed) return
+    pinchNav = null
+    const hw = Math.max(1, host.clientWidth || 300)
+    const hh = Math.max(1, host.clientHeight || 400)
+    fit = fitBoardRect(hw, hh, pageSize.w, pageSize.h, stagePad)
+    view = { zoom: 1, panX: fit.centerX, panY: fit.centerY }
+    viewInitialized = true
+    applySettledView()
   }
 
   function redrawBg () {
@@ -304,24 +413,56 @@ export function createSketchSurface ({
         }
         cancelInFlight()
       }
-      if (allowSwipePage && pointers.size === 2 && !swipeNav) {
+      suppressDrawUntilAllUp = true
+      if (allowZoom && pointers.size === 2 && !pinchNav) {
+        const ids = [...pointers.keys()]
+        const a = pointers.get(ids[0])
+        const b = pointers.get(ids[1])
+        const hr = host.getBoundingClientRect()
+        const p1 = { x: a.x - hr.left, y: a.y - hr.top }
+        const p2 = { x: b.x - hr.left, y: b.y - hr.top }
+        pinchNav = {
+          ids,
+          zoom0: view.zoom,
+          panX0: view.panX,
+          panY0: view.panY,
+          m0: { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 },
+          d0: Math.hypot(p1.x - p2.x, p1.y - p2.y)
+        }
+        e.preventDefault()
+        try { eventTarget.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
+      } else if (allowSwipePage && !allowZoom && pointers.size === 2 && !swipeNav) {
         startSwipe([...pointers.keys()])
       }
       return
     }
 
+    if (suppressDrawUntilAllUp) return
+
+    const rect = stage.getBoundingClientRect()
+    if (allowZoom) {
+      const pad = 4
+      const onPaper = e.clientX >= rect.left - pad && e.clientX <= rect.right + pad &&
+        e.clientY >= rect.top - pad && e.clientY <= rect.bottom + pad
+      if (!onPaper) {
+        // 落在页外留白区：仍捕获指针以便第二指落下时启动双指缩放/拖拽
+        e.preventDefault()
+        try { eventTarget.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
+        return
+      }
+    }
+
     const t = getTool()
     if (!t) return
     e.preventDefault()
-    try { stage.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
-    const rect = stage.getBoundingClientRect()
+    try { eventTarget.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
     const pt = toPageXY(e, rect)
 
     if (t.tool === 'eraser') {
       erasing = { ptr: e.pointerId, before: strokes.slice(), changed: false }
       moveCursor(e, t)
       eraseAt(pt, t)
-      onDrawStateChange?.(true)
+      onDrawStateChange?.(true, { clientX: e.clientX, clientY: e.clientY })
       return
     }
 
@@ -343,7 +484,7 @@ export function createSketchSurface ({
       drawn: 0,
       minDist: sampleMinDist(metrics.cssPerUnit)
     }
-    onDrawStateChange?.(true)
+    onDrawStateChange?.(true, { clientX: e.clientX, clientY: e.clientY })
     scheduleLive()
   }
 
@@ -353,6 +494,33 @@ export function createSketchSurface ({
       const p = pointers.get(e.pointerId)
       p.x = e.clientX
       p.y = e.clientY
+    }
+    if (pinchNav && pinchNav.ids.includes(e.pointerId)) {
+      e.preventDefault()
+      const a = pointers.get(pinchNav.ids[0])
+      const b = pointers.get(pinchNav.ids[1])
+      if (a && b) {
+        const hr = host.getBoundingClientRect()
+        const hw = Math.max(1, host.clientWidth || 300)
+        const hh = Math.max(1, host.clientHeight || 400)
+        view = stepPinchPan({
+          zoom0: pinchNav.zoom0,
+          panX0: pinchNav.panX0,
+          panY0: pinchNav.panY0,
+          m0: pinchNav.m0,
+          d0: pinchNav.d0,
+          p1: { x: a.x - hr.left, y: a.y - hr.top },
+          p2: { x: b.x - hr.left, y: b.y - hr.top },
+          baseW: fit.baseW,
+          baseH: fit.baseH,
+          hostW: hw,
+          hostH: hh
+        })
+        const relScale = view.zoom / Math.max(0.01, settledZoom)
+        stage.style.transform = `translate3d(${view.panX.toFixed(2)}px, ${view.panY.toFixed(2)}px, 0) scale(${relScale.toFixed(5)})`
+        emitView()
+      }
+      return
     }
     if (swipeNav && swipeNav.ids.includes(e.pointerId)) {
       const a = pointers.get(swipeNav.ids[0])
@@ -367,6 +535,7 @@ export function createSketchSurface ({
     if (erasing && e.pointerId === erasing.ptr) {
       e.preventDefault()
       moveCursor(e, t)
+      onDrawMove?.({ clientX: e.clientX, clientY: e.clientY })
       const rect = stage.getBoundingClientRect()
       const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : null
       const list = events && events.length ? events : [e]
@@ -375,6 +544,7 @@ export function createSketchSurface ({
     }
     if (!drawing || e.pointerId !== drawing.ptr) return
     e.preventDefault()
+    onDrawMove?.({ clientX: e.clientX, clientY: e.clientY })
     const rect = stage.getBoundingClientRect()
     const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : null
     const list = events && events.length ? events : [e]
@@ -413,11 +583,19 @@ export function createSketchSurface ({
     pointers.delete(e.pointerId)
     if (e.pointerType === 'pen') penDown = false
 
+    if (pinchNav && pinchNav.ids.includes(e.pointerId)) {
+      pinchNav = null
+      applySettledView()
+      if (pointers.size === 0) suppressDrawUntilAllUp = false
+      return
+    }
+
     if (swipeNav && swipeNav.ids.includes(e.pointerId)) {
       const dx = swipeNav.lastX - swipeNav.x0
       const dy = swipeNav.lastY - swipeNav.y0
       if (pointers.size === 0) {
         swipeNav = null
+        suppressDrawUntilAllUp = false
         if (Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.4) {
           onSwipePage?.(dx < 0 ? 1 : -1)
         }
@@ -434,12 +612,14 @@ export function createSketchSurface ({
         pushOp({ type: 'erase', before: er.before, after: strokes.slice() })
         onChange?.(strokes)
       }
+      if (pointers.size === 0) suppressDrawUntilAllUp = false
       return
     }
 
     if (drawing && e.pointerId === drawing.ptr) {
       commitStroke()
     }
+    if (pointers.size === 0) suppressDrawUntilAllUp = false
   }
 
   const onWindowClean = (e) => {
@@ -450,15 +630,21 @@ export function createSketchSurface ({
     pointers.clear()
     penDown = false
     swipeNav = null
+    if (pinchNav) {
+      pinchNav = null
+      applySettledView()
+    }
+    suppressDrawUntilAllUp = false
     cancelInFlight()
   }
+  const onLeave = () => { cursorEl.style.display = 'none' }
 
-  stage.addEventListener('pointerdown', onDown)
-  stage.addEventListener('pointermove', onMove)
-  stage.addEventListener('pointerup', onUp)
-  stage.addEventListener('pointercancel', onUp)
-  stage.addEventListener('lostpointercapture', onUp)
-  stage.addEventListener('pointerleave', () => { cursorEl.style.display = 'none' })
+  eventTarget.addEventListener('pointerdown', onDown)
+  eventTarget.addEventListener('pointermove', onMove)
+  eventTarget.addEventListener('pointerup', onUp)
+  eventTarget.addEventListener('pointercancel', onUp)
+  eventTarget.addEventListener('lostpointercapture', onUp)
+  eventTarget.addEventListener('pointerleave', onLeave)
   window.addEventListener('pointerup', onWindowClean, { passive: true })
   window.addEventListener('pointercancel', onWindowClean, { passive: true })
   window.addEventListener('blur', onBlurClean)
@@ -488,7 +674,8 @@ export function createSketchSurface ({
         w: Math.max(1, Number(nextSize?.w) || 1000),
         h: Math.max(1, Number(nextSize?.h) || 1414)
       }
-      resize()
+      viewInitialized = false
+      resize({ forceRedraw: true })
     },
     getHistory () {
       return { undo: undoStack.slice(), redo: redoStack.slice() }
@@ -504,6 +691,8 @@ export function createSketchSurface ({
     canRedo: () => redoStack.length > 0,
     clear,
     resize,
+    resetView,
+    getView: () => ({ ...view }),
     renderThumbnail (maxWidth = 320, override = null) {
       const targetStrokes = override?.strokes ?? strokes
       const targetSize = override?.size ?? pageSize
@@ -536,6 +725,12 @@ export function createSketchSurface ({
       destroyed = true
       cancelInFlight()
       pointers.clear()
+      eventTarget.removeEventListener('pointerdown', onDown)
+      eventTarget.removeEventListener('pointermove', onMove)
+      eventTarget.removeEventListener('pointerup', onUp)
+      eventTarget.removeEventListener('pointercancel', onUp)
+      eventTarget.removeEventListener('lostpointercapture', onUp)
+      eventTarget.removeEventListener('pointerleave', onLeave)
       window.removeEventListener('pointerup', onWindowClean)
       window.removeEventListener('pointercancel', onWindowClean)
       window.removeEventListener('blur', onBlurClean)

@@ -2,6 +2,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createBoards, MAX_BOARD_PAGES, MAX_PAGE_STROKES } from '../bridge/boards-core.mjs'
+import {
+  normalizeBoardTitle, hasBoardTitleConflict, dedupeBoardTitle, promptBoardRename
+} from '../mobile-web/js/mobile/board-title.mjs'
 import { createMemFs } from './mem-fs.mjs'
 
 const ID1 = '00000000-0000-4000-8000-000000000001'
@@ -163,4 +166,91 @@ test('scratch：读空、写读回环、损坏留档与清空删除', async () =
   assert.deepEqual(recovered.strokes, [])
   assert.match(recovered.notice, /损坏/)
   assert.equal(await fs.exists('boards/scratch.corrupt-1.json'), true)
+})
+
+test('board-title：规范化、大小写不敏感重名检测、自动递增后缀与截断', () => {
+  assert.equal(normalizeBoardTitle('  '), '未命名画板')
+  assert.equal(normalizeBoardTitle('笔记').length, 2)
+  assert.equal(normalizeBoardTitle('a'.repeat(100)).length, 80)
+
+  const existing = [
+    { id: ID1, title: '数学草稿' },
+    { id: ID2, title: '未命名画板' },
+    { id: 'id3', title: '未命名画板 (2)' }
+  ]
+  assert.equal(hasBoardTitleConflict('数学草稿', existing), true)
+  assert.equal(hasBoardTitleConflict('数学草稿', existing, ID1), false, '排除自身后不冲突')
+  assert.equal(hasBoardTitleConflict('英语笔记', existing), false)
+
+  assert.equal(dedupeBoardTitle('英语笔记', existing), '英语笔记')
+  assert.equal(dedupeBoardTitle('数学草稿', existing), '数学草稿 (2)')
+  assert.equal(dedupeBoardTitle('', existing), '未命名画板 (3)', '跳过已占用的 (2) 并避免 (2) (2)')
+  assert.equal(dedupeBoardTitle('未命名画板 (2)', existing), '未命名画板 (3)')
+
+  // 80 字符边界截断后再拼后缀，总长不超过 80
+  const longBase = '长'.repeat(80)
+  const longNext = dedupeBoardTitle(longBase, [{ id: ID1, title: longBase }])
+  assert.ok(longNext.length <= 80 && longNext.endsWith(' (2)'))
+})
+
+test('boards.create 自动追加序号后缀防重名，boards.rename 冲突拒改并给建议名', async () => {
+  const { boards } = harness()
+  const a = await boards.create({ title: '' })
+  const b = await boards.create({ title: '' })
+  const c = await boards.create({ title: '未命名画板' })
+  assert.equal(a.title, '未命名画板')
+  assert.equal(b.title, '未命名画板 (2)')
+  assert.equal(c.title, '未命名画板 (3)')
+
+  const d = await boards.create({ title: '高数错题' })
+  const e = await boards.create({ title: '高数错题' })
+  assert.equal(d.title, '高数错题')
+  assert.equal(e.title, '高数错题 (2)')
+
+  // 自身保留或改成唯一名允许
+  await boards.rename(d.id, '高数错题精简版')
+  assert.equal((await boards.read(d.id)).title, '高数错题精简版')
+
+  // 重命名为已存在名称抛出 BOARD_TITLE_CONFLICT 并附带建议名
+  await assert.rejects(
+    () => boards.rename(d.id, '高数错题 (2)'),
+    err => err.code === 'BOARD_TITLE_CONFLICT' && err.suggestedTitle === '高数错题 (3)'
+  )
+})
+
+test('promptBoardRename：冲突时支持一键使用编号后缀或返回重新输入', async () => {
+  const list = [{ id: ID1, title: '草稿A' }, { id: ID2, title: '草稿B' }]
+  // 1. 冲突后选择 suffix
+  const r1 = await promptBoardRename({
+    currentTitle: '草稿A',
+    excludeId: ID1,
+    askText: async () => '草稿B',
+    askChoice: async (opt) => {
+      assert.match(opt.title, /草稿B/)
+      return 'suffix'
+    },
+    listBoards: async () => list
+  })
+  assert.deepEqual(r1, { title: '草稿B (2)', autoSuffixed: true })
+
+  // 2. 冲突后选择 retry，第二次输入唯一名
+  const answers = ['草稿B', '草稿C']
+  const r2 = await promptBoardRename({
+    currentTitle: '草稿A',
+    excludeId: ID1,
+    askText: async () => answers.shift(),
+    askChoice: async () => 'retry',
+    listBoards: async () => list
+  })
+  assert.deepEqual(r2, { title: '草稿C', autoSuffixed: false })
+
+  // 3. 取消返回 null
+  const r3 = await promptBoardRename({
+    currentTitle: '草稿A',
+    excludeId: ID1,
+    askText: async () => null,
+    askChoice: async () => 'cancel',
+    listBoards: async () => list
+  })
+  assert.equal(r3, null)
 })

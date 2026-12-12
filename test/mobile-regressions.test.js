@@ -15,7 +15,9 @@ import * as inkRender from '../mobile-web/js/mobile/ink-render.mjs'
 import * as inkZoom from '../mobile-web/js/mobile/ink-zoom.mjs'
 import * as chapPrompt from '../mobile-web/js/mobile/chapter-prompt.mjs'
 import * as sketchBg from '../mobile-web/js/mobile/sketch-bg.mjs'
+import * as sketchZoom from '../mobile-web/js/mobile/sketch-zoom.mjs'
 import * as scratchCore from '../mobile-web/js/mobile/scratch-core.mjs'
+import * as boardTitle from '../mobile-web/js/mobile/board-title.mjs'
 
 const ID = '00000000-0000-4000-8000-000000000001'
 const layout = { docId: ID, page: 1, w: 100, h: 100, cssW: 100, cssH: 100, baseW: 100, baseH: 100 }
@@ -2414,7 +2416,7 @@ test('board-library.js：运行时在 #topbarMoreMenu 首项注入 #btnBoards（
   runInNewContext(source.replace(/^export /gm, ''), {
     window: win, document: doc, localStorage: { getItem: () => null, setItem () {} },
     askChoice: async () => null, askConfirm: async () => null, askText: async () => null,
-    esc: s => String(s), fmtRel: () => '刚刚', openBoardEditor () {}, ...sketchBg
+    esc: s => String(s), fmtRel: () => '刚刚', openBoardEditor () {}, ...sketchBg, ...boardTitle
   })
   assert.equal(menu.children.length, 2)
   assert.equal(menu.children[0].id, 'btnBoards', '「✎ 画板」应插入溢出菜单首项')
@@ -2600,4 +2602,334 @@ test('scratch-pad.js：把手显隐、轻点展开/退出标注收起、清空�
   assert.equal(tab.hidden, true)
   assert.equal(typeof win.__scratchClose, 'function')
   assert.equal(hideBtn.tag, 'button')
+})
+
+test('sketch-surface.js：allowZoom 下支持双指捏合缩放与拖拽、打断半途笔画、防残留落笔及 destroy 清理监听', () => {
+  const surfSrc = readFileSync(new URL('../mobile-web/js/mobile/sketch-surface.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replace(/^export /gm, '')
+
+  const hostListeners = new Map()
+  const winListeners = new Map()
+  let stageNode = null
+  const makeCv = () => ({
+    width: 0, height: 0, className: '', style: stubStyle(),
+    getContext: () => ({
+      fillStyle: '', strokeStyle: '', lineWidth: 1, globalAlpha: 1, lineCap: '', lineJoin: '',
+      globalCompositeOperation: 'source-over',
+      save () {}, restore () {}, setTransform () {}, clearRect () {}, fillRect () {},
+      beginPath () {}, moveTo () {}, lineTo () {}, closePath () {}, arc () {}, stroke () {}, fill () {}, drawImage () {}
+    })
+  })
+  const host = {
+    clientWidth: 800, clientHeight: 1000,
+    appendChild (c) { stageNode = c; return c },
+    getBoundingClientRect () { return { left: 0, top: 0, width: 800, height: 1000 } },
+    addEventListener (t, fn) { const l = hostListeners.get(t) || []; l.push(fn); hostListeners.set(t, l) },
+    removeEventListener (t, fn) { hostListeners.set(t, (hostListeners.get(t) || []).filter(f => f !== fn)) },
+    dispatchEvent (ev) { for (const fn of [...(hostListeners.get(ev.type) || [])]) fn(ev) },
+    setPointerCapture () {}
+  }
+  const makeStage = () => {
+    const n = {
+      className: '', style: stubStyle(), children: [], removed: false,
+      append (...args) { n.children.push(...args) },
+      remove () { n.removed = true },
+      getBoundingClientRect () {
+        const w = parseFloat(n.style.width) || 600
+        const h = parseFloat(n.style.height) || 800
+        const m = /translate3d\(([-\d.]+)px,\s*([-\d.]+)px/.exec(n.style.transform || '')
+        const x = m ? parseFloat(m[1]) : 0
+        const y = m ? parseFloat(m[2]) : 0
+        return { left: x, top: y, right: x + w, bottom: y + h, width: w, height: h }
+      }
+    }
+    return n
+  }
+  const win = {
+    devicePixelRatio: 2,
+    addEventListener (t, fn) { const l = winListeners.get(t) || []; l.push(fn); winListeners.set(t, l) },
+    removeEventListener (t, fn) { winListeners.set(t, (winListeners.get(t) || []).filter(f => f !== fn)) }
+  }
+  const doc = {
+    createElement (tag) {
+      if (tag === 'canvas') return makeCv()
+      if (!stageNode && tag === 'div') return makeStage()
+      return { className: '', style: stubStyle() }
+    }
+  }
+  const views = []
+  let changes = 0
+  const createSurface = runInNewContext(`${surfSrc}\n;createSketchSurface`, {
+    window: win, document: doc, console,
+    requestAnimationFrame: fn => fn(),
+    getStroke: () => [[0, 0], [1, 0], [1, 1]],
+    ...inkLive, splitStroke, ...inkRender, ...sketchBg, ...sketchZoom
+  })
+  const surface = createSurface({
+    host,
+    size: { w: 1000, h: 1414 },
+    bg: { pattern: 'dot', paper: 'ivory', spacing: 24 },
+    getTool: () => ({ tool: 'pen', color: '#212529', width: 2.5 }),
+    onChange: () => { changes++ },
+    onViewChange: (v) => views.push(v),
+    allowZoom: true
+  })
+
+  assert.equal(views.at(-1).zoom, 1)
+  assert.equal(views.at(-1).isDefault, true)
+
+  // 1. 第一指落画纸起笔，随后第二指落下：立刻取消半途笔画（不提交）并进入双指捏合
+  host.dispatchEvent({ type: 'pointerdown', pointerId: 1, pointerType: 'touch', button: 0, clientX: 350, clientY: 450, preventDefault () {} })
+  host.dispatchEvent({ type: 'pointerdown', pointerId: 2, pointerType: 'touch', button: 0, clientX: 450, clientY: 450, preventDefault () {} })
+  assert.equal(surface.getPage().length, 0, '双指进入捏合时必须取消第一指未落定的笔画')
+  assert.equal(changes, 0)
+
+  // 2. 双指拉开至 2 倍并向下移动 40px
+  host.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'touch', clientX: 300, clientY: 490, preventDefault () {} })
+  host.dispatchEvent({ type: 'pointermove', pointerId: 2, pointerType: 'touch', clientX: 500, clientY: 490, preventDefault () {} })
+  assert.equal(views.at(-1).zoom, 2)
+  assert.equal(views.at(-1).isDefault, false)
+  assert.match(stageNode.style.transform, /scale\(2\.00000\)/)
+
+  // 3. 抬起其中一指落定：stage 宽变为 2x，另一指仍在屏上期间不得误起新笔画
+  host.dispatchEvent({ type: 'pointerup', pointerId: 1, pointerType: 'touch', clientX: 300, clientY: 490 })
+  assert.match(stageNode.style.transform, /translate3d\(.+0\)$/)
+  host.dispatchEvent({ type: 'pointermove', pointerId: 2, pointerType: 'touch', clientX: 520, clientY: 500, preventDefault () {} })
+  host.dispatchEvent({ type: 'pointerup', pointerId: 2, pointerType: 'touch', clientX: 520, clientY: 500 })
+  assert.equal(surface.getPage().length, 0, '捏合后抬起第一指期间不得残留落笔')
+
+  // 4. resetView 复位回 100% 居中，destroy 移除 host 监听
+  surface.resetView()
+  assert.equal(views.at(-1).zoom, 1)
+  assert.equal(views.at(-1).isDefault, true)
+  surface.destroy()
+  assert.equal(stageNode.removed, true)
+  assert.equal(hostListeners.get('pointerdown').length, 0, 'destroy 须移除宿主上的全部监听防跨会话叠加')
+  assert.equal(winListeners.get('pointerup').length, 0)
+})
+
+test('sketch-surface.js：横竖屏切换时纸张重新居中适应，且绘制回调携带坐标用于工具栏邻近防闪动', () => {
+  const surfSrc = readFileSync(new URL('../mobile-web/js/mobile/sketch-surface.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replace(/^export /gm, '')
+
+  let stageNode = null
+  const hostListeners = new Map()
+  const host = {
+    clientWidth: 800, clientHeight: 1200,
+    appendChild (c) { stageNode = c; return c },
+    getBoundingClientRect () { return { left: 0, top: 0, width: host.clientWidth, height: host.clientHeight } },
+    addEventListener (t, fn) { const l = hostListeners.get(t) || []; l.push(fn); hostListeners.set(t, l) },
+    removeEventListener (t, fn) { hostListeners.set(t, (hostListeners.get(t) || []).filter(f => f !== fn)) },
+    dispatchEvent (ev) { for (const fn of [...(hostListeners.get(ev.type) || [])]) fn(ev) },
+    setPointerCapture () {}
+  }
+  const makeCv = () => ({
+    width: 0, height: 0, className: '', style: stubStyle(),
+    getContext: () => ({
+      fillStyle: '', strokeStyle: '', lineWidth: 1, globalAlpha: 1, lineCap: '', lineJoin: '',
+      globalCompositeOperation: 'source-over',
+      save () {}, restore () {}, setTransform () {}, clearRect () {}, fillRect () {},
+      beginPath () {}, moveTo () {}, lineTo () {}, closePath () {}, arc () {}, stroke () {}, fill () {}, drawImage () {}
+    })
+  })
+  const makeStage = () => {
+    const n = {
+      className: '', style: stubStyle(), children: [], removed: false,
+      append (...args) { n.children.push(...args) },
+      remove () { n.removed = true },
+      getBoundingClientRect () {
+        const w = parseFloat(n.style.width) || 600
+        const h = parseFloat(n.style.height) || 800
+        const m = /translate3d\(([-\d.]+)px,\s*([-\d.]+)px/.exec(n.style.transform || '')
+        const x = m ? parseFloat(m[1]) : 0
+        const y = m ? parseFloat(m[2]) : 0
+        return { left: x, top: y, right: x + w, bottom: y + h, width: w, height: h }
+      }
+    }
+    return n
+  }
+  const win = { devicePixelRatio: 1, addEventListener () {}, removeEventListener () {} }
+  const doc = {
+    createElement (tag) {
+      if (tag === 'canvas') return makeCv()
+      if (!stageNode && tag === 'div') return makeStage()
+      return { className: '', style: stubStyle() }
+    }
+  }
+  const views = []
+  const stateCalls = []
+  const moveCalls = []
+  const createSurface = runInNewContext(`${surfSrc}\n;createSketchSurface`, {
+    window: win, document: doc, console,
+    requestAnimationFrame: fn => fn(),
+    getStroke: () => [[0, 0], [1, 0], [1, 1]],
+    ...inkLive, splitStroke, ...inkRender, ...sketchBg, ...sketchZoom
+  })
+  const surface = createSurface({
+    host,
+    size: { w: 1000, h: 1414 },
+    bg: { pattern: 'dot', paper: 'ivory', spacing: 24 },
+    stagePad: { top: 16, right: 16, bottom: 68, left: 16 },
+    getTool: () => ({ tool: 'pen', color: '#212529', width: 2.5 }),
+    onDrawStateChange: (on, pt) => stateCalls.push({ on, pt }),
+    onDrawMove: (pt) => moveCalls.push(pt),
+    onViewChange: (v) => views.push(v),
+    allowZoom: true
+  })
+
+  // 1. 竖屏 800x1200 → 切到横屏 1200x800：默认适应视角必须重新居中适应新视口
+  host.clientWidth = 1200
+  host.clientHeight = 800
+  surface.resize()
+  const landscapeFit = sketchZoom.fitBoardRect(1200, 800, 1000, 1414, { top: 16, right: 16, bottom: 68, left: 16 })
+  assert.equal(views.at(-1).isDefault, true, '旋屏后默认适应态应保持 isDefault=true')
+  assert.equal(views.at(-1).panX, landscapeFit.centerX)
+  assert.equal(views.at(-1).panY, landscapeFit.centerY)
+  assert.equal(parseInt(stageNode.style.height, 10), landscapeFit.baseH)
+
+  // 2. 落笔与移动回调携带屏幕坐标
+  const cx = landscapeFit.centerX + 50
+  const cy = landscapeFit.centerY + 50
+  host.dispatchEvent({ type: 'pointerdown', pointerId: 1, pointerType: 'pen', button: 0, clientX: cx, clientY: cy, preventDefault () {} })
+  host.dispatchEvent({ type: 'pointermove', pointerId: 1, pointerType: 'pen', clientX: cx + 10, clientY: cy + 10, preventDefault () {} })
+  host.dispatchEvent({ type: 'pointerup', pointerId: 1, pointerType: 'pen', clientX: cx + 10, clientY: cy + 10 })
+  assert.equal(stateCalls[0].on, true)
+  assert.deepEqual({ clientX: stateCalls[0].pt.clientX, clientY: stateCalls[0].pt.clientY }, { clientX: cx, clientY: cy })
+  assert.deepEqual({ clientX: moveCalls[0].clientX, clientY: moveCalls[0].clientY }, { clientX: cx + 10, clientY: cy + 10 })
+  assert.equal(stateCalls.at(-1).on, false)
+})
+
+test('board-editor.js：书写远离底栏时不闪动；邻近底栏连写期间稳定淡隐，停笔延迟后恢复，支持收折圆钮', async () => {
+  const edSrc = readFileSync(new URL('../mobile-web/js/mobile/board-editor.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replace(/^export /gm, '')
+
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
+    const listeners = new Map()
+    const node = {
+      tag, id, hidden: false, disabled: false, open: false, textContent: '', value: '',
+      dataset: {}, children: [], classList: stubClassList(), style: stubStyle(),
+      showModal () { node.open = true },
+      close () { node.open = false },
+      setAttribute () {}, getAttribute () { return null },
+      appendChild (c) { node.children.push(c); if (c.id) byId.set(c.id, c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      querySelector (s) {
+        if (s.includes('.ink-dot')) return dotNode
+        if (s.includes('.ink-wl')) return wlNode
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+        return null
+      },
+      querySelectorAll () { return [] },
+      closest () { return null },
+      getBoundingClientRect () {
+        if (node.id === 'boardToolbar') return { left: 200, top: 700, right: 600, bottom: 744, width: 400, height: 44 }
+        if (node.id === 'btnBoardFab') return { left: 740, top: 700, right: 782, bottom: 742, width: 42, height: 42 }
+        return { left: 0, top: 0, right: 800, bottom: 760, width: 800, height: 760 }
+      }
+    }
+    if (id) byId.set(id, node)
+    return node
+  }
+  const dotNode = makeNode('span')
+  const wlNode = makeNode('span')
+  const toolbarNode = makeNode('div', 'boardToolbar')
+  const fabNode = makeNode('button', 'btnBoardFab')
+  const collapseBtn = makeNode('button', 'btnBoardCollapse')
+  const stageHost = makeNode('div', 'boardStageHost')
+  for (const id of [
+    'boardEditorDialog', 'btnBoardBack', 'boardEdTitle', 'btnBoardZoom', 'btnBoardBg',
+    'boardBgPop', 'btnBoardPrevPage', 'boardPageInd', 'btnBoardNextPage', 'btnBoardAddPage',
+    'btnBoardMore', 'boardMorePop', 'btnBoardDelPage', 'btnBoardMoveUp', 'btnBoardMoveDown',
+    'btnBoardFlipSize', 'btnBoardUndo', 'btnBoardRedo', 'btnBoardColor', 'boardPalette',
+    'btnBoardWidth', 'boardWidths', 'btnBoardClear', 'boardFabIco', 'boardFabDot'
+  ]) makeNode('div', id)
+
+  const dlgNode = byId.get('boardEditorDialog')
+  Object.defineProperty(dlgNode, 'innerHTML', { set () {}, get () { return '' } })
+  const docBody = {
+    appendChild (c) { return c },
+    addEventListener () {},
+    classList: stubClassList()
+  }
+  const timers = new Map()
+  let timerSeq = 1
+  const win = {
+    solace: {
+      readBoard: async (id) => ({
+        id, version: 1, title: '测试板',
+        bg: { pattern: 'dot', paper: 'ivory', spacing: 24 },
+        size: { w: 1000, h: 1414 },
+        pages: [{ strokes: [] }]
+      }),
+      writeBoard: async () => true,
+      setBoardThumb: async () => true,
+      listBoards: async () => []
+    },
+    addEventListener () {}, removeEventListener () {},
+    dispatchEvent () {},
+    toast () {}
+  }
+  let surfCfg = null
+  const mod = runInNewContext(`${edSrc}\n;({ openBoardEditor })`, {
+    window: win,
+    document: { body: docBody, getElementById: id => byId.get(id) || null, createElement: t => makeNode(t) },
+    console,
+    localStorage: { getItem: () => null, setItem () {} },
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    setTimeout (fn, ms) { const id = timerSeq++; timers.set(id, { fn, ms }); return id },
+    clearTimeout (id) { timers.delete(id) },
+    requestAnimationFrame: fn => fn(),
+    cancelAnimationFrame () {},
+    askChoice: async () => null, askConfirm: async () => null, askText: async () => null,
+    createSketchSurface (cfg) {
+      surfCfg = cfg
+      return {
+        setPage () {}, getPage: () => [], setBg () {}, setSize () {},
+        getHistory: () => ({ undo: [], redo: [] }), setHistory () {},
+        canUndo: () => false, canRedo: () => false,
+        resize () {}, resetView () {}, destroy () {}, renderThumbnail: () => 'data:image/jpeg;base64,AA=='
+      }
+    },
+    ...sketchBg, ...sketchZoom, ...boardTitle
+  })
+
+  await mod.openBoardEditor(ID)
+  assert.ok(surfCfg, '应初始化 sketch surface')
+
+  // 1. 纸面上半部远离工具栏落笔抬笔：绝不淡隐工具栏
+  surfCfg.onDrawStateChange(true, { clientX: 300, clientY: 200 })
+  assert.equal(toolbarNode.classList.contains('ink-faded'), false, '远离工具栏书写不得淡隐底栏')
+  surfCfg.onDrawStateChange(false)
+  assert.equal(toolbarNode.classList.contains('ink-faded'), false)
+
+  // 2. 落笔滑入或起始于底栏邻近区：立即淡隐
+  surfCfg.onDrawStateChange(true, { clientX: 350, clientY: 675 })
+  assert.equal(toolbarNode.classList.contains('ink-faded'), true, '邻近底栏书写应平滑淡隐')
+  surfCfg.onDrawStateChange(false)
+  // 刚抬笔时进入 950ms 滞回冷却，尚未恢复，避免连笔之间闪动
+  assert.equal(toolbarNode.classList.contains('ink-faded'), true, '抬笔瞬间仍在冷却期，不得闪烁恢复')
+  const pendingTimer = [...timers.values()].find(t => t.ms >= 900)
+  assert.ok(pendingTimer, '应设置防闪动延迟恢复定时器')
+
+  // 在冷却期内再次靠近底栏下笔：定时器取消且保持淡隐，零闪动
+  surfCfg.onDrawStateChange(true, { clientX: 360, clientY: 680 })
+  assert.equal(toolbarNode.classList.contains('ink-faded'), true)
+  surfCfg.onDrawStateChange(false)
+  const restoreTimer = [...timers.values()].find(t => t.ms >= 900)
+  restoreTimer.fn()
+  assert.equal(toolbarNode.classList.contains('ink-faded'), false, '停止在底栏附近书写超过冷却期后恢复显形')
+
+  // 3. 收折与展开圆钮
+  collapseBtn.dispatchEvent({ type: 'click' })
+  assert.equal(toolbarNode.hidden, true)
+  assert.equal(fabNode.hidden, false, '收折后应显示右下角悬浮圆钮')
+  fabNode.dispatchEvent({ type: 'click' })
+  assert.equal(toolbarNode.hidden, false)
+  assert.equal(fabNode.hidden, true)
+  assert.equal(stageHost.id, 'boardStageHost')
 })

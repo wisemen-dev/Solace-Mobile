@@ -6,6 +6,9 @@ import {
   BG_PATTERNS, BG_PATTERN_LABELS, BG_PAPER_IDS, BG_PAPERS, BG_SPACINGS,
   DEFAULT_BG, normalizeBg, paperMeta, drawBackground
 } from './sketch-bg.mjs'
+import {
+  dedupeBoardTitle, hasBoardTitleConflict, promptBoardRename
+} from './board-title.mjs'
 
 const LAST_BG_KEY = 'solace.board.lastBg'
 
@@ -14,14 +17,15 @@ let newDlg = null
 let loadSeq = 0
 
 function readLastPrefs () {
+  const defaultLandscape = (window.innerWidth || 0) > (window.innerHeight || 0)
   try {
     const raw = JSON.parse(localStorage.getItem(LAST_BG_KEY) || '{}')
     return {
       bg: normalizeBg(raw.bg),
-      landscape: raw.landscape === true
+      landscape: typeof raw.landscape === 'boolean' ? raw.landscape : defaultLandscape
     }
   } catch {
-    return { bg: { ...DEFAULT_BG }, landscape: false }
+    return { bg: { ...DEFAULT_BG }, landscape: defaultLandscape }
   }
 }
 
@@ -155,12 +159,18 @@ async function openCardMenu (b) {
   if (act === 'open') {
     openBoardEditor(b.id, { onClosed: () => { if (libDlg?.open) refreshList() } })
   } else if (act === 'rename') {
-    const next = await askText('重命名画板', b.title)
-    if (next === null) return
-    const trimmed = next.trim()
-    if (!trimmed) { window.toast?.('名称不能为空'); return }
+    const res = await promptBoardRename({
+      currentTitle: b.title,
+      excludeId: b.id,
+      askText,
+      askChoice,
+      listBoards: () => window.solace.listBoards(),
+      toast: window.toast
+    })
+    if (!res) return
     try {
-      await window.solace.renameBoard(b.id, trimmed)
+      await window.solace.renameBoard(b.id, res.title)
+      if (res.autoSuffixed) window.toast?.(`已重命名为《${res.title}》`)
       refreshList()
     } catch (err) {
       window.toast?.(`重命名失败：${err?.message || err}`)
@@ -199,6 +209,7 @@ function ensureNewDlg () {
           <label class="field">
             <span>画板名称</span>
             <input id="boardNewTitle" class="field-input" type="text" maxlength="80" placeholder="未命名画板" />
+            <div id="boardNewTitleHint" class="board-title-hint" hidden></div>
           </label>
           <div class="board-bg-sec">
             <div class="board-bg-lbl">纸张方向</div>
@@ -239,7 +250,28 @@ function openNewBoardDialog () {
   ensureNewDlg()
   const state = readLastPrefs()
   const titleInput = newDlg.querySelector('#boardNewTitle')
+  const hintEl = newDlg.querySelector('#boardNewTitleHint')
   titleInput.value = ''
+
+  let existingBoards = []
+  const updateTitleHint = () => {
+    titleInput.placeholder = dedupeBoardTitle('', existingBoards)
+    const typed = titleInput.value.trim()
+    if (typed && hasBoardTitleConflict(typed, existingBoards)) {
+      const nextName = dedupeBoardTitle(typed, existingBoards)
+      hintEl.textContent = `已存在同名画板，创建时将自动命名为「${nextName}」`
+      hintEl.hidden = false
+    } else {
+      hintEl.hidden = true
+      hintEl.textContent = ''
+    }
+  }
+  titleInput.oninput = updateTitleHint
+  updateTitleHint()
+  window.solace.listBoards().then((list) => {
+    existingBoards = Array.isArray(list) ? list : []
+    updateTitleHint()
+  }).catch(() => {})
 
   const renderPreview = () => {
     const cv = newDlg.querySelector('#boardNewPreview')
@@ -290,13 +322,17 @@ function openNewBoardDialog () {
 
   newDlg.querySelector('#btnBoardNewCreate').onclick = async () => {
     const size = state.landscape ? { w: 1414, h: 1000 } : { w: 1000, h: 1414 }
+    const typed = titleInput.value.trim()
     saveLastPrefs(state.bg, state.landscape)
     try {
       const created = await window.solace.createBoard({
-        title: titleInput.value.trim(),
+        title: typed,
         bg: state.bg,
         size
       })
+      if (typed && created.title !== typed) {
+        window.toast?.(`已存在同名画板，已自动命名为《${created.title}》`)
+      }
       newDlg.close()
       if (libDlg?.open) refreshList()
       openBoardEditor(created.id, { onClosed: () => { if (libDlg?.open) refreshList() } })
