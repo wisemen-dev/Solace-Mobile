@@ -30,11 +30,12 @@ export function pinchFrame (s0, d0, mid0, p1, p2) {
 // 把一帧的平移约束在「落定后布局能给的位置」内：页面此刻摆哪儿、落定后就
 // 停在哪儿，不会跳。页面某一边长于滚动窗口的可用区时，它的前缘可在
 // [窗口长 − 后内距 − 边长, 前内距] 之间（正是滚动范围）；短于可用区时落定后
-// 会被摆放成 align（横向居中 / 纵向贴顶），手势期间就照这个位置摆。
+// 会被摆放成 align（横向与纵向均居中，与 mobile.css 的 margin: auto 对齐），
+// 手势期间就照这个位置摆。
 // box 是页面盒子（不含变换）相对滚动窗口的位置，origin 是变换原点（页面局部
 // CSS px）：页面局部点 p 经变换落在 box + d + r × (p − origin)。
 // port = { w, h, padL, padR, padT, padB }
-export function clampFrame ({ dx, dy, r, box, origin, pageW, pageH, port }) {
+export function clampFrame ({ dx, dy, r, box, origin, pageW, pageH, port, centerY = true }) {
   const axis = (d, b, o, size, padA, padB, win, center) => {
     const avail = win - padA - padB
     const fits = size <= avail
@@ -45,7 +46,23 @@ export function clampFrame ({ dx, dy, r, box, origin, pageW, pageH, port }) {
   }
   return {
     dx: axis(dx, box.x, origin.x, pageW * r, port.padL, port.padR, port.w, true),
-    dy: axis(dy, box.y, origin.y, pageH * r, port.padT, port.padB, port.h, false)
+    dy: axis(dy, box.y, origin.y, pageH * r, port.padT, port.padB, port.h, centerY)
+  }
+}
+
+// 双指采样速度自适应低通滤波：静止持握进入死区彻底滤除电容屏微颤，
+// 慢速微捏平滑抑抖（α=0.42），常规与快速捏合线性放开至 1.0 零滞后
+export function smoothPinchSample (prev, raw) {
+  if (!prev) return { mx: raw.mx, my: raw.my, dist: raw.dist }
+  const dm = Math.hypot(raw.mx - prev.mx, raw.my - prev.my)
+  const dd = Math.abs(raw.dist - prev.dist)
+  if (dm < 0.35 && dd < 0.45) return prev
+  const speed = Math.max(dm, dd)
+  const alpha = speed >= 9 ? 1 : 0.42 + (speed / 9) * 0.58
+  return {
+    mx: prev.mx + (raw.mx - prev.mx) * alpha,
+    my: prev.my + (raw.my - prev.my) * alpha,
+    dist: prev.dist + (raw.dist - prev.dist) * alpha
   }
 }
 

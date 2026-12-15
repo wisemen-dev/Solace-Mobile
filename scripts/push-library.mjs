@@ -3,8 +3,8 @@
 //
 // 用法：npm run push:library [-- --wipe] [--serial <设备序列号>]
 //   --wipe   整库替换（默认 adb push 只往里合并）；平板端专有的手写标注
-//            （annotations/）与摘录链接锚点（links/）随旧库一并移除，桌面端
-//            没有这两份数据，无从恢复
+//            （annotations/）、摘录链接锚点（links/）与空白画板/草稿（boards/）
+//            随旧库一并移除，桌面端没有这三份数据，无从恢复
 //   --serial 多设备连接时指定目标（adb devices 查看）；缺省走 adb 默认设备
 //
 // 前提：平板已连 adb 且应用至少启动过一次（目录已建立）；
@@ -81,7 +81,7 @@ const srcFiles = srcRel.length
 
 if (process.argv.includes('--wipe')) {
   console.log(`整库替换模式（源 ${srcFiles} 个文件）：先推临时目录并校验，通过后才替换旧库——中断不会破坏旧库`)
-  console.log('注意：旧库中的手写标注（annotations/）与摘录链接锚点（links/）将随替换移除，桌面端均无此数据，不可恢复')
+  console.log('注意：旧库中的手写标注（annotations/）、摘录链接锚点（links/）与空白画板/草稿（boards/）将随替换移除，桌面端均无此数据，不可恢复（如需保留请改用默认合并模式）')
   run('adb', adb(['shell', 'rm', '-rf', INCOMING])) // 清理上次中断的残留
   run('adb', adb(['push', SRC, INCOMING]))
   const gotLines = shellList(['shell', `find ${INCOMING} -type f`])

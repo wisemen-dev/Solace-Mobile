@@ -19,18 +19,21 @@ let litTimer = 0
 
 // 工作状态：创作模式 / 工具簇展开 / 表盘 / 面板 / 对话框任一在场即非
 // armed——沉浸既不进入也不保持
-function working () {
+function nonScratchWorking () {
   // 页码输入框聚焦（键盘开着）是工作态：否则 3s 后底栏收成 0 高，
   // 用户打字时看不到输入框。textarea/contenteditable 一并收口
   const ae = document.activeElement
   if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return true
   return !!(window.inkActive || window.linkSelecting ||
-    body.classList.contains('scratch-open') ||
     body.classList.contains('tools-open') ||
     (body.classList.contains('dial-open') && !body.classList.contains('dial-quick')) ||
     document.querySelector('dialog[open]') ||
     (document.getElementById('tocPanel') && !document.getElementById('tocPanel').hidden) ||
     (document.getElementById('notesPanel') && !document.getElementById('notesPanel').hidden))
+}
+
+function working () {
+  return body.classList.contains('scratch-open') || nonScratchWorking()
 }
 
 function previewOpen () {
@@ -42,9 +45,12 @@ function setImmersive (on) {
   immersive = on
   if (on) body.classList.add('preview-immersive')
   else body.classList.remove('preview-immersive')
-  // 顶/底栏已改为半透明覆盖浮层（position:absolute，见 mobile.css），进出
-  // 沉浸仅滑出/淡出浮层，不再改变 #previewBody 高度或内距——正文尺寸与位置
-  // 保持零跳动，无需再延迟派发 resize 重算 fit
+  if (previewOpen()) {
+    // 非沉浸态为顶/底覆盖栏留出安全内距，沉浸态切回满幅：立即通知墨迹/摘录层
+    // 跟随画布，并通知 mobile.js 按新可视区域重新适应页面比例
+    window.dispatchEvent(new CustomEvent('solace-preview-follow'))
+    window.dispatchEvent(new CustomEvent('solace-immersive-change', { detail: { immersive: on } }))
+  }
 }
 
 // 3 秒无操作进入沉浸；到点复查（计时期间可能开了面板/对话框）。
@@ -99,6 +105,8 @@ window.addEventListener('solace-ink-close', () => {
   clearTimeout(litTimer)
   setImmersive(false)
   down = null
+  activePointers.clear()
+  multiTouch = false
   lastPage = 0
   if (bar) bar.style.width = '0%'
 })
@@ -116,16 +124,28 @@ window.addEventListener('resize', () => {
 // 边缘不响应：左右 20% 是既有点按翻页热区，上下留出栏区域——沉浸切换
 // 与既有手势零冲突。创作模式（标注/选词）点按有自己的语义，直接让位
 let down = null
+const activePointers = new Set()
+let multiTouch = false
 host?.addEventListener('pointerdown', (e) => {
-  // 单指仲裁：第二指不覆盖起点（双指轻点/收尾不能误切沉浸）
-  if (down) return
+  activePointers.add(e.pointerId)
+  // 单指仲裁：第二指落下即判定为多指手势，立即作废待定轻点并锁止至全部抬起
+  if (activePointers.size > 1 || down || multiTouch) {
+    multiTouch = true
+    down = null
+    return
+  }
   down = { id: e.pointerId, x: e.clientX, y: e.clientY, t: Date.now() }
 }, { passive: true })
 host?.addEventListener('pointercancel', (e) => {
+  activePointers.delete(e.pointerId)
   if (down && e.pointerId === down.id) down = null
+  if (activePointers.size === 0) multiTouch = false
 }, { passive: true })
 host?.addEventListener('pointerup', (e) => {
-  if (!down || e.pointerId !== down.id) return
+  activePointers.delete(e.pointerId)
+  const wasMulti = multiTouch
+  if (activePointers.size === 0) multiTouch = false
+  if (wasMulti || !down || e.pointerId !== down.id) return
   const d = down
   down = null
   if (Date.now() - d.t >= 300 || Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 12) return
@@ -141,19 +161,30 @@ host?.addEventListener('pointerup', (e) => {
   else { clearTimeout(timer); setImmersive(true) } // 手动进入：立即沉浸
 })
 // 兜底回收（R5-13）：手写笔无隐式捕获，拖离 #previewBody 抬起后在 window
-// 冒泡阶段清空 down，避免后续中区点按切沉浸永久卡死
+// 冒泡阶段清空 down 与活动指针，避免后续中区点按切沉浸永久卡死
 const clearWindowDown = (e) => {
+  activePointers.delete(e.pointerId)
   if (down && e.pointerId === down.id) down = null
+  if (activePointers.size === 0) multiTouch = false
 }
 window.addEventListener('pointerup', clearWindowDown, { passive: true })
 window.addEventListener('pointercancel', clearWindowDown, { passive: true })
-window.addEventListener('blur', () => { down = null })
+window.addEventListener('blur', () => {
+  down = null
+  activePointers.clear()
+  multiTouch = false
+})
 
 // 工作状态出现/消退：body class（ink-active/link-selecting/tools-open）与
 // 面板 hidden 的变化驱动——出现即唤出，全部退出且未沉浸时恢复计时
 function onStatesChanged () {
-  if (working()) { clearTimeout(timer); setImmersive(false) }
-  else if (!immersive) schedule()
+  if (working()) {
+    clearTimeout(timer)
+    // 小画板浮在阅读页之上：沉浸态下唤出小画板时不强行弹出底层顶/底栏，收起后无缝续读
+    if (nonScratchWorking()) setImmersive(false)
+  } else if (!immersive) {
+    schedule()
+  }
 }
 if (typeof MutationObserver !== 'undefined') {
   const obs = new MutationObserver(onStatesChanged)

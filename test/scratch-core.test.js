@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   SNAP_RATIOS, DEFAULT_RATIO,
-  shouldOpenFromPull, snapScratchRatio, scratchSheetSize,
+  shouldOpenFromPull, shouldOpenFromTwoFingerSwipe, snapScratchRatio, scratchSheetSize,
   defaultScratchPaper, formatScratchTitle
 } from '../mobile-web/js/mobile/scratch-core.mjs'
 
@@ -12,6 +12,14 @@ test('shouldOpenFromPull：须同时满足下拉位移 ≥24px 且露出比例 �
   assert.equal(shouldOpenFromPull(30, 0.25), false)
   assert.equal(shouldOpenFromPull(24, 0.30), true)
   assert.equal(shouldOpenFromPull(80, 0.50), true)
+})
+
+test('shouldOpenFromTwoFingerSwipe：双指明显向下滑触发，排除短点、横滑与捏合缩放', () => {
+  assert.equal(shouldOpenFromTwoFingerSwipe(60, 10, 5), true)
+  assert.equal(shouldOpenFromTwoFingerSwipe(30, 0, 0), false, '位移不足 48px 不触发')
+  assert.equal(shouldOpenFromTwoFingerSwipe(60, 60, 0), false, '斜向偏横不触发')
+  assert.equal(shouldOpenFromTwoFingerSwipe(60, 5, 65), false, '两指间距变化过大属于捏合缩放，不误触小画板')
+  assert.equal(shouldOpenFromTwoFingerSwipe(-60, 0, 0), false, '上滑不触发')
 })
 
 test('snapScratchRatio：三档停靠吸附、上推收起与甩动偏置', () => {

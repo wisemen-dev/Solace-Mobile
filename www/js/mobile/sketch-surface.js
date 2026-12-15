@@ -10,7 +10,7 @@ import { splitStroke } from './ink-erase.mjs'
 import { encodeStroke, createInkRenderer } from './ink-render.mjs'
 import { drawBackground, normalizeBg } from './sketch-bg.mjs'
 import {
-  fitBoardRect, clampSketchPan, stepPinchPan,
+  fitBoardRect, clampSketchPan, stepPinchPan, smoothSketchPinch,
   rasterDimensions, isNearDefaultView, remapViewOnResize
 } from './sketch-zoom.mjs'
 
@@ -26,11 +26,13 @@ export function createSketchSurface ({
   onDrawMove,
   onViewChange,
   stagePad = 16,
+  fitMode = 'contain',
   allowSwipePage = false,
   allowZoom = false,
   fixedViewport = false
 }) {
   let pageSize = { w: Math.max(1, Number(size?.w) || 1000), h: Math.max(1, Number(size?.h) || 1414) }
+  let curFitMode = fitMode === 'fill-width' ? 'fill-width' : 'contain'
   let curBg = normalizeBg(bg)
   let strokes = []
   let undoStack = []
@@ -59,11 +61,12 @@ export function createSketchSurface ({
   const { paintStroke, paintStrokes } = createInkRenderer(getStroke)
 
   let metrics = { cssW: 300, cssH: 400, W: 300, H: 400, k: 0.3, cssPerUnit: 0.3 }
-  let fit = fitBoardRect(host.clientWidth || 300, host.clientHeight || 400, pageSize.w, pageSize.h, stagePad)
+  let fit = fitBoardRect(host.clientWidth || 300, host.clientHeight || 400, pageSize.w, pageSize.h, stagePad, curFitMode)
   let view = { zoom: 1, panX: fit.centerX, panY: fit.centerY }
   let settledZoom = 1
   let viewInitialized = false
   let pinchNav = null
+  let pinchRaf = 0
   let suppressDrawUntilAllUp = false
   let drawing = null
   let erasing = null
@@ -76,12 +79,14 @@ export function createSketchSurface ({
 
   function emitView () {
     if (!allowZoom || !onViewChange) return
-    const hw = Math.max(1, host.clientWidth || 300)
-    const hh = Math.max(1, host.clientHeight || 400)
+    const hw = Math.max(1, fit.hostW || host.clientWidth || 300)
+    const hh = Math.max(1, fit.hostH || host.clientHeight || 400)
     onViewChange({
       zoom: view.zoom,
       panX: view.panX,
       panY: view.panY,
+      fitMode: curFitMode,
+      overflowsY: fit.baseH > hh + 4,
       isDefault: isNearDefaultView({
         zoom: view.zoom,
         panX: view.panX,
@@ -105,7 +110,8 @@ export function createSketchSurface ({
     stage.style.top = '0px'
     stage.style.width = visW + 'px'
     stage.style.height = visH + 'px'
-    stage.style.transform = `translate3d(${Math.round(view.panX)}px, ${Math.round(view.panY)}px, 0)`
+    stage.style.transform = `translate3d(${view.panX.toFixed(2)}px, ${view.panY.toFixed(2)}px, 0)`
+    stage.classList?.toggle('sketch-stage-bleed', visW >= (fit.hostW || 0) - 2)
     settledZoom = view.zoom
     const { W, H } = rasterDimensions(visW, visH, dpr)
     const sizeChanged = bgCv.width !== W || bgCv.height !== H
@@ -115,6 +121,7 @@ export function createSketchSurface ({
       W,
       H,
       k: W / pageSize.w,
+      ky: H / pageSize.h,
       cssPerUnit: visW / pageSize.w
     }
     if (sizeChanged || forceRedraw) {
@@ -157,6 +164,7 @@ export function createSketchSurface ({
       W,
       H,
       k: W / pageSize.w,
+      ky: H / pageSize.h,
       cssPerUnit: cssW / pageSize.w
     }
   }
@@ -179,7 +187,7 @@ export function createSketchSurface ({
         centerX: fit.centerX,
         centerY: fit.centerY
       })
-      const nextFit = fitBoardRect(hw, hh, pageSize.w, pageSize.h, stagePad)
+      const nextFit = fitBoardRect(hw, hh, pageSize.w, pageSize.h, stagePad, curFitMode)
       if (wasDefault) {
         view = { zoom: 1, panX: nextFit.centerX, panY: nextFit.centerY }
       } else {
@@ -206,13 +214,63 @@ export function createSketchSurface ({
 
   function resetView () {
     if (!allowZoom || destroyed) return
+    cancelPinchRaf()
     pinchNav = null
     const hw = Math.max(1, host.clientWidth || 300)
     const hh = Math.max(1, host.clientHeight || 400)
-    fit = fitBoardRect(hw, hh, pageSize.w, pageSize.h, stagePad)
+    fit = fitBoardRect(hw, hh, pageSize.w, pageSize.h, stagePad, curFitMode)
     view = { zoom: 1, panX: fit.centerX, panY: fit.centerY }
     viewInitialized = true
     applySettledView()
+  }
+
+  function cancelPinchRaf () {
+    if (pinchRaf) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(pinchRaf)
+      pinchRaf = 0
+    }
+  }
+
+  function flushPinchFrame () {
+    pinchRaf = 0
+    if (!pinchNav || destroyed) return
+    const a = pointers.get(pinchNav.ids[0])
+    const b = pointers.get(pinchNav.ids[1])
+    if (!a || !b) return
+    const p1 = { x: a.x - pinchNav.hostLeft, y: a.y - pinchNav.hostTop }
+    const p2 = { x: b.x - pinchNav.hostLeft, y: b.y - pinchNav.hostTop }
+    const raw = {
+      mx: (p1.x + p2.x) * 0.5,
+      my: (p1.y + p2.y) * 0.5,
+      dist: Math.hypot(p1.x - p2.x, p1.y - p2.y)
+    }
+    const sm = smoothSketchPinch(pinchNav.smooth, raw)
+    if (sm === pinchNav.smooth) return
+    pinchNav.smooth = sm
+    const nextView = stepPinchPan({
+      zoom0: pinchNav.zoom0,
+      panX0: pinchNav.panX0,
+      panY0: pinchNav.panY0,
+      m0: pinchNav.m0,
+      d0: pinchNav.d0,
+      p1,
+      p2,
+      m: { x: sm.mx, y: sm.my },
+      d: sm.dist,
+      baseW: fit.baseW,
+      baseH: fit.baseH,
+      hostW: pinchNav.hostW,
+      hostH: pinchNav.hostH
+    })
+    if (
+      Math.abs(nextView.zoom - view.zoom) < 0.0012 &&
+      Math.abs(nextView.panX - view.panX) < 0.25 &&
+      Math.abs(nextView.panY - view.panY) < 0.25
+    ) return
+    view = nextView
+    const relScale = view.zoom / Math.max(0.01, settledZoom)
+    stage.style.transform = `translate3d(${view.panX.toFixed(2)}px, ${view.panY.toFixed(2)}px, 0) scale(${relScale.toFixed(5)})`
+    emitView()
   }
 
   function redrawBg () {
@@ -226,7 +284,7 @@ export function createSketchSurface ({
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, staticCv.width, staticCv.height)
     if (!strokes.length) return
-    paintStrokes(ctx, metrics.k, { x: 0, y: 0, w: staticCv.width, h: staticCv.height }, strokes, true, getHlOff)
+    paintStrokes(ctx, metrics.k, { x: 0, y: 0, w: staticCv.width, h: staticCv.height }, strokes, true, getHlOff, metrics.ky || metrics.k)
   }
 
   function clearLive () {
@@ -249,18 +307,21 @@ export function createSketchSurface ({
       ctx.clearRect(0, 0, liveCv.width, liveCv.height)
     }
     ctx.save()
-    ctx.setTransform(metrics.k, 0, 0, metrics.k, 0, 0)
-    ctx.globalAlpha = d.tool === 'hl' ? 0.35 : 1
+    ctx.setTransform(metrics.k, 0, 0, metrics.ky || metrics.k, 0, 0)
+    ctx.globalAlpha = d.tool === 'hl' ? 0.35 : 0.95
     ctx.fillStyle = d.color
     ctx.strokeStyle = d.color
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
+    const hasQuad = typeof ctx.quadraticCurveTo === 'function'
 
     if (d.pts.length === 1) {
       const p0 = d.pts[0]
       ctx.beginPath()
       ctx.arc(p0.x, p0.y, liveWidth(d, p0) / 2, 0, Math.PI * 2)
       ctx.fill()
+      d.lastMidX = p0.x
+      d.lastMidY = p0.y
       d.drawn = 1
       ctx.restore()
       return
@@ -272,14 +333,25 @@ export function createSketchSurface ({
       ctx.beginPath()
       ctx.arc(p0.x, p0.y, liveWidth(d, p0) / 2, 0, Math.PI * 2)
       ctx.fill()
+      d.lastMidX = p0.x
+      d.lastMidY = p0.y
     }
     for (; i < d.pts.length; i++) {
       const a = d.pts[i - 1], b = d.pts[i]
-      ctx.lineWidth = (liveWidth(d, a) + liveWidth(d, b)) / 2
+      const mx = (a.x + b.x) * 0.5
+      const my = (a.y + b.y) * 0.5
+      ctx.lineWidth = (liveWidth(d, a) + liveWidth(d, b)) * 0.5
       ctx.beginPath()
-      ctx.moveTo(a.x, a.y)
-      ctx.lineTo(b.x, b.y)
+      if (hasQuad) {
+        ctx.moveTo(d.lastMidX ?? a.x, d.lastMidY ?? a.y)
+        ctx.quadraticCurveTo(a.x, a.y, mx, my)
+      } else {
+        ctx.moveTo(a.x, a.y)
+        ctx.lineTo(b.x, b.y)
+      }
       ctx.stroke()
+      d.lastMidX = mx
+      d.lastMidY = my
     }
     d.drawn = d.pts.length
     ctx.restore()
@@ -419,15 +491,24 @@ export function createSketchSurface ({
         const a = pointers.get(ids[0])
         const b = pointers.get(ids[1])
         const hr = host.getBoundingClientRect()
+        const hostW = Math.max(1, host.clientWidth || hr.width || 300)
+        const hostH = Math.max(1, host.clientHeight || hr.height || 400)
         const p1 = { x: a.x - hr.left, y: a.y - hr.top }
         const p2 = { x: b.x - hr.left, y: b.y - hr.top }
+        const m0 = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 }
+        const d0 = Math.hypot(p1.x - p2.x, p1.y - p2.y)
         pinchNav = {
           ids,
           zoom0: view.zoom,
           panX0: view.panX,
           panY0: view.panY,
-          m0: { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 },
-          d0: Math.hypot(p1.x - p2.x, p1.y - p2.y)
+          hostLeft: hr.left,
+          hostTop: hr.top,
+          hostW,
+          hostH,
+          m0,
+          d0,
+          smooth: { mx: m0.x, my: m0.y, dist: d0 }
         }
         e.preventDefault()
         try { eventTarget.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
@@ -497,28 +578,11 @@ export function createSketchSurface ({
     }
     if (pinchNav && pinchNav.ids.includes(e.pointerId)) {
       e.preventDefault()
-      const a = pointers.get(pinchNav.ids[0])
-      const b = pointers.get(pinchNav.ids[1])
-      if (a && b) {
-        const hr = host.getBoundingClientRect()
-        const hw = Math.max(1, host.clientWidth || 300)
-        const hh = Math.max(1, host.clientHeight || 400)
-        view = stepPinchPan({
-          zoom0: pinchNav.zoom0,
-          panX0: pinchNav.panX0,
-          panY0: pinchNav.panY0,
-          m0: pinchNav.m0,
-          d0: pinchNav.d0,
-          p1: { x: a.x - hr.left, y: a.y - hr.top },
-          p2: { x: b.x - hr.left, y: b.y - hr.top },
-          baseW: fit.baseW,
-          baseH: fit.baseH,
-          hostW: hw,
-          hostH: hh
-        })
-        const relScale = view.zoom / Math.max(0.01, settledZoom)
-        stage.style.transform = `translate3d(${view.panX.toFixed(2)}px, ${view.panY.toFixed(2)}px, 0) scale(${relScale.toFixed(5)})`
-        emitView()
+      // 两指事件异步到达：合帧到每 vsync 单次计算，杜绝帧内倍率与中点来回微跳
+      if (typeof requestAnimationFrame === 'function') {
+        if (!pinchRaf) pinchRaf = requestAnimationFrame(flushPinchFrame)
+      } else {
+        flushPinchFrame()
       }
       return
     }
@@ -570,8 +634,8 @@ export function createSketchSurface ({
     const hasHl = strokes.some(s => s.tool === 'hl')
     if (d.tool === 'pen' && !hasHl && staticCv.width && staticCv.height) {
       const ctx = staticCv.getContext('2d')
-      ctx.setTransform(metrics.k, 0, 0, metrics.k, 0, 0)
-      paintStroke(ctx, stroke)
+      ctx.setTransform(metrics.k, 0, 0, metrics.ky || metrics.k, 0, 0)
+      paintStroke(ctx, stroke, metrics.k)
     } else {
       redrawStatic()
     }
@@ -580,15 +644,25 @@ export function createSketchSurface ({
 
   function onUp (e) {
     if (destroyed) return
-    pointers.delete(e.pointerId)
+    const tracked = pointers.get(e.pointerId)
+    if (tracked && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+      tracked.x = e.clientX
+      tracked.y = e.clientY
+    }
     if (e.pointerType === 'pen') penDown = false
 
     if (pinchNav && pinchNav.ids.includes(e.pointerId)) {
+      if (pinchRaf) {
+        cancelPinchRaf()
+        flushPinchFrame()
+      }
+      pointers.delete(e.pointerId)
       pinchNav = null
       applySettledView()
       if (pointers.size === 0) suppressDrawUntilAllUp = false
       return
     }
+    pointers.delete(e.pointerId)
 
     if (swipeNav && swipeNav.ids.includes(e.pointerId)) {
       const dx = swipeNav.lastX - swipeNav.x0
@@ -631,6 +705,7 @@ export function createSketchSurface ({
     penDown = false
     swipeNav = null
     if (pinchNav) {
+      cancelPinchRaf()
       pinchNav = null
       applySettledView()
     }
@@ -692,7 +767,14 @@ export function createSketchSurface ({
     clear,
     resize,
     resetView,
-    getView: () => ({ ...view }),
+    setFitMode (nextMode) {
+      const m = nextMode === 'fill-width' ? 'fill-width' : 'contain'
+      if (m === curFitMode) return
+      curFitMode = m
+      resetView()
+    },
+    getFitMode: () => curFitMode,
+    getView: () => ({ ...view, fitMode: curFitMode }),
     renderThumbnail (maxWidth = 320, override = null) {
       const targetStrokes = override?.strokes ?? strokes
       const targetSize = override?.size ?? pageSize
@@ -723,6 +805,7 @@ export function createSketchSurface ({
     destroy () {
       if (destroyed) return
       destroyed = true
+      cancelPinchRaf()
       cancelInFlight()
       pointers.clear()
       eventTarget.removeEventListener('pointerdown', onDown)

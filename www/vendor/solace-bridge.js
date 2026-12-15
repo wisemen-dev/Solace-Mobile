@@ -3185,7 +3185,7 @@
           if (b.id !== id) throw new Error("\u753B\u677F ID \u4E0D\u4E00\u81F4");
           items.push(toMeta(b));
         } catch (err) {
-          if (err && err.futureVersion) throw err;
+          if (err && err.futureVersion) continue;
           await archiveCorrupt(p, id, raw);
         }
       }
@@ -3319,8 +3319,18 @@
         const p = boardPath(safeId);
         if (!await fs2.exists(p)) throw new Error("\u753B\u677F\u4E0D\u5B58\u5728");
         const raw = await fs2.readFileText(p);
-        const board = JSON.parse(raw);
-        validateBoard(board);
+        let board;
+        try {
+          board = JSON.parse(raw);
+          validateBoard(board);
+          if (board.id !== safeId) throw new Error("\u753B\u677F ID \u4E0D\u4E00\u81F4");
+        } catch (err) {
+          if (err && err.futureVersion) throw err;
+          await archiveCorrupt(p, safeId, raw);
+          idx.boards = idx.boards.filter((b) => b.id !== safeId);
+          await saveIndex(idx);
+          throw new Error("\u753B\u677F\u6587\u4EF6\u5DF2\u635F\u574F\uFF0C\u5DF2\u7559\u6863\u5907\u4EFD\uFF0C\u65E0\u6CD5\u91CD\u547D\u540D");
+        }
         board.title = nextTitle;
         board.updatedAt = now().toISOString();
         await fs2.writeFileAtomicText(p, JSON.stringify(board));

@@ -507,9 +507,10 @@ test('双指捏合：帧末切到变换模式；抬指后按比例重渲染，�
   assert.equal(api.nav().mode, 'transform')
   assert.equal(api.body.style.getPropertyValue('--pz-r'), '1') // 切换瞬间变换是恒等
   assert.equal(host.scrollLeft, 30)
-  // 张到间距 200（×2），中点右移 30、下移 10
+  // 张到间距 200（×2），中点右移 30、下移 10（vsync 合帧后生效）
   api.move(finger(1, -10, 60))
   api.move(finger(2, 190, 60))
+  frame()
   const n = api.nav()
   assert.ok(Math.abs(n.r - 2) < 1e-9)
   assert.ok(Math.abs(n.scale - 2) < 1e-9)
@@ -558,8 +559,10 @@ test('捏合后比例回到切换时的值：只算平移，折算成滚动、�
   assert.equal(api.nav().mode, 'transform')
   api.move(finger(1, 95, 50))
   api.move(finger(2, 245, 50)) // 间距 150（×1.5），中点右移 20
+  frame()
   api.move(finger(1, 120, 60))
   api.move(finger(2, 220, 60)) // 间距合回 100（×1），相对切换时右移 20、下移 10
+  frame()
   assert.ok(Math.abs(api.nav().r - 1) < 1e-9)
   api.up(finger(1, 120, 60))
   assert.equal(zooms.length, 0)
@@ -814,7 +817,7 @@ test('布局事件落在沉浸过渡窗口里：跟随循环不退场，墨迹�
   assert.equal(api.layerEl().style.top, '0px', '跟随循环还在：图层贴着画布')
 })
 
-test('平移约束：缩到比滚动窗口窄时，页面按落定后的摆法（横向居中、纵向贴顶）走，落定后位置不变', async () => {
+test('平移约束：缩到比滚动窗口窄时，页面按落定后的摆法（横纵均居中对齐 margin:auto）走，落定后位置不变', async () => {
   const { api, zooms, host, frame } = await navHarness()
   host.scrollWidth = 136 // 桩的滚动范围跟着布局走：100×100 的页面 + 两侧内距
   host.scrollHeight = 136
@@ -825,23 +828,25 @@ test('平移约束：缩到比滚动窗口窄时，页面按落定后的摆法�
   frame()
   assert.equal(api.nav().mode, 'transform') // 锚点 = 中点相对画布 (32, 32)
   // 合到一半（×0.5），中点想往右下走 (30, 20)：页面比窗口的可用区（100 − 2×18）窄了，
-  // 落定后只能横向居中、纵向贴顶——手势期间就按那个位置摆
+  // 落定后横纵均靠 margin:auto 居中——手势期间就按那个位置摆
   api.move(finger(1, 75, 70))
   api.move(finger(2, 85, 70))
+  frame()
   const n = api.nav()
   assert.ok(Math.abs(n.r - 0.5) < 1e-9)
   assert.ok(Math.abs(n.dx + 9) < 1e-9) // 想走 +30，被约束到 −9：页面左缘 = 18 + (64 − 50) / 2 = 25
-  assert.ok(Math.abs(n.dy + 16) < 1e-9) // 想走 +20，被约束到 −16：页面上缘 = 18
+  assert.ok(Math.abs(n.dy + 9) < 1e-9) // 想走 +20，被约束到 −9：页面上缘 = 18 + (64 − 50) / 2 = 25
   const edgeDuring = [18 + n.dx + (1 - n.r) * 32, 18 + n.dy + (1 - n.r) * 32]
   api.up(finger(1, 75, 70))
   assert.ok(Math.abs(zooms[0] - 0.5) < 1e-9)
-  // 新布局（50×50）装进窗口：滚动被钳到 0，页面横向居中在 25、纵向贴顶 18
+  // 新布局（50×50）装进窗口：滚动被钳到 0，页面横纵均居中在 25
   host.scrollWidth = 86
   host.scrollHeight = 86
   api.canvas().offsetLeft = 25
+  api.canvas().offsetTop = 25
   api.fire('solace-ink-layout', { ...layout, w: 50, h: 50, cssW: 50, cssH: 50 })
   assert.deepEqual([host.scrollLeft, host.scrollTop], [0, 0])
-  assert.deepEqual([25 - host.scrollLeft, 18 - host.scrollTop], edgeDuring, '落定不跳：页面左上角与手势中重合')
+  assert.deepEqual([25 - host.scrollLeft, 25 - host.scrollTop], edgeDuring, '落定不跳：页面左上角与手势中重合')
 })
 
 test('页面居中在半像素上：合回基线后图层按精确位置摆；放大到上限落定，页面位置与手势中一致（不跳）', async () => {
@@ -881,6 +886,7 @@ test('页面居中在半像素上：合回基线后图层按精确位置摆；�
   frame()
   api.move(finger(1, 375, 140))
   api.move(finger(2, 465, 140)) // 间距 90（×1.5），中点上移 10
+  frame()
   const n = api.nav()
   // 横向：放大后仍装得进可用区，按落定后的居中位置摆（页面左缘 = 18 + (965 − 600) / 2 = 200.5）；纵向跟手
   assert.ok(Math.abs(n.dx + 40.25) < 1e-9)
@@ -2416,7 +2422,7 @@ test('board-library.js：运行时在 #topbarMoreMenu 首项注入 #btnBoards（
   runInNewContext(source.replace(/^export /gm, ''), {
     window: win, document: doc, localStorage: { getItem: () => null, setItem () {} },
     askChoice: async () => null, askConfirm: async () => null, askText: async () => null,
-    esc: s => String(s), fmtRel: () => '刚刚', openBoardEditor () {}, ...sketchBg, ...boardTitle
+    esc: s => String(s), fmtRel: () => '刚刚', openBoardEditor () {}, ...sketchBg, ...boardTitle, ...sketchZoom
   })
   assert.equal(menu.children.length, 2)
   assert.equal(menu.children[0].id, 'btnBoards', '「✎ 画板」应插入溢出菜单首项')
@@ -2591,13 +2597,17 @@ test('scratch-pad.js：把手显隐、轻点展开/退出标注收起、清空�
   assert.equal(panel.hidden, true, '保存后应自动收起草稿')
   assert.equal(docBody.classList.contains('scratch-open'), false)
 
-  // 再次展开后退出手写标注：草稿自动收起
+  // 与画笔解耦：退出手写标注时草稿不强关，关闭阅读预览才收起
   tab.dispatchEvent({ type: 'pointerdown', pointerId: 2, clientX: 500, clientY: 60, preventDefault () {}, stopPropagation () {} })
   tab.dispatchEvent({ type: 'pointerup', pointerId: 2, clientX: 500, clientY: 60 })
   assert.equal(docBody.classList.contains('scratch-open'), true)
   win.inkActive = false
   obsCb?.()
-  assert.equal(docBody.classList.contains('scratch-open'), false)
+  assert.equal(docBody.classList.contains('scratch-open'), true, '退出画笔标注不应强行关闭小画板')
+  assert.equal(panel.hidden, false)
+  overlay.hidden = true
+  win.dispatchEvent({ type: 'solace-ink-close' })
+  assert.equal(docBody.classList.contains('scratch-open'), false, '关闭阅读预览应自动收起小画板')
   assert.equal(panel.hidden, true)
   assert.equal(tab.hidden, true)
   assert.equal(typeof win.__scratchClose, 'function')
@@ -2932,4 +2942,841 @@ test('board-editor.js：书写远离底栏时不闪动；邻近底栏连写期�
   assert.equal(toolbarNode.hidden, false)
   assert.equal(fabNode.hidden, true)
   assert.equal(stageHost.id, 'boardStageHost')
+})
+
+test('board-editor.js：openBoardEditor 防重入、写失败重排重试、关闭写失败弹窗保护不静默丢稿', async () => {
+  const edSrc = readFileSync(new URL('../mobile-web/js/mobile/board-editor.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replace(/^export /gm, '')
+
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
+    const listeners = new Map()
+    const node = {
+      tag, id, hidden: false, disabled: false, open: false, textContent: '', value: '',
+      dataset: {}, children: [], classList: stubClassList(), style: stubStyle(),
+      showModal () { node.open = true; showModalCalls++ },
+      close () { node.open = false },
+      setAttribute () {}, getAttribute () { return null },
+      appendChild (c) { node.children.push(c); if (c.id) byId.set(c.id, c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      querySelector (s) {
+        if (s.includes('.ink-dot')) return dotNode
+        if (s.includes('.ink-wl')) return wlNode
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+        return null
+      },
+      querySelectorAll () { return [] },
+      closest () { return null },
+      getBoundingClientRect () { return { left: 0, top: 0, right: 800, bottom: 760, width: 800, height: 760 } }
+    }
+    if (id) byId.set(id, node)
+    return node
+  }
+  const dotNode = makeNode('span')
+  const wlNode = makeNode('span')
+  for (const id of [
+    'boardEditorDialog', 'btnBoardBack', 'boardEdTitle', 'btnBoardZoom', 'btnBoardBg',
+    'boardBgPop', 'btnBoardPrevPage', 'boardPageInd', 'btnBoardNextPage', 'btnBoardAddPage',
+    'btnBoardMore', 'boardMorePop', 'btnBoardDelPage', 'btnBoardMoveUp', 'btnBoardMoveDown',
+    'btnBoardFlipSize', 'btnBoardUndo', 'btnBoardRedo', 'btnBoardColor', 'boardPalette',
+    'btnBoardWidth', 'boardWidths', 'btnBoardClear', 'btnBoardCollapse', 'btnBoardFab',
+    'boardFabIco', 'boardFabDot', 'boardToolbar', 'boardStageHost'
+  ]) makeNode('div', id)
+
+  const dlgNode = byId.get('boardEditorDialog')
+  Object.defineProperty(dlgNode, 'innerHTML', { set () {}, get () { return '' } })
+  const backBtn = byId.get('btnBoardBack')
+  const readGate = deferred()
+  let showModalCalls = 0
+  let createSurfaceCalls = 0
+  let destroySurfaceCalls = 0
+  let writeFails = true
+  let writeCalls = 0
+  let confirmReply = null
+  const confirmTitles = []
+  const timers = new Map()
+  let timerSeq = 1
+  const strokeList = [{ tool: 'pen', color: '#212529', width: 2.5, pressure: 0, pts: [1, 1, 2, 2] }]
+  let surfCfg = null
+
+  const win = {
+    solace: {
+      readBoard: async (id) => {
+        await readGate.promise
+        return {
+          id, version: 1, title: '测试板',
+          bg: { pattern: 'dot', paper: 'ivory', spacing: 24 },
+          size: { w: 1000, h: 1414 },
+          pages: [{ strokes: [] }]
+        }
+      },
+      writeBoard: async () => {
+        writeCalls++
+        if (writeFails) throw new Error('ENOSPC')
+        return true
+      },
+      setBoardThumb: async () => true,
+      listBoards: async () => []
+    },
+    addEventListener () {}, removeEventListener () {}, dispatchEvent () {}, toast () {}
+  }
+
+  const mod = runInNewContext(`${edSrc}\n;({ openBoardEditor, flushSave })`, {
+    window: win,
+    document: { body: { appendChild: c => c, addEventListener () {}, classList: stubClassList() }, getElementById: id => byId.get(id) || null, createElement: t => makeNode(t) },
+    console,
+    localStorage: { getItem: () => null, setItem () {} },
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    setTimeout (fn, ms) { const id = timerSeq++; timers.set(id, { fn, ms }); return id },
+    clearTimeout (id) { timers.delete(id) },
+    requestAnimationFrame: fn => fn(),
+    cancelAnimationFrame () {},
+    askChoice: async () => null,
+    askConfirm: async (opt) => { confirmTitles.push(opt.title); return confirmReply },
+    askText: async () => null,
+    createSketchSurface (cfg) {
+      createSurfaceCalls++
+      surfCfg = cfg
+      return {
+        setPage () {}, getPage: () => strokeList.slice(), setBg () {}, setSize () {},
+        getHistory: () => ({ undo: [], redo: [] }), setHistory () {},
+        canUndo: () => false, canRedo: () => false,
+        resize () {}, resetView () {}, destroy () { destroySurfaceCalls++ }, renderThumbnail: () => 'data:image/jpeg;base64,AA=='
+      }
+    },
+    ...sketchBg, ...sketchZoom, ...boardTitle
+  })
+
+  // 1. 并发连点 openBoardEditor：防重入只打开一次
+  const p1 = mod.openBoardEditor(ID)
+  const p2 = mod.openBoardEditor(ID)
+  readGate.resolve()
+  await Promise.all([p1, p2])
+  assert.equal(showModalCalls, 1, '并发 openBoardEditor 只能 showModal 一次')
+  assert.equal(createSurfaceCalls, 1, '并发 openBoardEditor 只能创建一次 surface')
+
+  // 2. 落笔后写失败：必须重排重试定时器（不让 dirty 卡死）
+  surfCfg.onChange()
+  const ok1 = await mod.flushSave()
+  assert.equal(ok1, false)
+  assert.equal(writeCalls, 1)
+  assert.ok([...timers.values()].some(t => t.ms >= 3000), '写失败后必须重排重试定时器')
+
+  // 3. 关闭时写仍失败：弹确认框；用户取消则留在画板且不销毁 surface
+  confirmReply = null
+  backBtn.dispatchEvent({ type: 'click' })
+  await settle()
+  assert.equal(confirmTitles.length, 1)
+  assert.match(confirmTitles[0], /保存失败/)
+  assert.equal(dlgNode.open, true, '取消放弃退出时画板应保持打开')
+  assert.equal(destroySurfaceCalls, 0, '留在画板不得销毁 surface 丢弃未保存笔迹')
+
+  // 4. 用户确认放弃后才真正关闭
+  confirmReply = { ok: true, checked: false }
+  backBtn.dispatchEvent({ type: 'click' })
+  await settle()
+  assert.equal(dlgNode.open, false)
+  assert.equal(destroySurfaceCalls, 1)
+})
+
+test('board-library.js：新建画板按钮在 await createBoard 期间防重入并禁用', async () => {
+  const source = readFileSync(new URL('../mobile-web/js/mobile/board-library.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replace(/^export /gm, '')
+
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
+    const listeners = new Map()
+    const node = {
+      tag, id, hidden: false, disabled: false, open: false, textContent: '', value: '', placeholder: '',
+      dataset: {}, children: [], classList: stubClassList(), style: stubStyle(),
+      get firstElementChild () { return node.children[0] || null },
+      get firstChild () { return node.children[0] || null },
+      showModal () { node.open = true },
+      close () { node.open = false },
+      setAttribute () {},
+      appendChild (c) { node.children.push(c); return c },
+      insertBefore (c) { node.children.push(c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      querySelector (s) { return s.startsWith('#') ? (byId.get(s.slice(1)) || null) : null },
+      querySelectorAll () { return [] },
+      getContext: () => ({ fillStyle: '', strokeStyle: '', lineWidth: 1, save () {}, restore () {}, setTransform () {}, clearRect () {}, fillRect () {}, beginPath () {}, moveTo () {}, lineTo () {}, arc () {}, stroke () {}, fill () {} })
+    }
+    if (id) byId.set(id, node)
+    return node
+  }
+  const newDlg = makeNode('dialog', 'boardNewDialog')
+  Object.defineProperty(newDlg, 'innerHTML', { set () {}, get () { return '' } })
+  for (const id of ['btnBoardNewClose', 'btnBoardNewCancel', 'btnBoardNewCreate', 'boardNewTitle', 'boardNewTitleHint', 'boardNewPreview', 'boardNewPattern', 'boardNewPaper', 'boardNewSpacing']) {
+    makeNode('div', id)
+  }
+  const createBtn = byId.get('btnBoardNewCreate')
+  const gate = deferred()
+  let createCalls = 0
+  const win = {
+    innerWidth: 1000, innerHeight: 800,
+    addEventListener () {}, toast () {},
+    solace: {
+      listBoards: async () => [],
+      createBoard: async (p) => { createCalls++; await gate.promise; return { id: ID, title: p.title || '未命名画板' } }
+    }
+  }
+  const mod = runInNewContext(`${source}\n;({ openNewBoardDialog })`, {
+    window: win,
+    document: { body: { appendChild: c => c }, getElementById: id => byId.get(id) || null, createElement: t => makeNode(t) },
+    localStorage: { getItem: () => null, setItem () {} },
+    askChoice: async () => null, askConfirm: async () => null, askText: async () => null,
+    esc: s => String(s), fmtRel: () => '刚刚', openBoardEditor () {}, ...sketchBg, ...boardTitle, ...sketchZoom
+  })
+
+  mod.openNewBoardDialog()
+  const c1 = createBtn.onclick()
+  assert.equal(createBtn.disabled, true, 'createBoard 在途期间按钮应禁用')
+  const c2 = createBtn.onclick()
+  gate.resolve()
+  await Promise.all([c1, c2])
+  assert.equal(createCalls, 1, '连续双击创建按钮不得创建两份画板')
+  assert.equal(createBtn.disabled, false, '创建结束后应恢复按钮状态')
+})
+
+test('scratch-pad.js：首次读盘整体保护 bg/size/strokes，存为画板期间新笔画不被清空', async () => {
+  const scratchSrc = readFileSync(new URL('../mobile-web/js/mobile/scratch-pad.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
+    const listeners = new Map()
+    const node = {
+      tag, id, hidden: false, disabled: false, textContent: '', value: '',
+      dataset: {}, children: [], classList: stubClassList(), style: stubStyle(),
+      setAttribute () {}, getAttribute () { return null },
+      appendChild (c) { node.children.push(c); if (c.id) byId.set(c.id, c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      querySelector (s) {
+        if (s.includes('.ink-dot')) return dotNode
+        if (s.includes('.ink-wl')) return wlNode
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+        if (s === '.scratch-stage-host') return stageHost
+        if (s === '.scratch-grip') return gripNode
+        return null
+      },
+      querySelectorAll (s) {
+        if (s === '.scratch-tool') return [penBtn, eraserBtn]
+        return []
+      },
+      closest () { return null }
+    }
+    if (id) byId.set(id, node)
+    return node
+  }
+  const overlay = makeNode('div', 'previewOverlay')
+  const titleEl = makeNode('span', 'previewTitle'); titleEl.textContent = '算法导论'
+  const pageJump = makeNode('input', 'pageJump'); pageJump.value = '9'
+  const stageHost = makeNode('div')
+  const gripNode = makeNode('div')
+  const dotNode = makeNode('span')
+  const wlNode = makeNode('span')
+  const penBtn = makeNode('button'); penBtn.dataset = { tool: 'pen' }
+  const eraserBtn = makeNode('button'); eraserBtn.dataset = { tool: 'eraser' }
+  for (const id of [
+    'btnScratchUndo', 'btnScratchRedo', 'btnScratchColor', 'btnScratchWidth',
+    'btnScratchBg', 'btnScratchClear', 'btnScratchSave', 'btnScratchHide',
+    'scratchUndoPill', 'btnScratchQuickUndo', 'scratchPalette', 'scratchWidths', 'scratchBgPop'
+  ]) makeNode('button', id)
+  const saveBtn = byId.get('btnScratchSave')
+
+  const readGate = deferred()
+  const createGate = deferred()
+  let setBgCalls = 0
+  let setSizeCalls = 0
+  let clearScratchCalls = 0
+  let createBoardCalls = 0
+  let surfaceStrokes = []
+  let surfaceCfg = null
+  const docBody = makeNode('body')
+  const win = makeNode('window')
+  win.innerWidth = 1000; win.innerHeight = 1400
+  win.inkActive = true
+  win.__inkPenState = () => ({ color: '#e03131', width: 2.5 })
+  win.toast = () => {}
+  win.solace = {
+    readScratch: async () => {
+      await readGate.promise
+      return {
+        version: 1,
+        bg: { pattern: 'grid', paper: 'slate', spacing: 32 },
+        size: { w: 1000, h: 600 },
+        strokes: [{ tool: 'pen', color: '#f1f3f5', width: 2.5, pressure: 0, pts: [0, 0, 5, 5] }]
+      }
+    },
+    writeScratch: async () => true,
+    clearScratch: async () => { clearScratchCalls++; return true },
+    createBoard: async (p) => { createBoardCalls++; await createGate.promise; return { id: ID, ...p } },
+    setBoardThumb: async () => true
+  }
+
+  const makePanel = (tag) => {
+    const n = makeNode(tag)
+    Object.defineProperty(n, 'innerHTML', { set () {}, get () { return '' } })
+    return n
+  }
+  runInNewContext(scratchSrc, {
+    window: win,
+    document: { body: docBody, documentElement: { dataset: { theme: 'paper' } }, getElementById: id => byId.get(id) || null, createElement: t => makePanel(t) },
+    console,
+    localStorage: { getItem: () => null, setItem () {} },
+    setTimeout: () => 1, clearTimeout () {},
+    performance: { now: () => 1000 },
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    MutationObserver: class { observe () {} },
+    createSketchSurface: (cfg) => {
+      surfaceCfg = cfg
+      return {
+        setPage (s) { surfaceStrokes = s.slice() },
+        getPage () { return surfaceStrokes.slice() },
+        setBg () { setBgCalls++ },
+        setSize () { setSizeCalls++ },
+        resize () {}, canUndo: () => false, canRedo: () => false,
+        renderThumbnail: () => 'data:image/jpeg;base64,AA=='
+      }
+    },
+    ...sketchBg, ...scratchCore
+  })
+
+  const tab = byId.get('scratchTab')
+  const panel = byId.get('scratchPanel')
+  // 打开草稿（此时 readScratch 挂在 readGate 上尚未返回）
+  tab.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: 500, clientY: 60, preventDefault () {}, stopPropagation () {} })
+  tab.dispatchEvent({ type: 'pointerup', pointerId: 1, clientX: 500, clientY: 60 })
+
+  // 1. 用户在 readScratch 返回前抢先落笔：盘上旧 bg/size/strokes 均不得覆盖
+  const s1 = { tool: 'pen', color: '#212529', width: 2.5, pressure: 0, pts: [1, 1, 2, 2] }
+  surfaceStrokes = [s1]
+  surfaceCfg.onChange(surfaceStrokes)
+  readGate.resolve()
+  await settle()
+  assert.equal(setBgCalls, 0, '抢先落笔后盘上旧 bg 不得覆盖当前画布')
+  assert.equal(setSizeCalls, 0, '抢先落笔后盘上旧 size 不得覆盖当前画布')
+  assert.equal(surfaceStrokes.length, 1)
+
+  // 2. 点击「存为画板」（createBoard 挂起期间）：双击不重入，且期间新增笔画 s2 必须保留
+  saveBtn.dispatchEvent({ type: 'click' })
+  saveBtn.dispatchEvent({ type: 'click' })
+  assert.equal(createBoardCalls, 1, '存为画板在途期间应防重入')
+  const s2 = { tool: 'pen', color: '#e03131', width: 2.5, pressure: 0, pts: [9, 9, 10, 10] }
+  surfaceStrokes = [s1, s2]
+  surfaceCfg.onChange(surfaceStrokes)
+  createGate.resolve()
+  await settle()
+  assert.equal(clearScratchCalls, 0, '保存期间有新笔画时不得调用 clearScratch')
+  assert.equal(panel.hidden, false, '保存期间有新笔画时不得关闭草稿抽屉')
+  assert.equal(surfaceStrokes.length, 1, '已保存的 s1 应移出，新增笔画 s2 必须保留')
+  assert.equal(surfaceStrokes[0], s2)
+})
+
+test('immersive.js：双指轻点正文中心区不得切换沉浸，抬起后单指轻点恢复正常', () => {
+  const h = immersiveHarness()
+  h.api.open()
+  const host = h.element('previewBody')
+  const r = host.getBoundingClientRect()
+  const cx = r.left + r.width * 0.5
+  const cy = r.top + r.height * 0.5
+
+  // 第一指落下 → 第二指落下 → 两指先后抬起：不得切入沉浸
+  host.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: cx, clientY: cy })
+  host.dispatchEvent({ type: 'pointerdown', pointerId: 2, clientX: cx + 20, clientY: cy })
+  host.dispatchEvent({ type: 'pointerup', pointerId: 2, clientX: cx + 20, clientY: cy })
+  host.dispatchEvent({ type: 'pointerup', pointerId: 1, clientX: cx, clientY: cy })
+  assert.equal(h.api.isOn(), false, '双指轻点中区不得误切沉浸')
+
+  // 全部抬起后，下一次单指轻点中区应正常进入沉浸
+  host.dispatchEvent({ type: 'pointerdown', pointerId: 3, clientX: cx, clientY: cy })
+  host.dispatchEvent({ type: 'pointerup', pointerId: 3, clientX: cx, clientY: cy })
+  assert.equal(h.api.isOn(), true, '双指结束后单指轻点应正常切换沉浸')
+})
+
+test('scratch-pad.js：沉浸阅读态（非画笔态）下双指下滑直接呼出小画板，且不破坏底层沉浸态', async () => {
+  // 1. immersive.js：已在沉浸态时打开小画板不强行弹出顶/底栏
+  const imm = immersiveHarness()
+  imm.api.open()
+  imm.api.enterNow()
+  assert.equal(imm.api.isOn(), true)
+  imm.context.document.body.classList.add('scratch-open')
+  imm.context.window.dispatchEvent({ type: 'solace-ink-layout', detail: { page: 12 } })
+  // 模拟 MutationObserver 回调 onStatesChanged
+  const imm2 = uiHarness('immersive', `({
+    setImm(v) { setImmersive(v) },
+    isOn: () => immersive,
+    triggerState: () => onStatesChanged()
+  })`, {})
+  imm2.element('previewOverlay').hidden = false
+  imm2.element('tocPanel').hidden = true
+  imm2.element('notesPanel').hidden = true
+  imm2.api.setImm(true)
+  imm2.context.document.body.classList.add('scratch-open')
+  imm2.api.triggerState()
+  assert.equal(imm2.api.isOn(), true, '沉浸态下拉小画板时底层应维持沉浸，不闪出顶/底栏')
+
+  // 2. scratch-pad.js：阅读态（inkActive=false）双指下滑 #previewBody 立即展开草稿抽屉
+  const scratchSrc = readFileSync(new URL('../mobile-web/js/mobile/scratch-pad.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
+    const listeners = new Map()
+    const node = {
+      tag, id, hidden: false, disabled: false, textContent: '', value: '',
+      dataset: {}, children: [], classList: stubClassList(), style: stubStyle(),
+      setAttribute () {}, getAttribute () { return null },
+      appendChild (c) { node.children.push(c); if (c.id) byId.set(c.id, c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      querySelector (s) {
+        if (s.includes('.ink-dot')) return dotNode
+        if (s.includes('.ink-wl')) return wlNode
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+        if (s === '.scratch-stage-host') return stageHost
+        if (s === '.scratch-grip') return gripNode
+        return null
+      },
+      querySelectorAll () { return [] },
+      closest () { return null }
+    }
+    if (id) byId.set(id, node)
+    return node
+  }
+  const overlay = makeNode('div', 'previewOverlay')
+  const previewBody = makeNode('div', 'previewBody')
+  const tocPanel = makeNode('div', 'tocPanel'); tocPanel.hidden = true
+  const notesPanel = makeNode('div', 'notesPanel'); notesPanel.hidden = true
+  const stageHost = makeNode('div')
+  const gripNode = makeNode('div')
+  const dotNode = makeNode('span')
+  const wlNode = makeNode('span')
+  for (const id of [
+    'btnScratchUndo', 'btnScratchRedo', 'btnScratchColor', 'btnScratchWidth',
+    'btnScratchBg', 'btnScratchClear', 'btnScratchSave', 'btnScratchHide',
+    'scratchUndoPill', 'btnScratchQuickUndo', 'scratchPalette', 'scratchWidths', 'scratchBgPop'
+  ]) makeNode('button', id)
+  const docBody = makeNode('body')
+  docBody.classList.add('preview-immersive')
+  const win = makeNode('window')
+  win.innerWidth = 800; win.innerHeight = 1200
+  win.inkActive = false
+  win.toast = () => {}
+  win.solace = { readScratch: async () => ({ version: 1, strokes: [] }), writeScratch: async () => true, clearScratch: async () => true }
+  const makePanel = (t) => { const n = makeNode(t); Object.defineProperty(n, 'innerHTML', { set () {}, get () { return '' } }); return n }
+  runInNewContext(scratchSrc, {
+    window: win,
+    document: { body: docBody, documentElement: { dataset: { theme: 'paper' } }, getElementById: id => byId.get(id) || null, querySelector: () => null, createElement: t => makePanel(t) },
+    console, localStorage: { getItem: () => null, setItem () {} },
+    setTimeout: () => 1, clearTimeout () {}, performance: { now: () => 1000 },
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    MutationObserver: class { observe () {} },
+    createSketchSurface: () => ({ setPage () {}, getPage: () => [], setBg () {}, setSize () {}, resize () {}, canUndo: () => false, canRedo: () => false }),
+    ...sketchBg, ...scratchCore
+  })
+
+  const tab = byId.get('scratchTab')
+  const panel = byId.get('scratchPanel')
+  assert.equal(tab.hidden, false, '非画笔态阅读预览下顶部把手也应可见')
+  let prevented = false
+  previewBody.dispatchEvent({ type: 'touchstart', touches: [{ clientX: 300, clientY: 200 }, { clientX: 420, clientY: 200 }] })
+  previewBody.dispatchEvent({
+    type: 'touchmove',
+    touches: [{ clientX: 302, clientY: 280 }, { clientX: 422, clientY: 280 }],
+    preventDefault () { prevented = true }
+  })
+  previewBody.dispatchEvent({ type: 'touchend', touches: [] })
+  assert.equal(prevented, true)
+  assert.equal(panel.hidden, false, '沉浸阅读态双指下滑应直接呼出小画板')
+  assert.equal(docBody.classList.contains('scratch-open'), true)
+  assert.equal(overlay.hidden, false)
+})
+
+test('mobile.js：退出画笔与旋屏自动适应 + 封面长按拦截原生拖拽并进入批量勾选', () => {
+  const mobSrc = readFileSync(new URL('../mobile-web/js/mobile/mobile.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replace(/^import ['"][^'"]+['"]\r?\n/gm, '')
+
+  const byId = new Map()
+  const makeEl = (id = '') => {
+    const listeners = new Map()
+    const el = {
+      id, hidden: false, disabled: false, value: '', textContent: '',
+      scrollWidth: 800, clientWidth: 800, scrollLeft: 120, scrollTop: 80,
+      dataset: {}, classList: stubClassList(), style: stubStyle(),
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) {
+        ev.target ||= el
+        for (const fn of listeners.get(ev.type) || []) fn(ev)
+      },
+      click () { el.dispatchEvent({ type: 'click', preventDefault () {}, stopPropagation () {} }) },
+      querySelector (s) {
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+        if (s.includes('.doc-cover')) return coverEl
+        return null
+      },
+      querySelectorAll () { return [] },
+      appendChild (c) { return c },
+      closest (s) {
+        if (s === '.doc-card' || s === '#docGrid .doc-card') return cardEl
+        return null
+      },
+      getBoundingClientRect () { return { left: 0, top: 0, width: win.innerWidth, height: win.innerHeight } }
+    }
+    if (id) byId.set(id, el)
+    return el
+  }
+  const previewOverlay = makeEl('previewOverlay')
+  const previewBody = makeEl('previewBody')
+  const zoomFitBtn = makeEl('btnZoomFit')
+  const docGrid = makeEl('docGrid')
+  const btnBatch = makeEl('btnBatch')
+  const sidebar = makeEl('sidebar')
+  const drawerBackdrop = makeEl('drawerBackdrop')
+  makeEl('btnNextPage'); makeEl('btnPrevPage'); makeEl('btnDrawer')
+  const cardEl = makeEl('card1'); cardEl.dataset.id = ID
+  const coverEl = makeEl('cover1')
+
+  let zoomFitClicks = 0
+  zoomFitBtn.addEventListener('click', () => {
+    zoomFitClicks++
+    zoomFitBtn.classList.toggle('on')
+  })
+  let batchEntered = 0
+  btnBatch.addEventListener('click', () => {
+    batchEntered++
+    docGrid.classList.add('batch-mode')
+  })
+  let coverClicked = 0
+  coverEl.addEventListener('click', () => { coverClicked++ })
+
+  const timers = new Map()
+  let tSeq = 1
+  const docListeners = new Map()
+  const win = makeEl('window')
+  win.innerWidth = 800; win.innerHeight = 1200
+  win.matchMedia = () => ({ matches: false, addEventListener () {} })
+  win.toast = () => {}
+  const zoomedScales = []
+  win.__previewZoomTo = (s) => { zoomedScales.push(s); return true }
+  const docBody = makeEl('body')
+  const doc = {
+    body: docBody, hidden: false,
+    getElementById: id => byId.get(id) || null,
+    querySelector (s) {
+      if (s === '.sidebar') return sidebar
+      if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+      return null
+    },
+    querySelectorAll () { return [] },
+    createElement () {
+      const n = makeEl()
+      Object.defineProperty(n, 'innerHTML', { set () {}, get () { return '' } })
+      n.querySelector = (s) => byId.get(s.slice(1)) || makeEl(s.slice(1))
+      return n
+    },
+    addEventListener (t, fn) { const l = docListeners.get(t) || []; l.push(fn); docListeners.set(t, l) },
+    dispatchEvent (ev) { for (const fn of docListeners.get(ev.type) || []) fn(ev) }
+  }
+
+  runInNewContext(mobSrc, {
+    window: win, document: doc, console, navigator: {},
+    getComputedStyle: () => ({ paddingLeft: '0px' }),
+    setTimeout (fn, ms) { const id = tSeq++; timers.set(id, { fn, ms }); return id },
+    clearTimeout (id) { timers.delete(id) },
+    setInterval: () => 1, clearInterval () {},
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    askConfirm: async () => true
+  })
+
+  // 1. 竖屏退出画笔：此前为手动 250%（.on），自动切回满宽适应并清零 scrollLeft
+  zoomFitBtn.classList.add('on')
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: ID, page: 1, baseW: 595, baseH: 842, cssW: 1480, cssH: 2100 } })
+  assert.equal(win.__mobileAutoFit('ink-exit'), true)
+  assert.equal(zoomFitClicks, 1)
+  assert.equal(previewBody.scrollLeft, 0)
+
+  // 2. 旋屏至横屏（1200x760）：按宽铺满（恢复原约 180% 宽幅阅读），不再缩成按高适应（73%）
+  win.innerWidth = 1200; win.innerHeight = 760
+  zoomFitBtn.classList.add('on')
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: ID, page: 1, baseW: 595, baseH: 842, cssW: 434, cssH: 615 } })
+  win.dispatchEvent({ type: 'resize' })
+  const orientTimer = [...timers.values()].find(t => t.ms >= 140 && t.ms <= 200)
+  assert.ok(orientTimer, '旋屏应触发延迟重适应')
+  orientTimer.fn()
+  assert.equal(zoomedScales.length, 0, '横屏不应调用 __previewZoomTo 缩成按高整页适应')
+  assert.equal(zoomFitClicks, 2, '横屏应通过 #btnZoomFit 切回按宽铺满（width 模式）')
+  assert.equal(zoomFitBtn.classList.contains('on'), false, '横屏按宽铺满后应回到自动适应态')
+
+  // 3. 封面卡长按：原生 dragstart/contextmenu 被屏蔽，450ms 自动进批量并勾选当前书，松手合成 click 被吞
+  let dragPrevented = false, dragStopped = false
+  docGrid.dispatchEvent({
+    type: 'dragstart', target: cardEl,
+    preventDefault () { dragPrevented = true },
+    stopPropagation () { dragStopped = true }
+  })
+  assert.equal(dragPrevented && dragStopped, true, '封面卡必须拦截桌面原生 dragstart 防卡灰')
+
+  let ctxPrevented = false
+  docGrid.dispatchEvent({ type: 'contextmenu', target: cardEl, preventDefault () { ctxPrevented = true } })
+  assert.equal(ctxPrevented, true, '封面卡必须屏蔽长按系统菜单')
+
+  docGrid.dispatchEvent({ type: 'pointerdown', pointerId: 1, button: 0, clientX: 100, clientY: 100, target: cardEl })
+  const lpTimer = [...timers.values()].find(t => t.ms === 450)
+  assert.ok(lpTimer, '封面卡长按应启动 450ms 定时器')
+  lpTimer.fn()
+  assert.equal(batchEntered, 1, '长按 450ms 应进入批量模式')
+  assert.equal(coverClicked, 1, '长按进入批量后应自动勾选当前书')
+
+  let synthPrevented = false, synthStopped = false
+  doc.dispatchEvent({
+    type: 'click', target: cardEl,
+    preventDefault () { synthPrevented = true },
+    stopPropagation () { synthStopped = true }
+  })
+  assert.equal(synthPrevented && synthStopped, true, '长按松手后的合成 click 必须被吞掉')
+  assert.equal(previewOverlay.hidden, false)
+  assert.equal(drawerBackdrop.hidden, false)
+})
+
+test('退出沉浸式：竖屏顶底栏弹出时按顶底栏间可视区域整页适应，重进沉浸恢复满宽，且小画板把手无向下箭头', () => {
+  // 1. immersive.js：切换沉浸时派发 solace-preview-follow 与 solace-immersive-change
+  const imm = immersiveHarness()
+  const events = []
+  imm.context.window.addEventListener('solace-preview-follow', () => events.push('follow'))
+  imm.context.window.addEventListener('solace-immersive-change', (e) => events.push(`imm:${e.detail.immersive}`))
+  imm.api.open()
+  imm.api.enterNow()
+  imm.api.tap(0.5, 0.5) // 退出沉浸
+  assert.deepEqual(events, ['follow', 'imm:true', 'follow', 'imm:false'])
+
+  // 2. mobile.js：竖屏（708x1120）非沉浸态有顶底栏内距（top=90, bottom=86 → 可视高 944）时，
+  //    退出沉浸按 944/842 整页适配不被顶底栏遮挡；重进沉浸（padding=0）恢复满宽 width
+  const mobSrc = readFileSync(new URL('../mobile-web/js/mobile/mobile.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replace(/^import ['"][^'"]+['"]\r?\n/gm, '')
+  const byId = new Map()
+  const makeEl = (id = '') => {
+    const listeners = new Map()
+    const el = {
+      id, hidden: false, disabled: false, value: '', textContent: '',
+      scrollWidth: 708, clientWidth: 708, scrollLeft: 0, scrollTop: 0,
+      dataset: {}, classList: stubClassList(), style: stubStyle(),
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { ev.target ||= el; for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      click () { el.dispatchEvent({ type: 'click', preventDefault () {}, stopPropagation () {} }) },
+      querySelector (s) { return s.startsWith('#') ? byId.get(s.slice(1)) || null : null },
+      querySelectorAll () { return [] },
+      appendChild (c) { return c },
+      closest () { return null },
+      getBoundingClientRect () { return { left: 0, top: 0, width: win.innerWidth, height: win.innerHeight } }
+    }
+    if (id) byId.set(id, el)
+    return el
+  }
+  makeEl('previewOverlay')
+  makeEl('previewBody')
+  const zoomFitBtn = makeEl('btnZoomFit')
+  makeEl('btnZoomIn'); makeEl('btnZoomOut')
+  makeEl('btnNextPage'); makeEl('btnPrevPage'); makeEl('btnDrawer'); makeEl('drawerBackdrop'); makeEl('docGrid')
+  const sidebar = makeEl('sidebar')
+  let fitClicks = 0
+  zoomFitBtn.addEventListener('click', () => { fitClicks++; zoomFitBtn.classList.toggle('on') })
+  const win = makeEl('window')
+  win.innerWidth = 708; win.innerHeight = 1120
+  win.matchMedia = () => ({ matches: false, addEventListener () {} })
+  win.toast = () => {}
+  const zoomed = []
+  win.__previewZoomTo = (s) => { zoomed.push(s); zoomFitBtn.classList.add('on'); return true }
+  const docBody = makeEl('body')
+  const doc = {
+    body: docBody, hidden: false,
+    getElementById: id => byId.get(id) || null,
+    querySelector: s => (s === '.sidebar' ? sidebar : (s.startsWith('#') ? byId.get(s.slice(1)) || null : null)),
+    querySelectorAll () { return [] },
+    createElement () {
+      const n = makeEl()
+      Object.defineProperty(n, 'innerHTML', { set () {}, get () { return '' } })
+      n.querySelector = s => byId.get(s.slice(1)) || makeEl(s.slice(1))
+      return n
+    },
+    addEventListener () {}
+  }
+  let curStyle = { paddingLeft: '0px', paddingRight: '0px', paddingTop: '0px', paddingBottom: '0px' }
+  runInNewContext(mobSrc, {
+    window: win, document: doc, console, navigator: {},
+    getComputedStyle: () => curStyle,
+    setTimeout: () => 1, clearTimeout () {}, setInterval: () => 1, clearInterval () {},
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    askConfirm: async () => true
+  })
+
+  // 先在沉浸态满宽（708x1002）
+  docBody.classList.add('preview-immersive')
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: ID, page: 1, baseW: 595, baseH: 842, cssW: 708, cssH: 1002 } })
+  // 退出沉浸：顶底栏出现（padT=90, padB=86 → availH=944）→ 按 944/842 适应，不被遮挡
+  docBody.classList.remove('preview-immersive')
+  curStyle = { paddingLeft: '0px', paddingRight: '0px', paddingTop: '90px', paddingBottom: '86px' }
+  win.dispatchEvent({ type: 'solace-immersive-change', detail: { immersive: false } })
+  assert.equal(zoomed.length, 1, '竖屏退出沉浸应触发整页适应以避开顶底栏')
+  assert.ok(Math.abs(zoomed[0] - (944 / 842)) < 0.005, `适应比例应贴合顶底栏间高度：${zoomed[0]}`)
+
+  // 随后重新进入沉浸（padding=0）：应切回满宽铺满
+  win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: ID, page: 1, baseW: 595, baseH: 842, cssW: 667, cssH: 944 } })
+  docBody.classList.add('preview-immersive')
+  curStyle = { paddingLeft: '0px', paddingRight: '0px', paddingTop: '0px', paddingBottom: '0px' }
+  win.dispatchEvent({ type: 'solace-immersive-change', detail: { immersive: true } })
+  assert.equal(fitClicks, 1, '竖屏重进沉浸应切回满宽适应')
+
+  // 3. scratch-pad.js & mobile.css：小画板顶部把手不再包含向下小箭头
+  const scratchSrc = readFileSync(new URL('../mobile-web/js/mobile/scratch-pad.js', import.meta.url), 'utf8')
+  const cssSrc = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
+  assert.equal(scratchSrc.includes('scratch-tab-chev'), false, 'scratch-pad.js 不应再渲染向下小箭头')
+  assert.equal(scratchSrc.includes('⌄'), false, 'scratch-pad.js 不应再包含 ⌄ 符号')
+  assert.equal(cssSrc.includes('scratch-tab-chev'), false, 'mobile.css 不应保留 .scratch-tab-chev 样式')
+})
+
+test('方案 1A：隐藏收藏夹与命令面板、拦截 Ctrl/Cmd+K，并在设置下载工具行注入 Olib「打开」直达钮', async () => {
+  const cssSrc = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
+  assert.match(cssSrc, /#btnPalette\s*\{\s*display:\s*none\s*!important;\s*\}/, 'CSS 须隐藏 #btnPalette')
+
+  const mobSrc = readFileSync(new URL('../mobile-web/js/mobile/mobile.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replace(/^import ['"][^'"]+['"]\r?\n/gm, '')
+
+  const byId = new Map()
+  const makeEl = (id = '') => {
+    const listeners = new Map()
+    const el = {
+      id, hidden: false, disabled: false, value: '', textContent: '', children: [], parentElement: null,
+      scrollWidth: 800, clientWidth: 800, scrollLeft: 0, scrollTop: 0,
+      dataset: {}, classList: stubClassList(), style: stubStyle(),
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { ev.target ||= el; for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      click () { el.dispatchEvent({ type: 'click', preventDefault () {}, stopPropagation () {} }) },
+      querySelector (s) {
+        if (s === '.hint') return olibHint
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+        return null
+      },
+      querySelectorAll () { return [] },
+      appendChild (c) { c.parentElement = el; el.children.push(c); if (c.id) byId.set(c.id, c); return c },
+      closest (s) {
+        if (el === shelfList && s === '.side-section') return shelfSection
+        if (el === setOlibPkg && s === '.settings-row') return olibRow
+        return null
+      },
+      getBoundingClientRect () { return { left: 0, top: 0, width: 800, height: 1200 } }
+    }
+    if (id) byId.set(id, el)
+    return el
+  }
+
+  const shelfSection = makeEl('shelfSec')
+  const shelfList = makeEl('shelfList')
+  const olibRow = makeEl('olibRow')
+  const olibHint = makeEl('olibHint'); olibHint.textContent = '命令面板「打开外部工具」启动的平板应用'
+  const olibPathRow = makeEl('olibPathRow')
+  const setOlibPkg = makeEl('setOlibPackage')
+  const btnDetectOlib = makeEl('btnDetectOlib')
+  olibPathRow.appendChild(setOlibPkg)
+  olibPathRow.appendChild(btnDetectOlib)
+
+  for (const id of ['previewOverlay', 'previewBody', 'btnZoomFit', 'btnZoomIn', 'btnZoomOut', 'btnNextPage', 'btnPrevPage', 'btnDrawer', 'drawerBackdrop', 'docGrid']) makeEl(id)
+  const sidebar = makeEl('sidebar')
+
+  let launched = 0
+  const winCaptureKeydowns = []
+  const win = makeEl('window')
+  const origWinAdd = win.addEventListener.bind(win)
+  win.addEventListener = (t, fn, opts) => {
+    if (t === 'keydown' && opts === true) winCaptureKeydowns.push(fn)
+    origWinAdd(t, fn)
+  }
+  win.innerWidth = 800; win.innerHeight = 1200
+  win.matchMedia = () => ({ matches: false, addEventListener () {} })
+  win.toast = () => {}
+  win.solace = { launchTool: async () => { launched++; return true } }
+
+  const doc = {
+    body: makeEl('body'), hidden: false,
+    getElementById: id => byId.get(id) || null,
+    querySelector: s => (s === '.sidebar' ? sidebar : (s.startsWith('#') ? byId.get(s.slice(1)) || null : null)),
+    querySelectorAll () { return [] },
+    createElement () {
+      const n = makeEl()
+      Object.defineProperty(n, 'innerHTML', { set () {}, get () { return '' } })
+      n.querySelector = s => byId.get(s.slice(1)) || makeEl(s.slice(1))
+      return n
+    },
+    addEventListener () {}
+  }
+
+  runInNewContext(mobSrc, {
+    window: win, document: doc, console, navigator: {},
+    getComputedStyle: () => ({ paddingLeft: '0px' }),
+    setTimeout: () => 1, clearTimeout () {}, setInterval: () => 1, clearInterval () {},
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    askConfirm: async () => true
+  })
+
+  // 1. 收藏夹侧栏区块被隐藏
+  assert.equal(shelfSection.style.getPropertyValue('display'), 'none', '侧栏收藏夹分区应在运行时隐藏')
+
+  // 2. Ctrl+K / Cmd+K 在捕获相被拦截，不外泄给 palette.js
+  assert.ok(winCaptureKeydowns.length >= 1, '应在 window 捕获相注册 keydown 拦截')
+  let prevented = false, stopped = false
+  winCaptureKeydowns[0]({
+    key: 'k', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false,
+    preventDefault () { prevented = true },
+    stopImmediatePropagation () { stopped = true }
+  })
+  assert.equal(prevented && stopped, true, 'Ctrl+K 必须被捕获拦截')
+
+  // 3. 设置下载工具行注入 #btnLaunchOlib 且说明文案已去除「命令面板」字样，点击直接拉起 launchTool
+  const launchBtn = byId.get('btnLaunchOlib')
+  assert.ok(launchBtn, '应在 #btnDetectOlib 旁注入 #btnLaunchOlib「打开」按钮')
+  assert.equal(olibHint.textContent.includes('命令面板'), false, '提示文案不应再提及已移除的命令面板')
+  launchBtn.click()
+  await settle()
+  assert.equal(launched, 1, '点击「打开」应调用 window.solace.launchTool()')
+})
+
+test('问题 2：PDF 真实位图下启用单画布原子预合成（.ink-pinch-cv + body.ink-pinch-unified），缩放期文字与笔迹零错步', async () => {
+  const { api, zooms, frame } = await navHarness()
+  // 赋予 pdfCanvas 真实位图宽高以激活单画布原子预合成路径
+  api.canvas().width = 200
+  api.canvas().height = 200
+  const appended = []
+  const origAppend = api.host().appendChild.bind(api.host())
+  api.host().appendChild = (c) => { appended.push(c); return origAppend(c) }
+
+  api.down(finger(1, 30, 50))
+  api.down(finger(2, 70, 50))
+  api.move(finger(1, 10, 50))
+  api.move(finger(2, 110, 50))
+  frame() // 进入变换模式
+
+  assert.equal(api.nav().mode, 'transform')
+  assert.equal(api.body.classList.contains('ink-pinch-unified'), true, '真实位图捏合应挂上 ink-pinch-unified 隐藏分离双层')
+  const pinchNode = appended.find(c => c.className === 'ink-pinch-cv')
+  assert.ok(pinchNode && pinchNode.width > 0, '应创建单张预合成画布 .ink-pinch-cv')
+
+  // 双指张开 2 倍并平移：仅更新 pinchCv.style.transform，不每帧刷写 body --pz-* 变量
+  api.move(finger(1, -10, 60))
+  api.move(finger(2, 190, 60))
+  frame()
+  assert.match(pinchNode.style.transform, /translate3d\(30\.00px,\s*10\.00px,\s*0\)\s*scale\(2\.00000\)/)
+  assert.equal(api.body.style.getPropertyValue('--pz-r'), '', '单画布合成路径不污染 document.body 自定义变量')
+
+  // 抬指进入落定：立即摘除 ink-pinch-unified 并释放 pinchCv 显存
+  api.up(finger(1, -10, 60))
+  assert.equal(zooms[0], 2)
+  assert.equal(api.body.classList.contains('ink-pinch-unified'), false)
+  assert.equal(pinchNode.width, 0, '手势结束应立即释放预合成画布显存')
+  assert.equal(pinchNode.hidden, true)
 })

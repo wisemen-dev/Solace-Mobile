@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   SKETCH_ZOOM_MIN, SKETCH_ZOOM_MAX, SKETCH_MAX_RASTER_PX,
-  clampSketchZoom, fitBoardRect, clampSketchPan, stepPinchPan,
+  clampSketchZoom, fitBoardRect, screenBoardSize, clampSketchPan, stepPinchPan, smoothSketchPinch,
   rasterDimensions, isNearDefaultView, remapViewOnResize, isPointNearRect
 } from '../mobile-web/js/mobile/sketch-zoom.mjs'
 
@@ -93,4 +93,25 @@ test('非对称内距 fitBoardRect、旋屏重映射 remapViewOnResize 与工具
   const bar = { left: 200, top: 700, right: 600, bottom: 744, width: 400, height: 44 }
   assert.equal(isPointNearRect(400, 670, bar), true, '栏上方 48px 邻近带内命中')
   assert.equal(isPointNearRect(400, 300, bar), false, '画纸上方/中部远离工具栏不命中')
+})
+
+test('fitBoardRect fill-width 铺满模式与 screenBoardSize 全屏画幅尺寸', () => {
+  // 横屏下打开竖版 A4：fill-width 铺满整个宽度（无左右黑边），纵向顶对齐
+  const fw = fitBoardRect(1200, 740, 1000, 1414, 0, 'fill-width')
+  assert.equal(fw.baseW, 1200)
+  assert.equal(fw.centerX, 0)
+  assert.equal(fw.centerY, 0)
+  assert.ok(fw.baseH > 740)
+
+  // screenBoardSize 生成与当前平板书写区等比的逻辑尺寸
+  const sc = screenBoardSize(1200, 760, 56)
+  assert.equal(sc.w, 1000)
+  const scFit = fitBoardRect(1200, 704, sc.w, sc.h, 0, 'fill-width')
+  assert.equal(scFit.baseW, 1200)
+  assert.ok(Math.abs(scFit.baseH - 704) <= 2, '全屏版式应铺满整个书写区')
+
+  // smoothSketchPinch 死区防抖与快速直通
+  const p0 = smoothSketchPinch(null, { mx: 500, my: 400, dist: 180 })
+  assert.equal(smoothSketchPinch(p0, { mx: 500.15, my: 400.1, dist: 180.2 }), p0)
+  assert.deepEqual(smoothSketchPinch(p0, { mx: 520, my: 415, dist: 220 }), { mx: 520, my: 415, dist: 220 })
 })

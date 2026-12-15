@@ -9,28 +9,35 @@ import {
 import {
   dedupeBoardTitle, hasBoardTitleConflict, promptBoardRename
 } from './board-title.mjs'
+import { screenBoardSize } from './sketch-zoom.mjs'
 
 const LAST_BG_KEY = 'solace.board.lastBg'
+const ORIENT_MODES = ['screen', 'portrait', 'landscape']
 
 let libDlg = null
 let newDlg = null
 let loadSeq = 0
 
 function readLastPrefs () {
-  const defaultLandscape = (window.innerWidth || 0) > (window.innerHeight || 0)
   try {
     const raw = JSON.parse(localStorage.getItem(LAST_BG_KEY) || '{}')
     return {
       bg: normalizeBg(raw.bg),
-      landscape: typeof raw.landscape === 'boolean' ? raw.landscape : defaultLandscape
+      orient: ORIENT_MODES.includes(raw.orient) ? raw.orient : 'screen'
     }
   } catch {
-    return { bg: { ...DEFAULT_BG }, landscape: defaultLandscape }
+    return { bg: { ...DEFAULT_BG }, orient: 'screen' }
   }
 }
 
-function saveLastPrefs (bg, landscape) {
-  try { localStorage.setItem(LAST_BG_KEY, JSON.stringify({ bg, landscape })) } catch { /* 忽略 */ }
+function saveLastPrefs (bg, orient) {
+  try { localStorage.setItem(LAST_BG_KEY, JSON.stringify({ bg, orient })) } catch { /* 忽略 */ }
+}
+
+function sizeForOrient (orient) {
+  if (orient === 'landscape') return { w: 1414, h: 1000 }
+  if (orient === 'portrait') return { w: 1000, h: 1414 }
+  return screenBoardSize(window.innerWidth, window.innerHeight)
 }
 
 // 注入顶栏 ⋯ 菜单首项（零 sync-www 补丁）
@@ -212,8 +219,9 @@ function ensureNewDlg () {
             <div id="boardNewTitleHint" class="board-title-hint" hidden></div>
           </label>
           <div class="board-bg-sec">
-            <div class="board-bg-lbl">纸张方向</div>
+            <div class="board-bg-lbl">纸张版式</div>
             <div id="boardNewOrient" class="board-bg-chips">
+              <button type="button" class="board-chip" data-val="screen">铺满屏幕</button>
               <button type="button" class="board-chip" data-val="portrait">竖版 A4</button>
               <button type="button" class="board-chip" data-val="landscape">横版 A4</button>
             </div>
@@ -275,9 +283,10 @@ function openNewBoardDialog () {
 
   const renderPreview = () => {
     const cv = newDlg.querySelector('#boardNewPreview')
-    const size = state.landscape ? { w: 1414, h: 1000 } : { w: 1000, h: 1414 }
-    const cw = state.landscape ? 212 : 150
-    const ch = state.landscape ? 150 : 212
+    const size = sizeForOrient(state.orient)
+    const ratio = size.w / Math.max(1, size.h)
+    const cw = ratio >= 1 ? 212 : Math.max(110, Math.round(212 * ratio))
+    const ch = ratio >= 1 ? Math.max(110, Math.round(212 / ratio)) : 212
     const dpr = Math.min(2, window.devicePixelRatio || 1)
     cv.width = Math.round(cw * dpr)
     cv.height = Math.round(ch * dpr)
@@ -288,8 +297,8 @@ function openNewBoardDialog () {
 
   const renderControls = () => {
     newDlg.querySelectorAll('#boardNewOrient .board-chip').forEach(b => {
-      b.classList.toggle('on', (b.dataset.val === 'landscape') === state.landscape)
-      b.onclick = () => { state.landscape = b.dataset.val === 'landscape'; renderControls(); renderPreview() }
+      b.classList.toggle('on', b.dataset.val === state.orient)
+      b.onclick = () => { state.orient = b.dataset.val; renderControls(); renderPreview() }
     })
 
     const patBox = newDlg.querySelector('#boardNewPattern')
@@ -320,10 +329,16 @@ function openNewBoardDialog () {
   renderControls()
   renderPreview()
 
-  newDlg.querySelector('#btnBoardNewCreate').onclick = async () => {
-    const size = state.landscape ? { w: 1414, h: 1000 } : { w: 1000, h: 1414 }
+  const createBtn = newDlg.querySelector('#btnBoardNewCreate')
+  let creating = false
+  createBtn.disabled = false
+  createBtn.onclick = async () => {
+    if (creating) return
+    creating = true
+    createBtn.disabled = true
+    const size = sizeForOrient(state.orient)
     const typed = titleInput.value.trim()
-    saveLastPrefs(state.bg, state.landscape)
+    saveLastPrefs(state.bg, state.orient)
     try {
       const created = await window.solace.createBoard({
         title: typed,
@@ -338,6 +353,9 @@ function openNewBoardDialog () {
       openBoardEditor(created.id, { onClosed: () => { if (libDlg?.open) refreshList() } })
     } catch (err) {
       window.toast?.(`创建画板失败：${err?.message || err}`)
+    } finally {
+      creating = false
+      createBtn.disabled = false
     }
   }
 

@@ -12,6 +12,7 @@ const source = readFileSync(new URL('../scripts/push-library.mjs', import.meta.u
 //（adb 故障）；swapFails：wipe 换入那条 shell 串失败
 function runScript ({ wipe = false, stopFails = false, findOut = '1', findFails = false, swapFails = false, serial = '' } = {}) {
   const calls = []
+  const logs = []
   const errors = []
   let exited = false
   const argv = ['node', 'push-library']
@@ -20,7 +21,7 @@ function runScript ({ wipe = false, stopFails = false, findOut = '1', findFails 
   const context = {
     LIB_ROOT, ANDROID_PKG, join, homedir: () => 'desktop-user', existsSync: () => true,
     readdirSync: () => ['library.json'], statSync: () => ({ isDirectory: () => false }), // listLocal = ['library.json']
-    console: { log () {}, error: (...a) => errors.push(a.join(' ')) },
+    console: { log: (...a) => logs.push(a.join(' ')), error: (...a) => errors.push(a.join(' ')) },
     process: { argv, exit: () => { exited = true; throw new Error('exit') } },
     spawnSync: (cmd, args) => {
       calls.push([cmd, ...args])
@@ -38,7 +39,7 @@ function runScript ({ wipe = false, stopFails = false, findOut = '1', findFails 
     }
   }
   try { runInNewContext(source, context) } catch (e) { assert.equal(e.message, 'exit') }
-  return { calls, errors, exited }
+  return { calls, logs, errors, exited }
 }
 
 test('推库和 wipe 的任何写入之前先停止应用', () => {
@@ -98,4 +99,9 @@ test('--serial 透传到每一条 adb 命令（多设备场景）', () => {
       assert.deepEqual(c.slice(1, 3), ['-s', 'TAB123'], `missing serial in ${c.join(' ')}`)
     }
   }
+})
+
+test('--wipe 必须明确警告 boards/ 将随旧库一并移除', () => {
+  const { logs } = runScript({ wipe: true, findOut: `${DST}/library.json` })
+  assert.ok(logs.some(m => m.includes('boards/') && m.includes('annotations/') && m.includes('links/')), `缺少 boards/ 警告：${logs.join(' | ')}`)
 })

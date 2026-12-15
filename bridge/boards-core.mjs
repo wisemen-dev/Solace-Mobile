@@ -211,7 +211,7 @@ export function createBoards ({ fs, randomUUID, now = () => new Date() }) {
         if (b.id !== id) throw new Error('画板 ID 不一致')
         items.push(toMeta(b))
       } catch (err) {
-        if (err && err.futureVersion) throw err
+        if (err && err.futureVersion) continue
         await archiveCorrupt(p, id, raw)
       }
     }
@@ -355,8 +355,18 @@ export function createBoards ({ fs, randomUUID, now = () => new Date() }) {
       const p = boardPath(safeId)
       if (!await fs.exists(p)) throw new Error('画板不存在')
       const raw = await fs.readFileText(p)
-      const board = JSON.parse(raw)
-      validateBoard(board)
+      let board
+      try {
+        board = JSON.parse(raw)
+        validateBoard(board)
+        if (board.id !== safeId) throw new Error('画板 ID 不一致')
+      } catch (err) {
+        if (err && err.futureVersion) throw err
+        await archiveCorrupt(p, safeId, raw)
+        idx.boards = idx.boards.filter(b => b.id !== safeId)
+        await saveIndex(idx)
+        throw new Error('画板文件已损坏，已留档备份，无法重命名')
+      }
       board.title = nextTitle
       board.updatedAt = now().toISOString()
       await fs.writeFileAtomicText(p, JSON.stringify(board))

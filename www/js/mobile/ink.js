@@ -27,7 +27,7 @@ import { jumpPage } from './page-jump.mjs'
 import { splitStroke } from './ink-erase.mjs'
 import { STREAMLINE, streamlineFor, newModel, feed, liveWidth, sampleMinDist, strokeWidthForScale, eraserRadiusForScale, boxFor, boxContains, clipBox, growBox } from './ink-live.mjs'
 import { encodeStroke, strokeBox, createInkRenderer } from './ink-render.mjs'
-import { pinchFrame, clampFrame, settleScroll, computeRegion, needShift, gestureK, MARGIN_RATIO } from './ink-zoom.mjs'
+import { pinchFrame, clampFrame, settleScroll, computeRegion, needShift, gestureK, smoothPinchSample, MARGIN_RATIO } from './ink-zoom.mjs'
 
 // 工具配置：色板与粗细按工具独立（荧光笔 5 色、笔 5 色、粗细三档；
 // 橡皮无色板（colors 恒空——各弹层/按钮逻辑按「有无色板」统一判定，不特判
@@ -67,6 +67,7 @@ let staticCv = null      // 已提交墨迹：提交/翻页/布局变化时重�
 let liveCv = null        // 正在画的这一笔：只覆盖笔画包围盒的小画布，每 rAF 补画新采样
 let scratchCv = null     // 活动画布重铺时暂存旧位图（不进 DOM），抬笔即释放
 let gestureCv = null     // 导航期间的整页低分辨率墨迹（缩小会露出区域之外的内容，不能让笔迹消失）
+let pinchCv = null       // 双指捏合原子预合成画布（PDF + 墨迹合一单层 GPU 变换，彻底根治缩放时字与笔迹错步抖动）
 let toolbar = null
 let toolbarFab = null    // 收折后的右下角小圆钮（#btnInkFab）
 let toolbarCollapsed = false
@@ -366,6 +367,9 @@ function setActive (on) {
     redrawStatic()
   } else {
     flushSave() // 退出标注立即冲刷（不等 1.5s 防抖）
+    if (settling) finishSettle()
+    // 退出画笔编辑后自动恢复当前屏幕方向的适应比例（防止残留在标注期的高倍率缩放）
+    window.__mobileAutoFit?.('ink-exit')
   }
   // 退出不隐藏墨迹层：批注在阅读模式持续可见（passive = 手势穿透）
   updateLayerVisibility()
@@ -457,9 +461,10 @@ window.addEventListener('solace-ink-close', async () => {
   document.body.classList.remove('ink-active') // setActive 之外的直排复位，光环类不能漏同步
   layer.hidden = true
   layer.classList.remove('ink-passive')
-  // R5-36：关预览同步释放离屏静态层与荧光合成层位图（可省 ~80 MB 显存/RAM）
+  // R5-36：关预览同步释放离屏静态层、捏合预合成层与荧光合成层位图（可省 ~80 MB 显存/RAM）
   if (staticCv) { staticCv.width = 0; staticCv.height = 0; region = null }
   if (hlOff) { hlOff.width = 0; hlOff.height = 0 }
+  releasePinchComposite()
   syncToolbarVisibility()
   // 先冲刷再决定是否弃模型：flushSave 可能先补写重试队列（含 await），
   // 若提前同步重置 loadedDoc，守卫会把当前脏书拦下——笔迹静默丢失。
@@ -905,15 +910,23 @@ function pushSample (d, pt) {
 
 function onUp (e) {
   if (e.pointerType === 'pen') penDown = false
-  pointers.delete(e.pointerId)
-  // 任一导航指抬起 / pointercancel / capture 丢失：导航结束并提交
+  const tracked = pointers.get(e.pointerId)
+  if (tracked && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+    tracked.x = e.clientX
+    tracked.y = e.clientY
+  }
+  // 任一导航指抬起 / pointercancel / capture 丢失：先用完整双指终态结算导航，再移除该指
   if (nav) {
     if (nav.ids.includes(e.pointerId)) {
       endNav(true)
+      pointers.delete(e.pointerId)
       if (!pointers.size) setToolbarFaded(false)
+    } else {
+      pointers.delete(e.pointerId)
     }
     return
   }
+  pointers.delete(e.pointerId)
   if (erasing) {
     if (e.pointerId !== erasing.ptr) return
     const g = erasing
@@ -1029,8 +1042,8 @@ function commitStroke () {
   if (d.tool === 'pen' && !hasHl && staticCv && staticCv.width && staticCv.height && regionHas(d.bb, d.hw)) {
     const ctx = staticCv.getContext('2d')
     const m = inkMetrics()
-    ctx.setTransform(m.k, 0, 0, m.k, -region.x, -region.y)
-    paintStroke(ctx, stroke)
+    ctx.setTransform(m.k, 0, 0, m.ky, -region.x, -region.y)
+    paintStroke(ctx, stroke, m.k)
   } else {
     redrawStatic()
   }
@@ -1046,7 +1059,13 @@ function inkMetrics () {
   const dpr = window.devicePixelRatio || 1
   const W = Math.max(1, Math.round(lastLayout.cssW * dpr))
   const H = Math.max(1, Math.round(lastLayout.cssH * dpr))
-  return { dpr, W, H, k: W / lastLayout.baseW, u: lastLayout.cssW / W }
+  return {
+    dpr, W, H,
+    k: W / lastLayout.baseW,
+    ky: H / lastLayout.baseH,
+    u: lastLayout.cssW / W,
+    uy: lastLayout.cssH / H
+  }
 }
 
 // 页面画布在滚动内容里的位置（布局值：不含变换、不含滚动）。取「容器内距 +
@@ -1124,25 +1143,26 @@ function ensureRegion (m) {
   staticCv.width = next.w
   staticCv.height = next.h
   staticCv.style.width = next.w * m.u + 'px'
-  staticCv.style.height = next.h * m.u + 'px'
+  staticCv.style.height = next.h * (m.uy || m.u) + 'px'
   placeLayer(m)
 }
 
 // 墨迹层盒子 = 页面盒子 + 区域原点，随内容一起滚动
 function placeLayer (m) {
   const u = m.u
+  const uy = m.uy || u
   layer.style.left = (pageLeft() + region.x * u) + 'px'
-  layer.style.top = (pageTop() + region.y * u) + 'px'
+  layer.style.top = (pageTop() + region.y * uy) + 'px'
   layer.style.width = region.w * u + 'px'
-  layer.style.height = region.h * u + 'px'
+  layer.style.height = region.h * uy + 'px'
 }
 
 // 采样的包围盒（页面单位，不含线宽；这里外扩半线宽 hw）是否整体落在当前区域内
 function regionHas (bb, hw) {
   if (!region || !lastLayout) return false
-  const k = inkMetrics().k
-  return (bb.x0 - hw) * k >= region.x && (bb.x1 + hw) * k <= region.x + region.w &&
-    (bb.y0 - hw) * k >= region.y && (bb.y1 + hw) * k <= region.y + region.h
+  const m = inkMetrics()
+  return (bb.x0 - hw) * m.k >= region.x && (bb.x1 + hw) * m.k <= region.x + region.w &&
+    (bb.y0 - hw) * m.ky >= region.y && (bb.y1 + hw) * m.ky <= region.y + region.h
 }
 
 function applyLayout (d) {
@@ -1228,15 +1248,15 @@ function pageStrokes () {
   return (pageObj && pageObj.strokes) || []
 }
 
-function paintStrokes (ctx, k, rg, strokes, whole) {
-  paintStrokesCore(ctx, k, rg, strokes, whole, getHlOff)
+function paintStrokes (ctx, k, rg, strokes, whole, ky = k) {
+  paintStrokesCore(ctx, k, rg, strokes, whole, getHlOff, ky)
 }
 
 function redrawStatic () {
   if (!staticCv || !lastLayout) return
   const m = inkMetrics()
   ensureRegion(m) // 滚动/缩放后可见区域变了，先按它定区域（变了会重设画布）
-  paintStrokes(resetCanvas(staticCv), m.k, region, pageStrokes(), region.w >= m.W && region.h >= m.H)
+  paintStrokes(resetCanvas(staticCv), m.k, region, pageStrokes(), region.w >= m.W && region.h >= m.H, m.ky)
 }
 
 /* ================= 双指导航：平移 + 捏合缩放（INK-V2 §6） ================= */
@@ -1253,7 +1273,10 @@ function startNav (ids) {
     mid0: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
     dist0: Math.hypot(a.x - b.x, a.y - b.y),
     r: 1, dx: 0, dy: 0, scale: 1,
-    raf: 0 // 帧末捏合检查的句柄（见 pinchCheck）
+    raf: 0, // 帧末捏合检查的句柄（见 pinchCheck）
+    moveRaf: 0, // 变换期 vsync 合帧句柄（杜绝两指事件异步到达造成帧内单指半步抖动）
+    smooth: null,
+    unified: false
   }
 }
 
@@ -1270,27 +1293,54 @@ function onNavMove () {
     if (!nav.raf) nav.raf = requestAnimationFrame(() => pinchCheck(nav))
     return
   }
-  const f = pinchFrame(nav.s0, nav.dist1, nav.mid1, a, b)
-  // 平移约束在落定后布局能给的位置内（页面到边 / 窄到居中时锚点不再严格跟手），
-  // 手势结束的位置就是落定后的布局，快照撤掉时不会跳
+  if (!nav.moveRaf) nav.moveRaf = requestAnimationFrame(() => flushTransformFrame(nav))
+}
+
+function flushTransformFrame (n) {
+  if (nav !== n) return
+  n.moveRaf = 0
+  if (n.mode !== 'transform') return
+  applyTransformStep(n)
+}
+
+function applyTransformStep (n) {
+  const [a, b] = n.ids.map(id => pointers.get(id))
+  if (!a || !b) return
+  const raw = {
+    mx: (a.x + b.x) * 0.5,
+    my: (a.y + b.y) * 0.5,
+    dist: Math.hypot(a.x - b.x, a.y - b.y)
+  }
+  const sm = smoothPinchSample(n.smooth, raw)
+  n.smooth = sm
+  const half = sm.dist * 0.5
+  const p1 = { x: sm.mx - half, y: sm.my }
+  const p2 = { x: sm.mx + half, y: sm.my }
+  const f = pinchFrame(n.s0, n.dist1, n.mid1, p1, p2)
+  // 平移约束使用 beginTransform 缓存的 port/box，避免帧内调 getComputedStyle /
+  // getBoundingClientRect 触发强制回流
   const c = clampFrame({
     dx: f.dx,
     dy: f.dy,
     r: f.r,
-    box: { x: pageLeft() - nav.scroll1.left, y: pageTop() - nav.scroll1.top },
-    origin: nav.anchor,
+    box: n.box || { x: pageLeft() - n.scroll1.left, y: pageTop() - n.scroll1.top },
+    origin: n.anchor,
     pageW: lastLayout.cssW,
     pageH: lastLayout.cssH,
-    port: portMetrics()
+    port: n.port || portMetrics()
   })
-  nav.r = f.r
-  nav.dx = c.dx
-  nav.dy = c.dy
-  nav.scale = f.scale
-  const st = document.body.style
-  st.setProperty('--pz-r', String(f.r))
-  st.setProperty('--pz-dx', c.dx + 'px')
-  st.setProperty('--pz-dy', c.dy + 'px')
+  n.r = f.r
+  n.dx = c.dx
+  n.dy = c.dy
+  n.scale = f.scale
+  if (n.unified && pinchCv) {
+    pinchCv.style.transform = `translate3d(${c.dx.toFixed(2)}px, ${c.dy.toFixed(2)}px, 0) scale(${f.r.toFixed(5)})`
+  } else {
+    const st = document.body.style
+    st.setProperty('--pz-r', String(f.r))
+    st.setProperty('--pz-dx', c.dx + 'px')
+    st.setProperty('--pz-dy', c.dy + 'px')
+  }
 }
 
 // 帧末的捏合检查：此时本帧两指的事件都已派发，两指位置都是最新的。间距变化
@@ -1305,31 +1355,40 @@ function pinchCheck (n) {
   if (Math.abs(dist - n.dist0) > Math.max(16, n.dist0 * 0.05)) beginTransform({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, Math.max(dist, 1))
 }
 
-// 切到变换模式：从此不再动滚动条。比例与平移写进 CSS 变量，PDF 画布、墨迹层、
-// 摘录文本层由同一条规则变换（mobile.css 的 body.ink-zooming）。基线取切换
-// 这一刻，所以切换瞬间变换是恒等、画面不动
+// 切到变换模式：从此不再动滚动条。具备真实画布位图时启用单画布原子预合成（pinchCv）：
+// 将 PDF 页面与整页墨迹一次性烘焙到同一张 GPU 纹理上单独做 translate3d+scale，
+// 避免双层独立合成 + mix-blend-mode:multiply 像素错步与 document.body 全树样式失效，
+// 从数学上保证缩放过程中文字与笔迹 0.000px 相对漂移。
 function beginTransform (mid, dist) {
   const m = inkMetrics()
   nav.mode = 'transform'
   nav.mid1 = mid
   nav.dist1 = dist
+  nav.smooth = { mx: mid.x, my: mid.y, dist }
   nav.scroll1 = { left: host.scrollLeft, top: host.scrollTop }
   nav.s0 = lastLayout.cssW / lastLayout.baseW // 当前绝对比例（CSS px / 页面单位）
   showGesture(m) // 图层盒子先变成整页，再按盒子量 origin
+  nav.port = portMetrics()
+  nav.box = { x: pageLeft() - nav.scroll1.left, y: pageTop() - nav.scroll1.top }
   // 切换时中点下的页面内容点（页面局部 CSS px）：落定时按它恢复滚动
   const c = pdfCanvas.getBoundingClientRect()
   nav.anchor = { x: mid.x - c.left, y: mid.y - c.top }
-  // 各图层的 transform-origin = 中点相对本图层盒子的位置（变换前的盒子）
-  for (const el of [pdfCanvas, layer, textLayer()]) {
-    if (!el) continue
-    const r = el.getBoundingClientRect()
-    el.style.transformOrigin = `${mid.x - r.left}px ${mid.y - r.top}px`
+  nav.unified = showPinchComposite(m, nav.anchor)
+  if (nav.unified) {
+    document.body.classList.add('ink-pinch-unified')
+  } else {
+    // 无位图的纯 DOM 替身回落路径：各图层的 transform-origin = 中点相对本图层盒子的位置
+    for (const el of [pdfCanvas, layer, textLayer()]) {
+      if (!el) continue
+      const r = el.getBoundingClientRect()
+      el.style.transformOrigin = `${mid.x - r.left}px ${mid.y - r.top}px`
+    }
+    const st = document.body.style
+    st.setProperty('--pz-r', '1')
+    st.setProperty('--pz-dx', '0px')
+    st.setProperty('--pz-dy', '0px')
   }
   document.body.classList.add('ink-zooming')
-  const st = document.body.style
-  st.setProperty('--pz-r', '1')
-  st.setProperty('--pz-dx', '0px')
-  st.setProperty('--pz-dy', '0px')
 }
 
 // 摘录文本层（link.js 惰性创建；可能不存在）
@@ -1343,6 +1402,11 @@ function endNav (commit) {
   const n = nav
   if (!n) return
   if (n.raf) { cancelAnimationFrame(n.raf); n.raf = 0 } // 没等到帧末就抬指：不必再判
+  if (n.moveRaf) {
+    cancelAnimationFrame(n.moveRaf)
+    n.moveRaf = 0
+    if (commit && n.mode === 'transform') applyTransformStep(n)
+  }
   if (!commit) return cancelNav()
   if (n.mode === 'pan') { nav = null; return }
   const left = n.scroll1.left - n.dx
@@ -1361,6 +1425,7 @@ function cancelNav () {
   const n = nav
   if (!n) return
   if (n.raf) { cancelAnimationFrame(n.raf); n.raf = 0 }
+  if (n.moveRaf) { cancelAnimationFrame(n.moveRaf); n.moveRaf = 0 }
   nav = null
   if (n.mode === 'transform') teardownTransform()
   host.scrollLeft = n.scroll0.left
@@ -1374,14 +1439,15 @@ function inScrollRange (left, top) {
     left <= host.scrollWidth - host.clientWidth + 1 && top <= host.scrollHeight - host.clientHeight + 1
 }
 
-// 结束手势变换：摘类、清变量与 transform-origin，释放手势画布，图层盒子回到区域
+// 结束手势变换：摘类、清变量与 transform-origin，释放预合成与手势画布，图层盒子回到区域
 function teardownTransform () {
-  document.body.classList.remove('ink-zooming')
+  document.body.classList.remove('ink-zooming', 'ink-pinch-unified')
   const st = document.body.style
   st.removeProperty('--pz-r')
   st.removeProperty('--pz-dx')
   st.removeProperty('--pz-dy')
   for (const el of [pdfCanvas, layer, textLayer()]) if (el) el.style.transformOrigin = ''
+  releasePinchComposite()
   releaseGesture()
   if (!lastLayout) return
   applyLayout(lastLayout)
@@ -1391,10 +1457,10 @@ function teardownTransform () {
   redrawStatic()
 }
 
-/* ---- 手势画布（INK-V2 §7.2） ---- */
+/* ---- 手势画布与单画布原子预合成（INK-V2 §7.2） ---- */
 
 // 导航期间墨迹改画在整页低分辨率画布上：缩小会露出区域画布之外的内容，
-// 不能出现「笔迹消失」。没有笔迹的页不建
+// 不能出现「笔迹消失」。双轴独立计算 gkx / gky，消除宽高分别取整导致的纵横比微漂
 function showGesture (m) {
   clearLive()
   staticCv.style.visibility = 'hidden'
@@ -1409,7 +1475,55 @@ function showGesture (m) {
   gestureCv.height = Math.max(1, Math.round(m.H * f))
   gestureCv.style.width = lastLayout.cssW + 'px'
   gestureCv.style.height = lastLayout.cssH + 'px'
-  paintStrokes(gestureCv.getContext('2d'), m.k * f, { x: 0, y: 0, w: gestureCv.width, h: gestureCv.height }, strokes, true)
+  const gkx = gestureCv.width / lastLayout.baseW
+  const gky = gestureCv.height / lastLayout.baseH
+  paintStrokes(gestureCv.getContext('2d'), gkx, { x: 0, y: 0, w: gestureCv.width, h: gestureCv.height }, strokes, true, gky)
+}
+
+function showPinchComposite (m, anchor) {
+  if (!host || !pdfCanvas || !(pdfCanvas.width > 0) || !(pdfCanvas.height > 0)) return false
+  if (!pinchCv) {
+    pinchCv = document.createElement('canvas')
+    pinchCv.className = 'ink-pinch-cv'
+    host.appendChild(pinchCv)
+  }
+  const f = gestureK(m.W, m.H)
+  const pw = Math.max(1, Math.round(m.W * f))
+  const ph = Math.max(1, Math.round(m.H * f))
+  pinchCv.width = pw
+  pinchCv.height = ph
+  pinchCv.hidden = false
+  pinchCv.style.left = pageLeft() + 'px'
+  pinchCv.style.top = pageTop() + 'px'
+  pinchCv.style.width = lastLayout.cssW + 'px'
+  pinchCv.style.height = lastLayout.cssH + 'px'
+  pinchCv.style.transformOrigin = `${anchor.x}px ${anchor.y}px`
+  pinchCv.style.transform = 'translate3d(0px, 0px, 0) scale(1)'
+  const ctx = pinchCv.getContext('2d')
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, pw, ph)
+  if ('imageSmoothingEnabled' in ctx) {
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+  }
+  ctx.drawImage(pdfCanvas, 0, 0, pw, ph)
+  if (gestureCv && gestureCv.width > 0) {
+    ctx.save()
+    ctx.globalCompositeOperation = 'multiply'
+    ctx.drawImage(gestureCv, 0, 0, pw, ph)
+    ctx.restore()
+  }
+  return true
+}
+
+function releasePinchComposite () {
+  if (!pinchCv) return
+  pinchCv.hidden = true
+  pinchCv.width = 0
+  pinchCv.height = 0
+  pinchCv.style.transform = ''
+  pinchCv.style.transformOrigin = ''
 }
 
 function releaseGesture () {
@@ -1503,20 +1617,28 @@ function takeSnapshot (m, n) {
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   ctx.clearRect(0, 0, snapCv.width, snapCv.height)
   // 图层局部 (0,0) 经「origin + d + r × (p − origin)」变换后，相对滚动窗口的位置
-  const boxX = pageLeft() - n.scroll1.left
-  const boxY = pageTop() - n.scroll1.top
+  const boxX = (n.box ? n.box.x : pageLeft() - n.scroll1.left)
+  const boxY = (n.box ? n.box.y : pageTop() - n.scroll1.top)
   const put = (src) => {
     const x = boxX + n.dx + (1 - n.r) * n.anchor.x
     const y = boxY + n.dy + (1 - n.r) * n.anchor.y
     ctx.setTransform(m.dpr, 0, 0, m.dpr, x * m.dpr, y * m.dpr)
     ctx.drawImage(src, 0, 0, lastLayout.cssW * n.r, lastLayout.cssH * n.r)
   }
-  put(pdfCanvas)
-  if (gestureCv.width) {
-    ctx.save()
-    ctx.globalCompositeOperation = 'multiply'
-    put(gestureCv)
-    ctx.restore()
+  if ('imageSmoothingEnabled' in ctx) {
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+  }
+  if (n.unified && pinchCv && pinchCv.width > 0) {
+    put(pinchCv)
+  } else {
+    put(pdfCanvas)
+    if (gestureCv.width) {
+      ctx.save()
+      ctx.globalCompositeOperation = 'multiply'
+      put(gestureCv)
+      ctx.restore()
+    }
   }
 }
 
@@ -1593,7 +1715,7 @@ function drawLive () {
   const ctx = liveCv.getContext('2d')
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   if (from === 0) ctx.clearRect(0, 0, liveCv.width, liveCv.height)
-  ctx.setTransform(m.k, 0, 0, m.k, -d.liveBox.x, -d.liveBox.y) // 之后一律页面坐标空间
+  ctx.setTransform(m.k, 0, 0, m.ky || m.k, -d.liveBox.x, -d.liveBox.y) // 之后一律页面坐标空间
   ctx.fillStyle = ctx.strokeStyle = d.color
   ctx.lineCap = ctx.lineJoin = 'round'
   if (from === 0) { // 起笔墨点
@@ -1601,17 +1723,35 @@ function drawLive () {
     ctx.beginPath()
     ctx.arc(p0.x, p0.y, liveWidth(d, p0) / 2, 0, Math.PI * 2)
     ctx.fill()
+    d.lastMidX = p0.x
+    d.lastMidY = p0.y
   }
-  // 变宽折线：段 i（pts[i-1]→pts[i]）取 pts[i] 处的线宽；相邻等宽的段并成
-  // 一条路径（荧光笔整笔一次 stroke），变宽处各自成段
-  for (let i = Math.max(from, 1); i < n;) {
-    const w = liveWidth(d, pts[i])
-    ctx.beginPath()
-    ctx.lineWidth = w
-    ctx.moveTo(pts[i - 1].x, pts[i - 1].y)
-    ctx.lineTo(pts[i].x, pts[i].y)
-    while (++i < n && liveWidth(d, pts[i]) === w) ctx.lineTo(pts[i].x, pts[i].y)
-    ctx.stroke()
+  // 荧光笔保持整段等宽直连（一次 stroke 避免半透明段重叠加深）；
+  // 钢笔走增量中点二次贝塞尔平滑曲线，使实时笔触与收笔轮廓同样丝滑圆润
+  const hasQuad = d.tool === 'pen' && typeof ctx.quadraticCurveTo === 'function'
+  if (hasQuad) {
+    for (let i = Math.max(from, 1); i < n; i++) {
+      const a = pts[i - 1], b = pts[i]
+      const mx = (a.x + b.x) * 0.5
+      const my = (a.y + b.y) * 0.5
+      ctx.beginPath()
+      ctx.lineWidth = (liveWidth(d, a) + liveWidth(d, b)) * 0.5
+      ctx.moveTo(d.lastMidX ?? a.x, d.lastMidY ?? a.y)
+      ctx.quadraticCurveTo(a.x, a.y, mx, my)
+      ctx.stroke()
+      d.lastMidX = mx
+      d.lastMidY = my
+    }
+  } else {
+    for (let i = Math.max(from, 1); i < n;) {
+      const w = liveWidth(d, pts[i])
+      ctx.beginPath()
+      ctx.lineWidth = w
+      ctx.moveTo(pts[i - 1].x, pts[i - 1].y)
+      ctx.lineTo(pts[i].x, pts[i].y)
+      while (++i < n && liveWidth(d, pts[i]) === w) ctx.lineTo(pts[i].x, pts[i].y)
+      ctx.stroke()
+    }
   }
   d.drawn = n
 }

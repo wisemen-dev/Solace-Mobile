@@ -5,9 +5,19 @@ export const DEFAULT_RATIO = 0.6
 export const OPEN_DRAG_THRESHOLD_PX = 24
 export const OPEN_RELEASE_RATIO = 0.30
 export const CLOSE_RELEASE_RATIO = 0.15
+export const TWO_FINGER_OPEN_DY_PX = 48
+export const TWO_FINGER_MAX_SPREAD_PX = 42
 
 export function shouldOpenFromPull (dragDy, ratio) {
   return dragDy >= OPEN_DRAG_THRESHOLD_PX && ratio >= OPEN_RELEASE_RATIO
+}
+
+// 沉浸/普通阅读态下的双指下滑直呼判定：纵向位移达标、明显向下且非捏合缩放
+export function shouldOpenFromTwoFingerSwipe (dy, dx, spreadDelta = 0) {
+  return Number.isFinite(dy) && Number.isFinite(dx) && Number.isFinite(spreadDelta) &&
+    dy >= TWO_FINGER_OPEN_DY_PX &&
+    dy > Math.abs(dx) * 1.35 &&
+    Math.abs(spreadDelta) <= TWO_FINGER_MAX_SPREAD_PX
 }
 
 // 停靠吸附与上推收起判定；velocityY > 0 表示向下甩，< 0 表示向上推

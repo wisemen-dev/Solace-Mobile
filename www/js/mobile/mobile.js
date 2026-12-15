@@ -116,12 +116,49 @@ document.body.addEventListener('click', (e) => {
   setTimeout(closeDrawer, 140)
 })
 
-/* ========== 桌面专属设置行隐藏（:has() 的等价运行时实现） ========== */
+/* ========== 桌面专属设置行与平板端精简功能隐藏 ========== */
 
 // 原以 .settings-row:has(#setRootPath) 等选择器隐藏；:has() 需要较新的
 // WebView，改为运行时等价隐藏（元素随设置面板静态存在，加载时即可处理）
 for (const id of ['setRootPath', 'setPdfReader', 'setTool']) {
   document.getElementById(id)?.closest('.settings-row')?.style.setProperty('display', 'none')
+}
+
+// 平板端去掉侧栏「收藏夹」（保留 DOM 节点与 library.json smartShelves 数据以兼容桌面端，零补丁隐藏）
+document.getElementById('shelfList')?.closest('.side-section')?.style.setProperty('display', 'none')
+
+// 平板端去掉「命令面板」：CSS 已隐藏 #btnPalette，此处捕获相拦截外接键盘 Ctrl/Cmd+K 呼出
+window.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key || '').toLowerCase() === 'k') {
+    e.preventDefault()
+    e.stopImmediatePropagation?.()
+  }
+}, true)
+
+// 方案 1A：命令面板移除后，在「设置 → 资料库 → 下载工具（Olib）」行旁补齐「打开」直达按钮
+{
+  const detectBtn = document.getElementById('btnDetectOlib')
+  const olibRow = document.getElementById('setOlibPackage')?.closest?.('.settings-row')
+  if (olibRow) {
+    const hint = olibRow.querySelector?.('.hint')
+    if (hint) {
+      hint.textContent = '点右侧「打开」可直接启动该平板下载应用；把 Olib 的保存目录设到上方监视文件夹，下载完成切回即自动入库。留空自动检测，检测不到或有多个时在此指定'
+    }
+  }
+  if (detectBtn && detectBtn.parentElement && !document.getElementById('btnLaunchOlib')) {
+    const launchBtn = document.createElement('button')
+    launchBtn.id = 'btnLaunchOlib'
+    launchBtn.type = 'button'
+    launchBtn.className = 'btn-ghost'
+    launchBtn.textContent = '打开'
+    launchBtn.title = '启动下载工具（Olib）'
+    launchBtn.addEventListener('click', () => {
+      window.solace?.launchTool?.().catch((err) => {
+        window.toast?.(`启动失败：${err?.message || err}`)
+      })
+    })
+    detectBtn.parentElement.appendChild(launchBtn)
+  }
 }
 
 /* ================= 预览手势：滑动翻页 + 边缘点按翻页 ================= */
@@ -205,6 +242,222 @@ function updatePanX () {
 }
 window.addEventListener('solace-ink-layout', updatePanX)
 window.addEventListener('resize', updatePanX)
+
+/* ========== 阅读页自动适应（进出沉浸 / 退出画笔编辑 / 横竖屏切换 / 首开适应） ========== */
+const previewOverlay = $('#previewOverlay')
+const zoomFitBtn = $('#btnZoomFit')
+const zoomInBtn = $('#btnZoomIn')
+const zoomOutBtn = $('#btnZoomOut')
+let lastPreviewLayout = null
+let autoFitSessionDoc = null
+let lastIsPortrait = (window.innerWidth || 0) <= (window.innerHeight || 0)
+let orientFitTimer = 0
+let userManualZoom = false
+let programmaticZoom = false
+
+zoomInBtn?.addEventListener('click', () => { userManualZoom = true })
+zoomOutBtn?.addEventListener('click', () => { userManualZoom = true })
+zoomFitBtn?.addEventListener('click', () => {
+  if (!programmaticZoom) userManualZoom = false
+})
+
+function previewAvailBox () {
+  const r = previewBody?.getBoundingClientRect?.()
+  const w = (r && r.width) || previewBody?.clientWidth || window.innerWidth || 300
+  const h = (r && r.height) || previewBody?.clientHeight || window.innerHeight || 400
+  let padL = 0
+  let padR = 0
+  let padT = 0
+  let padB = 0
+  try {
+    const cs = getComputedStyle(previewBody)
+    const num = (v, fb = 0) => { const n = parseFloat(v); return Number.isFinite(n) ? n : fb }
+    padL = num(cs.paddingLeft, 0)
+    padR = num(cs.paddingRight, padL)
+    padT = num(cs.paddingTop, padL)
+    padB = num(cs.paddingBottom, padT)
+  } catch { /* 测试桩 */ }
+  return {
+    w: Math.max(120, w - padL - padR),
+    h: Math.max(120, h - padT - padB)
+  }
+}
+
+function clickFitWidth (cssW, availW) {
+  if (!zoomFitBtn) return false
+  programmaticZoom = true
+  try {
+    if (zoomFitBtn.classList.contains('on')) {
+      zoomFitBtn.click()
+    } else if (Math.abs(cssW - availW) > 6) {
+      // 此前停在 fit/height（非 width）：借 #btnZoomFit 两连切进 width
+      zoomFitBtn.click()
+      if (zoomFitBtn.classList.contains('on')) zoomFitBtn.click()
+    } else {
+      return false
+    }
+  } finally {
+    programmaticZoom = false
+  }
+  previewBody.scrollLeft = 0
+  return true
+}
+
+function applyMobileAutoFit (reason = '') {
+  if (!previewOverlay || previewOverlay.hidden || !lastPreviewLayout || !previewBody) return false
+  if (document.body.classList.contains('ink-zooming')) return false
+  if (reason === 'ink-exit' || reason === 'orientation' || reason === 'open') userManualZoom = false
+  if ((reason === 'immersive-enter' || reason === 'immersive-exit') && userManualZoom) return false
+  const { baseW, baseH, cssW, cssH } = lastPreviewLayout
+  if (!(baseW > 0) || !(baseH > 0)) return false
+  const isPortrait = (window.innerWidth || 0) <= (window.innerHeight || 0)
+  const isImmersive = document.body.classList.contains('preview-immersive')
+  const avail = previewAvailBox()
+  const byW = avail.w / baseW
+  const byH = avail.h / baseH
+
+  // 横屏默认按宽铺满（恢复原约 180% 宽幅阅读比例）；
+  // 竖屏沉浸态满宽铺满（零左右留白），竖屏非沉浸态若按宽铺满不超高也直接走 width
+  if (!isPortrait || isImmersive || byW <= byH) {
+    return clickFitWidth(cssW, avail.w)
+  }
+
+  // 竖屏非沉浸态（顶底栏弹出时）：整页完整适应顶底栏之间的可视区域，不被遮挡
+  const fitScale = Math.min(byW, byH)
+  const targetW = baseW * fitScale
+  const targetH = baseH * fitScale
+  if (Math.abs(cssW - targetW) <= 6 && Math.abs(cssH - targetH) <= 6) return false
+  if (typeof window.__previewZoomTo === 'function') {
+    const ok = window.__previewZoomTo(fitScale)
+    if (ok) {
+      previewBody.scrollLeft = 0
+      previewBody.scrollTop = 0
+    }
+    return ok
+  }
+  return false
+}
+window.__mobileAutoFit = applyMobileAutoFit
+
+window.addEventListener('solace-immersive-change', (e) => {
+  if (!previewOverlay || previewOverlay.hidden) return
+  if (window.inkActive || window.linkSelecting) return
+  applyMobileAutoFit(e.detail?.immersive ? 'immersive-enter' : 'immersive-exit')
+})
+
+window.addEventListener('solace-ink-layout', (e) => {
+  const d = e.detail
+  if (!d) return
+  lastPreviewLayout = d
+  if (d.docId && d.docId !== autoFitSessionDoc) {
+    autoFitSessionDoc = d.docId
+    userManualZoom = false
+    setTimeout(() => applyMobileAutoFit('open'), 0)
+  }
+})
+window.addEventListener('solace-ink-close', () => {
+  lastPreviewLayout = null
+  autoFitSessionDoc = null
+  userManualZoom = false
+  clearTimeout(orientFitTimer)
+  orientFitTimer = 0
+})
+
+function onOrientationCheck () {
+  const curIsPortrait = (window.innerWidth || 0) <= (window.innerHeight || 0)
+  if (curIsPortrait === lastIsPortrait) return
+  lastIsPortrait = curIsPortrait
+  if (!previewOverlay || previewOverlay.hidden) return
+  clearTimeout(orientFitTimer)
+  orientFitTimer = setTimeout(() => {
+    orientFitTimer = 0
+    applyMobileAutoFit('orientation')
+  }, 150)
+}
+window.addEventListener('resize', onOrientationCheck)
+window.addEventListener('orientationchange', () => {
+  clearTimeout(orientFitTimer)
+  orientFitTimer = setTimeout(() => {
+    orientFitTimer = 0
+    lastIsPortrait = (window.innerWidth || 0) <= (window.innerHeight || 0)
+    if (previewOverlay && !previewOverlay.hidden) applyMobileAutoFit('orientation')
+  }, 160)
+})
+
+/* ========== 封面页长按修复（禁用原生拖拽卡灰）+ 长按进批量多选 ========== */
+const docGrid = $('#docGrid')
+let lpTimer = 0
+let lpPtr = null
+let suppressCardClickUntil = 0
+
+function cancelCardLongPress () {
+  clearTimeout(lpTimer)
+  lpTimer = 0
+  lpPtr = null
+}
+
+if (docGrid) {
+  // 捕获相彻底拦截桌面 HTML5 拖拽（draggable="true" 在 Android WebView 长按会触发拖影且偶发漏派 dragend 致卡片卡灰）
+  docGrid.addEventListener('dragstart', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+  }, true)
+
+  // 屏蔽封面/书脊卡原生右键/长按图片菜单
+  docGrid.addEventListener('contextmenu', (e) => {
+    if (e.target?.closest?.('.doc-card')) e.preventDefault()
+  }, true)
+
+  docGrid.addEventListener('pointerdown', (e) => {
+    if (e.button && e.button !== 0) return
+    if (lpPtr) { cancelCardLongPress(); return }
+    if (docGrid.classList.contains('batch-mode') ||
+        docGrid.classList.contains('spine-mode') ||
+        docGrid.classList.contains('shelf-mode')) return
+    const card = e.target?.closest?.('.doc-card')
+    if (!card || card.classList.contains('pile-card')) return
+    const cardId = card.dataset?.id
+    if (!cardId) return
+    lpPtr = { id: e.pointerId, x: e.clientX, y: e.clientY, cardId }
+    clearTimeout(lpTimer)
+    lpTimer = setTimeout(() => {
+      const cur = lpPtr
+      lpTimer = 0
+      lpPtr = null
+      if (!cur || docGrid.classList.contains('batch-mode')) return
+      const btnBatch = $('#btnBatch')
+      if (!btnBatch) return
+      try { navigator.vibrate?.(12) } catch { /* 忽略 */ }
+      btnBatch.click()
+      const cover = docGrid.querySelector(`.doc-card[data-id="${cur.cardId}"] .doc-cover`)
+      if (cover) cover.click()
+      // 吞掉长按松手后浏览器合成的 click，防止刚勾选就被反选或误开简介卡
+      suppressCardClickUntil = Date.now() + 650
+    }, 450)
+  }, { passive: true })
+
+  docGrid.addEventListener('pointermove', (e) => {
+    if (!lpPtr || e.pointerId !== lpPtr.id) return
+    if (Math.hypot(e.clientX - lpPtr.x, e.clientY - lpPtr.y) > 10) cancelCardLongPress()
+  }, { passive: true })
+
+  const endCardLongPress = (e) => {
+    if (lpPtr && (e.pointerId === undefined || e.pointerId === lpPtr.id)) cancelCardLongPress()
+  }
+  docGrid.addEventListener('pointerup', endCardLongPress, { passive: true })
+  docGrid.addEventListener('pointercancel', endCardLongPress, { passive: true })
+  docGrid.addEventListener('scroll', cancelCardLongPress, { passive: true })
+  window.addEventListener('blur', cancelCardLongPress)
+
+  // document 捕获相早于 doc-info.js 在 docGrid 上的捕获相，确保松手合成 click 被干净吞掉
+  document.addEventListener('click', (e) => {
+    if (Date.now() < suppressCardClickUntil && e.target?.closest?.('#docGrid .doc-card')) {
+      suppressCardClickUntil = 0
+      e.preventDefault()
+      e.stopPropagation()
+    }
+  }, true)
+}
 
 /* 边界横滑翻页接棒（D4，报告 FIX-VERIFY-2026-11-13 拍板方向①）：pan-x 态下
    Chromium 越 touch-slop 即派 pointercancel 接管滚动——pointerup 永不派发，

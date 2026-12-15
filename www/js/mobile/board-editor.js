@@ -50,6 +50,7 @@ let pageIdx = 0
 let histories = [] // 每页独立的撤销/重做栈 [{ undo, redo }]
 let dirty = false
 let saveTimer = 0
+let saveFailCount = 0
 let pendingWrite = null
 let failToastAt = 0
 let fadeTimer = 0
@@ -59,6 +60,9 @@ let activeBarRect = null
 let resizeRaf = 0
 let orientTimer = 0
 let stageResizeObs = null
+let lastZoomLabel = ''
+let lastViewState = null
+let opening = false
 let closing = false
 let onClosedCb = null
 
@@ -176,7 +180,18 @@ function ensureDlg () {
 
   dlg.querySelector('#btnBoardZoom').addEventListener('click', () => {
     closeHeaderPops()
-    surface?.resetView()
+    if (!surface) return
+    if (lastViewState && !lastViewState.isDefault) {
+      surface.resetView()
+      return
+    }
+    if (surface.getFitMode?.() === 'contain') {
+      surface.setFitMode('fill-width')
+    } else if (lastViewState?.overflowsY) {
+      surface.setFitMode('contain')
+    } else {
+      surface.resetView()
+    }
   })
   dlg.querySelector('#btnBoardBg').addEventListener('click', (e) => {
     e.stopPropagation()
@@ -396,10 +411,17 @@ function saveCurrentPageToBoard () {
 }
 
 function syncZoomUI (v) {
+  lastViewState = v
   const btn = dlg?.querySelector('#btnBoardZoom')
   if (!btn || !v) return
-  btn.textContent = `${Math.round(v.zoom * 100)}%`
-  btn.classList.toggle('on', !v.isDefault)
+  const label = v.isDefault && v.fitMode === 'contain'
+    ? '整页'
+    : `${Math.round(v.zoom * 100)}%`
+  if (label !== lastZoomLabel) {
+    lastZoomLabel = label
+    btn.textContent = label
+  }
+  btn.classList.toggle('on', !v.isDefault || v.fitMode === 'contain')
 }
 
 function loadPageIntoSurface (idx) {
@@ -508,25 +530,39 @@ function handleDrawMove (pt) {
   }
 }
 
+function scheduleSave (delay = 1500) {
+  clearTimeout(saveTimer)
+  saveTimer = setTimeout(() => {
+    saveTimer = 0
+    flushSave()
+  }, delay)
+}
+
 function markDirty () {
   dirty = true
-  clearTimeout(saveTimer)
-  saveTimer = setTimeout(() => flushSave(), 1500)
+  saveFailCount = 0
+  scheduleSave(1500)
 }
 
 async function flushSave () {
   clearTimeout(saveTimer)
   saveTimer = 0
-  if (!dirty || !board) return
+  if (!board) return true
+  if (!dirty) {
+    if (pendingWrite) await pendingWrite
+    return !dirty
+  }
   saveCurrentPageToBoard()
   const snap = JSON.parse(JSON.stringify(board))
   dirty = false
   const run = async () => {
     try {
       await window.solace.writeBoard(snap.id, snap)
+      saveFailCount = 0
       window.dispatchEvent(new CustomEvent('solace-boards-changed', { detail: { id: snap.id } }))
     } catch (err) {
-      dirty = true
+      saveFailCount++
+      if (board && board.id === snap.id) dirty = true
       const now = Date.now()
       if (now - failToastAt > 4000) {
         failToastAt = now
@@ -537,6 +573,13 @@ async function flushSave () {
   const next = (pendingWrite || Promise.resolve()).then(run)
   pendingWrite = next
   try { await next } finally { if (pendingWrite === next) pendingWrite = null }
+  if (dirty && board && board.id === snap.id && dlg?.open && !closing) {
+    const delay = saveFailCount > 0
+      ? Math.min(15000, 3000 * (2 ** Math.min(saveFailCount - 1, 3)))
+      : 1500
+    scheduleSave(delay)
+  }
+  return !dirty
 }
 
 function scheduleResize () {
@@ -573,8 +616,22 @@ async function requestClose () {
     closeToolPops()
     setToolbarFaded(false, true)
     saveCurrentPageToBoard()
-    await flushSave()
-    if (board && surface) {
+    let saved = await flushSave()
+    if (dirty && saveFailCount === 0) saved = await flushSave()
+    if (!saved || dirty) {
+      const discard = await askConfirm({
+        title: '画板保存失败',
+        text: '当前修改未能保存到本地，退出将丢失未保存的笔迹。是否仍要退出？',
+        okText: '放弃并退出'
+      })
+      if (!discard) {
+        if (dirty && board && dlg?.open) scheduleSave(3000)
+        return
+      }
+    }
+    clearTimeout(saveTimer)
+    saveTimer = 0
+    if (saved && board && surface) {
       try {
         const thumbUrl = surface.renderThumbnail(320, {
           strokes: board.pages[0]?.strokes || [],
@@ -599,6 +656,9 @@ async function requestClose () {
     board = null
     histories = []
     dirty = false
+    saveFailCount = 0
+    lastZoomLabel = ''
+    lastViewState = null
     dlg.close()
     onClosedCb?.()
     onClosedCb = null
@@ -609,56 +669,72 @@ async function requestClose () {
 
 export async function openBoardEditor (boardId, { onClosed } = {}) {
   ensureDlg()
-  if (dlg.open && dlg.dataset?.leaving !== '1') return
-  let loaded
+  if (opening || closing || (dlg.open && dlg.dataset?.leaving !== '1')) return
+  opening = true
   try {
-    loaded = await window.solace.readBoard(boardId)
-  } catch (err) {
-    window.toast?.(`无法打开画板：${err?.message || err}`)
-    return
-  }
-  if (loaded.notice) window.toast?.(loaded.notice, 5000)
-  board = loaded
-  board.bg = normalizeBg(board.bg)
-  if (!Array.isArray(board.pages) || !board.pages.length) board.pages = [{ strokes: [] }]
-  histories = board.pages.map(() => ({ undo: [], redo: [] }))
-  pageIdx = 0
-  dirty = false
-  setToolbarFaded(false, true)
-  onClosedCb = onClosed || null
+    let loaded
+    try {
+      loaded = await window.solace.readBoard(boardId)
+    } catch (err) {
+      window.toast?.(`无法打开画板：${err?.message || err}`)
+      return
+    }
+    if (closing || (dlg.open && dlg.dataset?.leaving !== '1')) return
+    if (loaded.notice) window.toast?.(loaded.notice, 5000)
+    board = loaded
+    board.bg = normalizeBg(board.bg)
+    if (!Array.isArray(board.pages) || !board.pages.length) board.pages = [{ strokes: [] }]
+    histories = board.pages.map(() => ({ undo: [], redo: [] }))
+    pageIdx = 0
+    dirty = false
+    saveFailCount = 0
+    lastZoomLabel = ''
+    lastViewState = null
+    clearTimeout(saveTimer)
+    saveTimer = 0
+    setToolbarFaded(false, true)
+    onClosedCb = onClosed || null
 
-  // 打开画板时自动保证默认笔色与纸张明暗适配
-  toolMemo.pen.color = adaptPenColorForPaper(toolMemo.pen.color, board.bg.paper)
-  saveToolState()
+    // 打开画板时自动保证默认笔色与纸张明暗适配
+    toolMemo.pen.color = adaptPenColorForPaper(toolMemo.pen.color, board.bg.paper)
+    saveToolState()
 
-  const host = dlg.querySelector('#boardStageHost')
-  host.innerHTML = ''
-  dlg.showModal()
+    if (surface) {
+      surface.destroy()
+      surface = null
+    }
+    const host = dlg.querySelector('#boardStageHost')
+    host.innerHTML = ''
+    dlg.showModal()
 
-  surface = createSketchSurface({
-    host,
-    size: board.size,
-    bg: board.bg,
-    stagePad: { top: 16, right: 16, bottom: 68, left: 16 },
-    getTool: () => {
-      const t = toolMemo.tool
-      return t === 'eraser' ? { tool: 'eraser', r: toolMemo.eraser.r } : { tool: t, ...toolMemo[t] }
-    },
-    onChange: () => markDirty(),
-    onHistoryChange: () => syncToolbarUI(),
-    onDrawStateChange: handleDrawStateChange,
-    onDrawMove: handleDrawMove,
-    onViewChange: (v) => syncZoomUI(v),
-    allowZoom: true,
-    allowSwipePage: false
-  })
-  loadPageIntoSurface(0)
-  window.addEventListener('resize', onResize)
-  window.addEventListener('orientationchange', onOrientChange)
-  window.visualViewport?.addEventListener?.('resize', onResize)
-  if (typeof ResizeObserver !== 'undefined') {
-    stageResizeObs?.disconnect?.()
-    stageResizeObs = new ResizeObserver(() => scheduleResize())
-    stageResizeObs.observe(host)
+    surface = createSketchSurface({
+      host,
+      size: board.size,
+      bg: board.bg,
+      stagePad: 0,
+      fitMode: 'fill-width',
+      getTool: () => {
+        const t = toolMemo.tool
+        return t === 'eraser' ? { tool: 'eraser', r: toolMemo.eraser.r } : { tool: t, ...toolMemo[t] }
+      },
+      onChange: () => markDirty(),
+      onHistoryChange: () => syncToolbarUI(),
+      onDrawStateChange: handleDrawStateChange,
+      onDrawMove: handleDrawMove,
+      onViewChange: (v) => syncZoomUI(v),
+      allowZoom: true,
+      allowSwipePage: false
+    })
+    loadPageIntoSurface(0)
+    window.addEventListener('resize', onResize)
+    window.addEventListener('orientationchange', onOrientChange)
+    window.visualViewport?.addEventListener?.('resize', onResize)
+    if (typeof ResizeObserver !== 'undefined') {
+      stageResizeObs?.disconnect?.()
+      stageResizeObs = new ResizeObserver(() => scheduleResize())
+      stageResizeObs.observe(host)
+    }
+  } finally {
+    opening = false
   }
 }

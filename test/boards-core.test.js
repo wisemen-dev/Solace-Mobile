@@ -254,3 +254,33 @@ test('promptBoardRename：冲突时支持一键使用编号后缀或返回重新
   })
   assert.equal(r3, null)
 })
+
+test('rebuildIndex 遇到未来版本画板文件时跳过并原地保留，不中止其它合法画板重建', async () => {
+  const { fs, boards } = harness()
+  await boards.create({ title: '正常画板' })
+  // 写入一个 version=2 的未来版本画板文件，并删除 index.json 触发重建
+  await fs.writeText(`boards/${ID2}.json`, JSON.stringify({ version: 2, id: ID2, title: '未来版' }))
+  await fs.rm('boards/index.json')
+
+  const list = await boards.list()
+  assert.equal(list.length, 1, '合法 v1 画板应正常入索引')
+  assert.equal(list[0].id, ID1)
+  assert.equal(await fs.exists(`boards/${ID2}.json`), true, '未来版本文件必须原地保留')
+  assert.equal(await fs.exists(`boards/${ID2}.corrupt-1.json`), false, '未来版本不得当作损坏文件留档')
+  await assert.rejects(() => boards.read(ID2), err => err.futureVersion === true)
+})
+
+test('rename 遇损坏文件留档并清理索引后抛中文错误，遇未来版本拒绝且原地保留', async () => {
+  const { fs, boards } = harness()
+  await boards.create({ title: '待改名板' })
+  await fs.writeText(`boards/${ID1}.json`, '{broken json')
+
+  await assert.rejects(() => boards.rename(ID1, '新标题'), /画板文件已损坏/)
+  assert.equal(await fs.exists(`boards/${ID1}.corrupt-1.json`), true, '损坏画板应留档备份')
+  assert.equal((await boards.list()).length, 0, '损坏条目应从索引清理')
+
+  await fs.writeText(`boards/${ID2}.json`, JSON.stringify({ version: 2, id: ID2 }))
+  await assert.rejects(() => boards.rename(ID2, '再改名'), err => err.futureVersion === true)
+  assert.equal(await fs.exists(`boards/${ID2}.json`), true)
+  assert.equal(await fs.exists(`boards/${ID2}.corrupt-1.json`), false)
+})

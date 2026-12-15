@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
   ZOOM_MIN, ZOOM_MAX, REGION_BUDGET, GESTURE_BUDGET, clampScale,
-  pinchFrame, clampFrame, settleScroll, computeRegion, needShift, gestureK
+  pinchFrame, clampFrame, settleScroll, computeRegion, needShift, gestureK, smoothPinchSample
 } from '../mobile-web/js/mobile/ink-zoom.mjs'
 
 const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8')
@@ -67,7 +67,7 @@ test('起始比例低于下限时（超大页面在窄窗口里，适应模式�
   assert.equal(pinchFrame(1, 200, mid0, { x: 490, y: 350 }, { x: 510, y: 350 }).scale, ZOOM_MIN)
 })
 
-test('平移约束：页面宽于可用区时前缘停在滚动范围内；窄于可用区时按落定后的摆放（横向居中、纵向贴顶）', () => {
+test('平移约束：页面宽于可用区时前缘停在滚动范围内；窄于可用区时按落定后的摆放（横向居中、纵向居中对齐 margin-block:auto）', () => {
   // 滚动窗口 1098×610、内距 18；页面盒子在滚动窗口 (18, -100)，变换原点 (300, 200)
   const base = { box: { x: 18, y: -100 }, origin: { x: 300, y: 200 }, port: { w: 1098, h: 610, padL: 18, padR: 18, padT: 18, padB: 18 } }
   // 放大一倍 → 2000×2600，两维都超出可用区：前缘范围 横 [-920, 18]、纵 [-2018, 18]
@@ -76,9 +76,9 @@ test('平移约束：页面宽于可用区时前缘停在滚动范围内；窄�
   // 缩到一半 → 500×650：横向装得下 → 居中，前缘 = 18 + (1062 - 500) / 2 = 299；纵向仍超出，前缘 0 在 [-58, 18] 内
   const narrow = clampFrame({ ...base, r: 0.5, dx: 0, dy: 0, pageW: 1000, pageH: 1300 })
   assert.deepEqual(narrow, { dx: 131, dy: 0 })
-  // 缩到 0.2 → 200×260：横向居中（前缘 449），纵向贴顶（前缘 18）
+  // 缩到 0.2 → 200×260：横向居中（前缘 449），纵向居中（前缘 18 + (574 - 260) / 2 = 175）
   const tiny = clampFrame({ ...base, r: 0.2, dx: 100, dy: 100, pageW: 1000, pageH: 1300 })
-  assert.deepEqual(tiny, { dx: 191, dy: -42 })
+  assert.deepEqual(tiny, { dx: 191, dy: 115 })
   // 约束后的位置恰是落定布局能给的位置：按 settleScroll 算出的滚动恒在范围内
   for (const c of [wide, narrow, tiny]) {
     const r = c === wide ? 2 : c === narrow ? 0.5 : 0.2
@@ -86,7 +86,7 @@ test('平移约束：页面宽于可用区时前缘停在滚动范围内；窄�
     const w = 1000 * r
     const h = 1300 * r
     const offX = w <= port.w - 36 ? port.padL + (port.w - 36 - w) / 2 : port.padL
-    const offY = h <= port.h - 36 ? port.padT : port.padT
+    const offY = h <= port.h - 36 ? port.padT + (port.h - 36 - h) / 2 : port.padT
     const s = settleScroll({ anchor: base.origin, target: { x: base.box.x + base.origin.x + c.dx, y: base.box.y + base.origin.y + c.dy }, r, canvasOffset: { x: offX, y: offY } })
     const maxL = w + 36 - port.w
     const maxT = h + 36 - port.h
@@ -162,4 +162,22 @@ test('pinchFrame：d0 === 0 时不除零产出 NaN/Infinity（Batch B）', () =>
   assert.equal(f.r, 1)
   assert.equal(f.dx, 10)
   assert.equal(f.dy, 20)
+})
+
+test('smoothPinchSample：静止微颤进入死区锁定、慢速捏合低通抑抖、快速捏合零延迟直通', () => {
+  const s0 = smoothPinchSample(null, { mx: 400, my: 300, dist: 200 })
+  assert.deepEqual(s0, { mx: 400, my: 300, dist: 200 })
+
+  // 电容屏静止持握微噪（位移 < 0.35px, 间距差 < 0.45px）：返回原引用，画面完全静止
+  const jitter = smoothPinchSample(s0, { mx: 400.2, my: 299.9, dist: 200.3 })
+  assert.equal(jitter, s0)
+
+  // 慢速微捏（步长 2px）：平滑过渡，吸收高频交替噪声
+  const slow = smoothPinchSample(s0, { mx: 402, my: 300, dist: 202 })
+  assert.ok(slow.mx > 400.8 && slow.mx < 401.6)
+  assert.ok(slow.dist > 200.8 && slow.dist < 201.6)
+
+  // 快速捏合（步长 >= 9px）：alpha = 1 直通，零跟手滞后
+  const fast = smoothPinchSample(s0, { mx: 420, my: 310, dist: 260 })
+  assert.deepEqual(fast, { mx: 420, my: 310, dist: 260 })
 })

@@ -1,5 +1,5 @@
-// 书写态下拉临时草稿（F2）：仅在阅读手写标注模式（window.inkActive）下可用。
-// 顶栏下方悬挂玻璃把手 #scratchTab，轻点或下拉呼出顶部覆盖草稿抽屉，
+// 阅读态下拉临时草稿（F2）：与 PDF 手写标注解耦，阅读预览打开期间（含沉浸式阅读与标注态）均可随时呼出。
+// 支持双指下滑直呼（阅读态）及顶栏/顶部安全区微光把手 #scratchTab 轻点/下拉，
 // 支持 40%/60%/90% 三档吸附、一键清空（5s 可撤销）与保存为独立画板。
 import { createSketchSurface } from './sketch-surface.js'
 import {
@@ -8,7 +8,7 @@ import {
 } from './sketch-bg.mjs'
 import {
   DEFAULT_RATIO, OPEN_DRAG_THRESHOLD_PX,
-  shouldOpenFromPull, snapScratchRatio, scratchSheetSize,
+  shouldOpenFromPull, shouldOpenFromTwoFingerSwipe, snapScratchRatio, scratchSheetSize,
   defaultScratchPaper, formatScratchTitle
 } from './scratch-core.mjs'
 
@@ -73,6 +73,8 @@ function initScratch () {
   let loaded = false
   let loadingPromise = null
   let dirty = false
+  let editSeq = 0
+  let savingBoard = false
   let saveTimer = 0
   let undoTimer = 0
   let failToastAt = 0
@@ -90,7 +92,7 @@ function initScratch () {
     tab.hidden = true
     tab.title = '下拉临时草稿'
     tab.setAttribute('aria-label', '下拉临时草稿')
-    tab.innerHTML = '<span class="scratch-tab-pill" aria-hidden="true"></span><span class="scratch-tab-chev" aria-hidden="true">⌄</span>'
+    tab.innerHTML = '<span class="scratch-tab-pill" aria-hidden="true"></span>'
 
     panel = document.createElement('section')
     panel.id = 'scratchPanel'
@@ -143,10 +145,25 @@ function initScratch () {
     wireToolbar()
   }
 
+  function previewOpen () {
+    return !!(overlay && !overlay.hidden)
+  }
+
+  function canShowTab () {
+    if (!previewOpen() || open || tabDrag?.dragging) return false
+    if (document.body.classList.contains('ink-zooming')) return false
+    if (document.body.classList.contains('dial-open')) return false
+    if (window.linkSelecting) return false
+    const toc = document.getElementById('tocPanel')
+    const notes = document.getElementById('notesPanel')
+    if (toc && !toc.hidden) return false
+    if (notes && !notes.hidden) return false
+    return true
+  }
+
   function syncTabVisibility () {
     if (!tab) return
-    const zooming = document.body.classList.contains('ink-zooming')
-    tab.hidden = !(window.inkActive && !open && !tabDrag?.dragging && !zooming)
+    tab.hidden = !canShowTab()
   }
 
   function closePops () {
@@ -182,7 +199,7 @@ function initScratch () {
     const hasStrokes = !!(surface && surface.getPage().length)
     panel.querySelector('#btnScratchUndo').disabled = !(surface && surface.canUndo())
     panel.querySelector('#btnScratchRedo').disabled = !(surface && surface.canRedo())
-    panel.querySelector('#btnScratchSave').disabled = !hasStrokes
+    panel.querySelector('#btnScratchSave').disabled = savingBoard || !hasStrokes
     panel.querySelector('#btnScratchClear').disabled = !hasStrokes
   }
 
@@ -253,6 +270,7 @@ function initScratch () {
           syncToolbarUI()
         }
         surface?.setBg(curBg)
+        editSeq++
         markDirty()
         buildBgPop()
       })
@@ -340,6 +358,7 @@ function initScratch () {
         ? { tool: 'eraser', r: toolMemo.eraser.r }
         : { tool: 'pen', ...toolMemo.pen }),
       onChange: () => {
+        editSeq++
         hideUndoPill()
         markDirty()
         syncToolbarUI()
@@ -354,23 +373,25 @@ function initScratch () {
   async function ensureLoaded () {
     if (loaded) return
     if (loadingPromise) return loadingPromise
+    const loadSeqAtStart = editSeq
     loadingPromise = (async () => {
       try {
         const data = await window.solace.readScratch()
         if (data?.notice) window.toast?.(data.notice, 5000)
-        if (data && Array.isArray(data.strokes) && data.strokes.length) {
+        // 仅在用户尚未抢先落笔或修改背景时回灌盘上草稿（bg/size/strokes 整体保护）
+        if (
+          data && Array.isArray(data.strokes) && data.strokes.length &&
+          !dirty && editSeq === loadSeqAtStart && surface && !surface.getPage().length
+        ) {
           if (data.bg) {
             curBg = normalizeBg(data.bg)
-            surface?.setBg(curBg)
+            surface.setBg(curBg)
           }
           if (data.size) {
             curSize = data.size
-            surface?.setSize(curSize)
+            surface.setSize(curSize)
           }
-          // 仅在用户尚未抢先落笔时回灌盘上草稿，避免覆盖新写的内容
-          if (!dirty && surface && !surface.getPage().length) {
-            surface.setPage(data.strokes, { resetHistory: true })
-          }
+          surface.setPage(data.strokes, { resetHistory: true })
         }
         loaded = true
       } catch (err) {
@@ -399,12 +420,20 @@ function initScratch () {
     document.body.classList.add('scratch-open')
     syncTabVisibility()
 
-    // 打开时沿用当前手写标注钢笔色与粗细，并适配当前草稿纸明暗
-    const inkPen = window.__inkPenState?.()
-    if (inkPen) {
-      toolMemo.pen.color = adaptPenColorForPaper(inkPen.color, curBg.paper)
-      toolMemo.pen.width = PEN_WIDTHS.includes(inkPen.width) ? inkPen.width : toolMemo.pen.width
-      saveToolState()
+    // 仅在处于 PDF 手写标注态时继承当前标注钢笔色与粗细；普通/沉浸阅读态沿用小画板自身记忆
+    if (window.inkActive) {
+      const inkPen = window.__inkPenState?.()
+      if (inkPen) {
+        toolMemo.pen.color = adaptPenColorForPaper(inkPen.color, curBg.paper)
+        toolMemo.pen.width = PEN_WIDTHS.includes(inkPen.width) ? inkPen.width : toolMemo.pen.width
+        saveToolState()
+      }
+    } else {
+      const adapted = adaptPenColorForPaper(toolMemo.pen.color, curBg.paper)
+      if (adapted !== toolMemo.pen.color) {
+        toolMemo.pen.color = adapted
+        saveToolState()
+      }
     }
 
     ensureSurface()
@@ -454,43 +483,64 @@ function initScratch () {
   }
 
   async function saveAsBoard () {
-    if (!surface) return
+    if (savingBoard || !surface) return
+    const snapSeq = editSeq
     const strokes = surface.getPage()
     if (!strokes.length) return
+    const saveBg = { ...curBg }
+    const saveSize = { ...curSize }
     const docTitle = document.getElementById('previewTitle')?.textContent || ''
     const page = curPage || Number(document.getElementById('pageJump')?.value) || 1
     const docId = curDocId || window.currentPreviewId || ''
     const title = formatScratchTitle(docTitle, page)
     const origin = docId ? { docId, docTitle, page } : undefined
+    savingBoard = true
+    syncToolbarUI()
     try {
       const created = await window.solace.createBoard({
         title,
-        bg: curBg,
-        size: curSize,
+        bg: saveBg,
+        size: saveSize,
         origin,
         pages: [{ strokes }]
       })
       try {
-        const thumbUrl = surface.renderThumbnail(320)
+        const thumbUrl = surface.renderThumbnail(320, { strokes, size: saveSize, bg: saveBg })
         await window.solace.setBoardThumb(created.id, thumbUrl)
       } catch { /* 缩略图失败不影响保存 */ }
-      await window.solace.clearScratch()
-      dirty = false
-      clearTimeout(saveTimer)
-      saveTimer = 0
-      surface.setPage([], { resetHistory: true })
       window.dispatchEvent(new CustomEvent('solace-boards-changed', { detail: { id: created.id } }))
-      window.toast?.(`已存为画板《${created.title}》`)
-      closeScratch({ skipFlush: true })
+
+      if (editSeq === snapSeq) {
+        await window.solace.clearScratch()
+      }
+      if (editSeq === snapSeq) {
+        dirty = false
+        clearTimeout(saveTimer)
+        saveTimer = 0
+        surface.setPage([], { resetHistory: true })
+        window.toast?.(`已存为画板《${created.title}》`)
+        closeScratch({ skipFlush: true })
+      } else {
+        // 保存或清盘期间用户继续书写或修改了草稿：绝不清空新增笔迹，也不强关抽屉
+        const curStrokes = surface.getPage()
+        if (curStrokes.length > strokes.length && strokes.every((s, i) => curStrokes[i] === s)) {
+          surface.setPage(curStrokes.slice(strokes.length), { resetHistory: true })
+        }
+        markDirty()
+        window.toast?.(`已存为画板《${created.title}》，保存期间的新笔迹已保留在草稿中`)
+      }
     } catch (err) {
       window.toast?.(`保存画板失败：${err?.message || err}`)
+    } finally {
+      savingBoard = false
+      syncToolbarUI()
     }
   }
 
   /* ---- 把手下拉与轻点 ---- */
   function wireTabGestures () {
     tab.addEventListener('pointerdown', (e) => {
-      if (!window.inkActive || open || document.body.classList.contains('ink-zooming')) return
+      if (!canShowTab()) return
       if (tabDrag) return
       e.preventDefault()
       e.stopPropagation()
@@ -590,6 +640,51 @@ function initScratch () {
     grip.addEventListener('lostpointercapture', endGrip)
   }
 
+  /* ---- 沉浸/普通阅读态双指下滑直呼小画板（零冲突：画笔态仍归 PDF 缩放平移） ---- */
+  const previewBody = document.getElementById('previewBody')
+  let twoFinger = null
+  if (previewBody) {
+    const canTwoFingerOpen = () => {
+      if (!canShowTab() || window.inkActive) return false
+      if (document.querySelector?.('dialog[open]')) return false
+      return true
+    }
+    previewBody.addEventListener('touchstart', (e) => {
+      if (!e.touches || e.touches.length !== 2 || !canTwoFingerOpen()) {
+        twoFinger = null
+        return
+      }
+      const a = e.touches[0], b = e.touches[1]
+      twoFinger = {
+        x0: (a.clientX + b.clientX) / 2,
+        y0: (a.clientY + b.clientY) / 2,
+        d0: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+        triggered: false
+      }
+    }, { passive: true })
+    previewBody.addEventListener('touchmove', (e) => {
+      if (!twoFinger) return
+      if (!e.touches || e.touches.length !== 2 || !canTwoFingerOpen()) {
+        twoFinger = null
+        return
+      }
+      const a = e.touches[0], b = e.touches[1]
+      const mx = (a.clientX + b.clientX) / 2
+      const my = (a.clientY + b.clientY) / 2
+      const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)
+      const dy = my - twoFinger.y0
+      const dx = mx - twoFinger.x0
+      if (!twoFinger.triggered && shouldOpenFromTwoFingerSwipe(dy, dx, dist - twoFinger.d0)) {
+        twoFinger.triggered = true
+        e.preventDefault()
+        openScratch(DEFAULT_RATIO)
+      }
+    }, { passive: false })
+    const clearTwoFinger = () => { twoFinger = null }
+    previewBody.addEventListener('touchend', clearTwoFinger, { passive: true })
+    previewBody.addEventListener('touchcancel', clearTwoFinger, { passive: true })
+  }
+
   /* ---- 生命周期与跨模块仲裁 ---- */
   window.__scratchClose = () => {
     if (!open) return false
@@ -602,9 +697,14 @@ function initScratch () {
     if (!d) return
     if (d.docId) curDocId = d.docId
     if (d.page != null) curPage = Number(d.page) || 1
+    if (previewOpen()) {
+      ensureDom()
+      syncTabVisibility()
+    }
   })
 
   window.addEventListener('solace-ink-close', () => {
+    twoFinger = null
     if (open) closeScratch()
     else syncTabVisibility()
   })
@@ -634,14 +734,21 @@ function initScratch () {
   window.addEventListener('orientationchange', handleViewportChange)
 
   if (typeof MutationObserver !== 'undefined') {
-    new MutationObserver(() => {
-      if (window.inkActive) ensureDom()
-      if (!window.inkActive && open) closeScratch()
+    const onStateMut = () => {
+      if (previewOpen()) ensureDom()
+      else if (open) closeScratch()
       syncTabVisibility()
-    }).observe(document.body, { attributes: true, attributeFilter: ['class'] })
+    }
+    const obs = new MutationObserver(onStateMut)
+    obs.observe(document.body, { attributes: true, attributeFilter: ['class'] })
+    obs.observe(overlay, { attributes: true, attributeFilter: ['hidden'] })
+    for (const id of ['tocPanel', 'notesPanel']) {
+      const p = document.getElementById(id)
+      if (p) obs.observe(p, { attributes: true, attributeFilter: ['hidden'] })
+    }
   }
 
-  if (window.inkActive) {
+  if (previewOpen()) {
     ensureDom()
     syncTabVisibility()
   }
