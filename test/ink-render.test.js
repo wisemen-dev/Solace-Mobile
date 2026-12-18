@@ -174,3 +174,13 @@ test('方案 3A：保角微去抖、真压感曲线生效、短点零削尖与�
   assert.ok(strokeCall && Math.abs(strokeCall[1] - 0.22) < 1e-6, '钢笔外缘应叠加 0.22 透明度微浸润柔边')
   assert.ok(Math.abs(strokeCall[2] - (0.82 / 2.5)) < 1e-6, '柔边线宽应按物理像素反算保持恒定细腻度')
 })
+
+test('strokeOpts：钢笔不得自带 easing（半径比值上套 sin 会使成稿比实时预览粗约 41%）', () => {
+  const o = strokeOpts({ tool: 'pen', width: 4, pressure: true })
+  assert.equal(o.easing, undefined)
+  const pts = [[0, 0, 0.5], [20, 0, 0.5], [40, 0, 0.5], [60, 0, 0.5]]
+  const out = getStroke(pts, { ...o, start: { cap: true, taper: 0 }, end: { cap: true, taper: 0 } })
+  const ys = out.map(p => p[1])
+  const w = Math.max(...ys) - Math.min(...ys)
+  assert.ok(w <= 4 * 1.05, `中压直线笔宽应≈笔宽 4，实际 ${w}`)
+})

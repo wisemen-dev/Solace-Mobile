@@ -153,49 +153,56 @@ async function refreshList () {
   body.appendChild(grid)
 }
 
+let cardMenuOpen = false
 async function openCardMenu (b) {
-  const act = await askChoice({
-    title: b.title,
-    text: `${b.pageCount || 1} 页 · ${BG_PATTERN_LABELS[b.bg?.pattern] || '点阵'}`,
-    choices: [
-      { label: '打开画板', value: 'open', primary: true },
-      { label: '重命名', value: 'rename' },
-      { label: '删除画板', value: 'delete' }
-    ]
-  })
-  if (act === 'open') {
-    openBoardEditor(b.id, { onClosed: () => { if (libDlg?.open) refreshList() } })
-  } else if (act === 'rename') {
-    const res = await promptBoardRename({
-      currentTitle: b.title,
-      excludeId: b.id,
-      askText,
-      askChoice,
-      listBoards: () => window.solace.listBoards(),
-      toast: window.toast
+  if (cardMenuOpen) return
+  cardMenuOpen = true
+  try {
+    const act = await askChoice({
+      title: b.title,
+      text: `${b.pageCount || 1} 页 · ${BG_PATTERN_LABELS[b.bg?.pattern] || '点阵'}`,
+      choices: [
+        { label: '打开画板', value: 'open', primary: true },
+        { label: '重命名', value: 'rename' },
+        { label: '删除画板', value: 'delete' }
+      ]
     })
-    if (!res) return
-    try {
-      await window.solace.renameBoard(b.id, res.title)
-      if (res.autoSuffixed) window.toast?.(`已重命名为《${res.title}》`)
-      refreshList()
-    } catch (err) {
-      window.toast?.(`重命名失败：${err?.message || err}`)
+    if (act === 'open') {
+      openBoardEditor(b.id, { onClosed: () => { if (libDlg?.open) refreshList() } })
+    } else if (act === 'rename') {
+      const res = await promptBoardRename({
+        currentTitle: b.title,
+        excludeId: b.id,
+        askText,
+        askChoice,
+        listBoards: () => window.solace.listBoards(),
+        toast: window.toast
+      })
+      if (!res) return
+      try {
+        await window.solace.renameBoard(b.id, res.title)
+        if (res.autoSuffixed) window.toast?.(`已重命名为《${res.title}》`)
+        refreshList()
+      } catch (err) {
+        window.toast?.(`重命名失败：${err?.message || err}`)
+      }
+    } else if (act === 'delete') {
+      const ok = await askConfirm({
+        title: `删除画板《${b.title}》？`,
+        text: '平板端永久删除，无回收站，删除后无法恢复。',
+        okText: '永久删除'
+      })
+      if (!ok) return
+      try {
+        await window.solace.deleteBoard(b.id)
+        window.toast?.('画板已删除')
+        refreshList()
+      } catch (err) {
+        window.toast?.(`删除失败：${err?.message || err}`)
+      }
     }
-  } else if (act === 'delete') {
-    const ok = await askConfirm({
-      title: `删除画板《${b.title}》？`,
-      text: '平板端永久删除，无回收站，删除后无法恢复。',
-      okText: '永久删除'
-    })
-    if (!ok) return
-    try {
-      await window.solace.deleteBoard(b.id)
-      window.toast?.('画板已删除')
-      refreshList()
-    } catch (err) {
-      window.toast?.(`删除失败：${err?.message || err}`)
-    }
+  } finally {
+    cardMenuOpen = false
   }
 }
 
@@ -256,6 +263,7 @@ function ensureNewDlg () {
 
 function openNewBoardDialog () {
   ensureNewDlg()
+  if (newDlg.open && newDlg.dataset?.leaving !== '1') return
   const state = readLastPrefs()
   const titleInput = newDlg.querySelector('#boardNewTitle')
   const hintEl = newDlg.querySelector('#boardNewTitleHint')
@@ -364,7 +372,7 @@ function openNewBoardDialog () {
 
 export function openBoardLibrary () {
   ensureLibDlg()
-  if (!libDlg.open) libDlg.showModal()
+  if (!libDlg.open || libDlg.dataset?.leaving === '1') libDlg.showModal()
   refreshList()
 }
 

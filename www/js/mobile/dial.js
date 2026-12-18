@@ -439,6 +439,7 @@ function initDial () {
   /* ---- 开关表盘 ---- */
   function openDial (opts = {}) {
     if (window.inkActive || window.linkSelecting) return false
+    if (document.body.classList.contains('scratch-open')) return false // 小画板（z-index 9）在上，不在其下方开表盘
     build()
     total = Number(document.getElementById('pageTotal')?.textContent) || 0
     if (total <= 1) return false

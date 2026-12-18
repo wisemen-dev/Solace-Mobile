@@ -159,12 +159,11 @@ export function createBoards ({ fs, randomUUID, now = () => new Date() }) {
 
   async function sweepTmpOnce () {
     if (sweptTmp) return
-    sweptTmp = true
     let entries
     try {
       entries = await fs.readdir('boards')
     } catch (err) {
-      if (isNotFoundError(err)) return
+      if (isNotFoundError(err)) { sweptTmp = true; return }
       throw err
     }
     for (const ent of entries) {
@@ -173,6 +172,7 @@ export function createBoards ({ fs, randomUUID, now = () => new Date() }) {
         await fs.rm(`boards/${ent.name}`)
       }
     }
+    sweptTmp = true
   }
 
   async function archiveCorrupt (path, baseName, raw) {
@@ -394,6 +394,8 @@ export function createBoards ({ fs, randomUUID, now = () => new Date() }) {
     if (!m) throw new Error('无效的缩略图数据')
     return q.run(async () => {
       await sweepTmpOnce()
+      // 迟到写防御：画板已删除则放弃缩略图落盘，防止留下孤儿 .thumb.jpg
+      if (!await fs.exists(boardPath(safeId))) return false
       await fs.mkdirp('boards')
       await fs.writeFileAtomicB64(thumbPath(safeId), m[2])
       return true

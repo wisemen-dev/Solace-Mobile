@@ -49,6 +49,8 @@ let board = null
 let pageIdx = 0
 let histories = [] // 每页独立的撤销/重做栈 [{ undo, redo }]
 let dirty = false
+let thumbDirty = false
+let actionModalOpen = false
 let saveTimer = 0
 let saveFailCount = 0
 let pendingWrite = null
@@ -148,34 +150,44 @@ function ensureDlg () {
   dlg.querySelector('#btnBoardClear').addEventListener('click', async () => {
     closeToolPops()
     setToolbarFaded(false, true)
-    if (!surface || !surface.getPage().length) return
-    const res = await askConfirm({
-      title: '清空当前画板页？',
-      text: '将清空本页所有笔迹，清空后仍可在本次会话内点击撤销找回。',
-      okText: '清空'
-    })
-    if (res) surface.clear()
+    if (actionModalOpen || !surface || !surface.getPage().length) return
+    actionModalOpen = true
+    try {
+      const res = await askConfirm({
+        title: '清空当前画板页？',
+        text: '将清空本页所有笔迹，清空后仍可在本次会话内点击撤销找回。',
+        okText: '清空'
+      })
+      if (res) surface.clear()
+    } finally {
+      actionModalOpen = false
+    }
   })
   dlg.querySelector('#btnBoardCollapse').addEventListener('click', () => setToolbarCollapsed(true))
   dlg.querySelector('#btnBoardFab').addEventListener('click', () => setToolbarCollapsed(false))
 
   dlg.querySelector('#btnBoardBack').addEventListener('click', () => requestClose())
   dlg.querySelector('#boardEdTitle').addEventListener('click', async () => {
-    if (!board) return
-    const res = await promptBoardRename({
-      currentTitle: board.title,
-      excludeId: board.id,
-      askText,
-      askChoice,
-      listBoards: () => window.solace.listBoards(),
-      toast: window.toast
-    })
-    if (!res) return
-    board.title = res.title
-    dlg.querySelector('#boardEdTitle').textContent = res.title
-    markDirty()
-    await flushSave()
-    if (res.autoSuffixed) window.toast?.(`已重命名为《${res.title}》`)
+    if (actionModalOpen || !board) return
+    actionModalOpen = true
+    try {
+      const res = await promptBoardRename({
+        currentTitle: board.title,
+        excludeId: board.id,
+        askText,
+        askChoice,
+        listBoards: () => window.solace.listBoards(),
+        toast: window.toast
+      })
+      if (!res) return
+      board.title = res.title
+      dlg.querySelector('#boardEdTitle').textContent = res.title
+      markDirty()
+      await flushSave()
+      if (res.autoSuffixed) window.toast?.(`已重命名为《${res.title}》`)
+    } finally {
+      actionModalOpen = false
+    }
   })
 
   dlg.querySelector('#btnBoardZoom').addEventListener('click', () => {
@@ -454,13 +466,19 @@ function addPage () {
 }
 
 async function deletePage () {
-  if (!board || !surface || board.pages.length <= 1) return
+  if (actionModalOpen || !board || !surface || board.pages.length <= 1) return
   if (surface.getPage().length) {
-    const ok = await askConfirm({
-      title: `删除第 ${pageIdx + 1} 页？`,
-      text: '该页包含手写内容，删除后不可恢复。',
-      okText: '删除'
-    })
+    actionModalOpen = true
+    let ok = false
+    try {
+      ok = await askConfirm({
+        title: `删除第 ${pageIdx + 1} 页？`,
+        text: '该页包含手写内容，删除后不可恢复。',
+        okText: '删除'
+      })
+    } finally {
+      actionModalOpen = false
+    }
     if (!ok) return
   }
   board.pages.splice(pageIdx, 1)
@@ -487,7 +505,13 @@ function movePage (delta) {
 function flipOrientation () {
   if (!board || !surface) return
   if (board.pages.length !== 1 || surface.getPage().length) return
-  board.size = { w: board.size.h, h: board.size.w }
+  // A4 纸张（1000×1414 ↔ 1414×1000）直接互换；全屏画幅翻转宽高比时保持逻辑宽度 1000，
+  // 避免 fill-width 铺满下网格间距与笔宽因逻辑宽骤缩而被异常放大
+  const isA4 = (board.size.w === 1000 && board.size.h === 1414) ||
+    (board.size.w === 1414 && board.size.h === 1000)
+  board.size = isA4
+    ? { w: board.size.h, h: board.size.w }
+    : { w: 1000, h: Math.max(400, Math.min(2400, Math.round(1000 * (board.size.w / Math.max(1, board.size.h))))) }
   surface.setSize(board.size)
   surface.resetView()
   markDirty()
@@ -540,8 +564,24 @@ function scheduleSave (delay = 1500) {
 
 function markDirty () {
   dirty = true
+  thumbDirty = true
   saveFailCount = 0
   scheduleSave(1500)
+}
+
+async function updateBoardThumb () {
+  if (!board || !surface || !thumbDirty) return
+  const b = board
+  thumbDirty = false
+  try {
+    const thumbUrl = surface.renderThumbnail(320, {
+      strokes: b.pages[0]?.strokes || [],
+      size: b.size,
+      bg: b.bg
+    })
+    await window.solace.setBoardThumb(b.id, thumbUrl)
+    window.dispatchEvent(new CustomEvent('solace-boards-changed', { detail: { id: b.id } }))
+  } catch { /* 缩略图失败不阻断流程 */ }
 }
 
 async function flushSave () {
@@ -604,7 +644,10 @@ const onOrientChange = () => {
     scheduleResize()
   }, 150)
 }
-const onBgFlush = () => { if (dlg?.open && board) flushSave() }
+const onBgFlush = () => {
+  if (!dlg?.open || !board) return
+  flushSave().then((ok) => { if (ok && thumbDirty) updateBoardThumb() })
+}
 window.addEventListener('solace-board-flush', onBgFlush)
 window.addEventListener('solace-ink-flush', onBgFlush)
 
@@ -631,16 +674,8 @@ async function requestClose () {
     }
     clearTimeout(saveTimer)
     saveTimer = 0
-    if (saved && board && surface) {
-      try {
-        const thumbUrl = surface.renderThumbnail(320, {
-          strokes: board.pages[0]?.strokes || [],
-          size: board.size,
-          bg: board.bg
-        })
-        await window.solace.setBoardThumb(board.id, thumbUrl)
-        window.dispatchEvent(new CustomEvent('solace-boards-changed', { detail: { id: board.id } }))
-      } catch { /* 缩略图失败不阻断退出 */ }
+    if (saved && board && surface && thumbDirty) {
+      await updateBoardThumb()
     }
     window.removeEventListener('resize', onResize)
     window.removeEventListener('orientationchange', onOrientChange)
@@ -656,6 +691,7 @@ async function requestClose () {
     board = null
     histories = []
     dirty = false
+    thumbDirty = false
     saveFailCount = 0
     lastZoomLabel = ''
     lastViewState = null
@@ -687,6 +723,7 @@ export async function openBoardEditor (boardId, { onClosed } = {}) {
     histories = board.pages.map(() => ({ undo: [], redo: [] }))
     pageIdx = 0
     dirty = false
+    thumbDirty = false
     saveFailCount = 0
     lastZoomLabel = ''
     lastViewState = null

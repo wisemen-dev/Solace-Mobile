@@ -3383,9 +3383,12 @@ test('scratch-pad.js：沉浸阅读态（非画笔态）下双指下滑直接呼
   const panel = byId.get('scratchPanel')
   assert.equal(tab.hidden, false, '非画笔态阅读预览下顶部把手也应可见')
   let prevented = false
-  previewBody.dispatchEvent({ type: 'touchstart', touches: [{ clientX: 300, clientY: 200 }, { clientX: 420, clientY: 200 }] })
+  let startPrevented = false
+  previewBody.dispatchEvent({ type: 'touchstart', cancelable: true, touches: [{ clientX: 300, clientY: 200 }, { clientX: 420, clientY: 200 }], preventDefault () { startPrevented = true } })
+  assert.equal(startPrevented, true, '双指落指即拦下原生纵向滚动，避免 48px 判定前正文被带走')
   previewBody.dispatchEvent({
     type: 'touchmove',
+    cancelable: true,
     touches: [{ clientX: 302, clientY: 280 }, { clientX: 422, clientY: 280 }],
     preventDefault () { prevented = true }
   })
@@ -3504,6 +3507,7 @@ test('mobile.js：退出画笔与旋屏自动适应 + 封面长按拦截原生�
   win.innerWidth = 1200; win.innerHeight = 760
   zoomFitBtn.classList.add('on')
   win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: ID, page: 1, baseW: 595, baseH: 842, cssW: 434, cssH: 615 } })
+  for (const [id, t] of [...timers]) if (t.ms === 0 || t.ms === 800) { timers.delete(id); t.fn() } // 渲染落定：解除上次适应的 settling 锁
   win.dispatchEvent({ type: 'resize' })
   const orientTimer = [...timers.values()].find(t => t.ms >= 140 && t.ms <= 200)
   assert.ok(orientTimer, '旋屏应触发延迟重适应')
@@ -3779,4 +3783,192 @@ test('问题 2：PDF 真实位图下启用单画布原子预合成（.ink-pinch-
   assert.equal(api.body.classList.contains('ink-pinch-unified'), false)
   assert.equal(pinchNode.width, 0, '手势结束应立即释放预合成画布显存')
   assert.equal(pinchNode.hidden, true)
+})
+
+test('审查修复：小画板读盘前禁写、退出预览释放显存、返回键优先级高于表盘/工具簇且触控热区 ≥44px', async () => {
+  // 1. boot.mjs 返回键优先级：__scratchClose 必须排在 __dialClose 与 __toolsClose 之前
+  const bootSrc = readFileSync(new URL('../bridge/boot.mjs', import.meta.url), 'utf8')
+  const iScratch = bootSrc.indexOf('window.__scratchClose?.()')
+  const iDial = bootSrc.indexOf('window.__dialClose?.()')
+  const iTools = bootSrc.indexOf('window.__toolsClose?.()')
+  assert.ok(iScratch > 0 && iDial > iScratch && iTools > iScratch, '小画板返回键关闭必须优先于表盘与工具簇')
+
+  // 2. dial.js openDial 必须拦截 scratch-open
+  const dialSrc = readFileSync(new URL('../mobile-web/js/mobile/dial.js', import.meta.url), 'utf8')
+  const openDialBody = dialSrc.slice(dialSrc.indexOf('function openDial'), dialSrc.indexOf('function openDial') + 260)
+  assert.ok(openDialBody.includes("classList.contains('scratch-open')"), 'openDial 应在 scratch-open 时直接拒绝打开表盘')
+
+  // 3. scratch-pad.js：读盘失败（EIO/未来版本）时不写盘/不清盘，退出预览后销毁 surface 释放显存并复位半拉抽屉
+  const scratchSrc = readFileSync(new URL('../mobile-web/js/mobile/scratch-pad.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
+    const listeners = new Map()
+    const node = {
+      tag, id, hidden: false, disabled: false, textContent: '', value: '',
+      dataset: {}, children: [], classList: stubClassList(), style: stubStyle(),
+      setAttribute () {}, getAttribute () { return null },
+      appendChild (c) { node.children.push(c); if (c.id) byId.set(c.id, c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      querySelector (s) {
+        if (s.includes('.ink-dot')) return makeNode('span')
+        if (s.includes('.ink-wl')) return makeNode('span')
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+        if (s === '.scratch-stage-host') return stageHost
+        if (s === '.scratch-grip') return gripNode
+        return null
+      },
+      querySelectorAll () { return [] },
+      closest () { return null }
+    }
+    if (id) byId.set(id, node)
+    return node
+  }
+  const overlay = makeNode('div', 'previewOverlay')
+  makeNode('div', 'previewBody')
+  const tocPanel = makeNode('div', 'tocPanel'); tocPanel.hidden = true
+  const notesPanel = makeNode('div', 'notesPanel'); notesPanel.hidden = true
+  const stageHost = makeNode('div')
+  const gripNode = makeNode('div')
+  for (const id of [
+    'btnScratchUndo', 'btnScratchRedo', 'btnScratchColor', 'btnScratchWidth',
+    'btnScratchBg', 'btnScratchClear', 'btnScratchSave', 'btnScratchHide',
+    'scratchUndoPill', 'btnScratchQuickUndo', 'scratchPalette', 'scratchWidths', 'scratchBgPop'
+  ]) makeNode('button', id)
+  const docBody = makeNode('body')
+  const win = makeNode('window')
+  win.innerWidth = 800; win.innerHeight = 1200
+  win.inkActive = false
+  win.toast = () => {}
+  let readShouldFail = true
+  let writeCalls = 0
+  let clearCalls = 0
+  win.solace = {
+    readScratch: async () => { if (readShouldFail) throw new Error('EIO'); return { version: 1, strokes: [] } },
+    writeScratch: async () => { writeCalls++; return true },
+    clearScratch: async () => { clearCalls++; return true }
+  }
+  let onChangeCb = null
+  let destroyCount = 0
+  let pageStrokes = []
+  const makePanel = (t) => { const n = makeNode(t); Object.defineProperty(n, 'innerHTML', { set () {}, get () { return '' } }); return n }
+  runInNewContext(scratchSrc, {
+    window: win,
+    document: { body: docBody, documentElement: { dataset: { theme: 'paper' } }, getElementById: id => byId.get(id) || null, querySelector: () => null, createElement: t => makePanel(t) },
+    console, localStorage: { getItem: () => null, setItem () {} },
+    setTimeout: () => 1, clearTimeout () {}, performance: { now: () => 1000 },
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    MutationObserver: class { observe () {} },
+    createSketchSurface: (opts) => {
+      onChangeCb = opts.onChange
+      return {
+        setPage (s) { pageStrokes = s.slice() },
+        getPage: () => pageStrokes.slice(),
+        setBg () {}, setSize () {}, resize () {}, canUndo: () => false, canRedo: () => false,
+        destroy () { destroyCount++ }
+      }
+    },
+    ...sketchBg, ...scratchCore
+  })
+
+  // 打开草稿（首次 readScratch EIO 失败），落一笔再收起：不得覆盖或清空磁盘原草稿
+  const tab = byId.get('scratchTab')
+  tab.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: 400, clientY: 60, preventDefault () {}, stopPropagation () {} })
+  tab.dispatchEvent({ type: 'pointerup', pointerId: 1, clientX: 400, clientY: 60 })
+  await settle()
+  pageStrokes = [{ id: 's1' }]
+  onChangeCb()
+  win.__scratchClose()
+  await settle()
+  assert.equal(writeCalls, 0, '原草稿读盘失败时不得写盘覆写磁盘旧稿')
+  assert.equal(clearCalls, 0, '原草稿读盘失败时不得清盘删除磁盘旧稿')
+
+  // 恢复可读并退出阅读预览：冲刷完成后应销毁 surface 释放显存
+  readShouldFail = false
+  win.dispatchEvent({ type: 'solace-ink-close' })
+  await settle()
+  await settle()
+  assert.equal(writeCalls, 1, '读盘恢复后应正常保存草稿')
+  assert.equal(destroyCount, 1, '退出阅读后应调用 surface.destroy() 释放画布显存')
+
+  // 4. CSS 触控热区与 reduced-motion / WebKit 前缀检查
+  const cssSrc = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
+  assert.match(cssSrc, /\.scratch-act-btn\s*\{[^}]*min-height:\s*44px/, '.scratch-act-btn 应满足 ≥44px 触控高度')
+  assert.match(cssSrc, /\.board-chip::after\s*\{[^}]*inset:\s*-6px/, '.board-chip 应通过 ::after 外扩触控热区')
+  assert.match(cssSrc, /\.board-paper-btn::after\s*\{[^}]*inset:\s*-9px/, '.board-paper-btn 热区外扩应达到 44px')
+  assert.match(cssSrc, /\.board-origin-chip\s*\{[^}]*-webkit-backdrop-filter:\s*blur\(8px\)/, '.board-origin-chip 须含 -webkit-backdrop-filter')
+  assert.match(cssSrc, /\.board-card\s*\{\s*animation:\s*none;\s*transition:\s*none;\s*\}/, 'reduced-motion 应同时关断 .board-card transition')
+})
+
+test('审查收口：退场重开吞旧 close 防误结算、画板列表退场可重开、橡皮光圈低倍率对齐与全屏画板翻转保宽', async () => {
+  // 1. dialog-motion.js：退场期内重调 showModal 时，origClose 排入的旧 close 不得触发调用方新绑定的 onclose
+  const motionSrc = readFileSync(new URL('../mobile-web/js/mobile/dialog-motion.js', import.meta.url), 'utf8')
+    .replace(/^export /gm, '')
+  const queued = []
+  class FakeDialog {
+    constructor () {
+      this.open = false
+      this.dataset = {}
+      this.classList = stubClassList()
+      this.onclose = null
+      this._listeners = []
+    }
+    addEventListener (t, fn, opts) { this._listeners.push({ t, fn, capture: typeof opts === 'object' ? !!opts.capture : !!opts, once: typeof opts === 'object' && !!opts.once }) }
+    removeEventListener (t, fn, opts) {
+      const cap = typeof opts === 'object' ? !!opts.capture : !!opts
+      this._listeners = this._listeners.filter(l => !(l.t === t && l.fn === fn && l.capture === cap))
+    }
+    dispatchClose () {
+      let stopped = false
+      const ev = { type: 'close', target: this, stopImmediatePropagation () { stopped = true } }
+      for (const l of [...this._listeners]) {
+        if (l.t !== 'close' || !l.capture) continue
+        if (l.once) this._listeners = this._listeners.filter(x => x !== l)
+        l.fn(ev)
+        if (stopped) return
+      }
+      if (!stopped && typeof this.onclose === 'function') this.onclose(ev)
+    }
+    showModal () { this.open = true }
+    close () {
+      this.open = false
+      queued.push(() => this.dispatchClose())
+    }
+  }
+  runInNewContext(motionSrc, {
+    HTMLDialogElement: FakeDialog,
+    window: { matchMedia: () => ({ matches: false }) },
+    document: { addEventListener () {} },
+    setTimeout: () => 1,
+    clearTimeout () {}
+  })
+  const d = new FakeDialog()
+  d.showModal()
+  d.close() // 进入 120ms 退场动画（dataset.leaving === '1'）
+  assert.equal(d.dataset.leaving, '1')
+  let newOnCloseCalled = 0
+  d.onclose = () => { newOnCloseCalled++ } // 模拟 dialog.js askText 重开前绑新 onclose
+  d.showModal() // 退场期内立即重开
+  assert.equal(d.open, true)
+  while (queued.length) queued.shift()() // 派发 origClose 排入的陈旧 close 事件
+  assert.equal(newOnCloseCalled, 0, '退场重开时旧 close 事件不得误触发新 onclose')
+  // 后续正常关闭应正常触发恢复后的 onclose
+  d.close()
+  d.close() // 再次 close 立即收尾
+  while (queued.length) queued.shift()()
+  assert.equal(newOnCloseCalled, 1, '正常关闭后新 onclose 应照常触发')
+
+  // 2. board-library.js / board-editor.js / sketch-surface.js 静态回归检查
+  const libSrc = readFileSync(new URL('../mobile-web/js/mobile/board-library.js', import.meta.url), 'utf8')
+  assert.ok(libSrc.includes("if (!libDlg.open || libDlg.dataset?.leaving === '1') libDlg.showModal()"), 'openBoardLibrary 退场期应能重新 showModal')
+  assert.ok(libSrc.includes('let cardMenuOpen = false'), 'openCardMenu 应具备防重入锁')
+
+  const edSrc = readFileSync(new URL('../mobile-web/js/mobile/board-editor.js', import.meta.url), 'utf8')
+  assert.ok(edSrc.includes('let actionModalOpen = false'), '画板编辑器弹窗操作应具备防重入锁')
+  assert.ok(edSrc.includes('if (ok && thumbDirty) updateBoardThumb()'), '切后台冲刷应在脏态下同步更新首页缩略图')
+  assert.ok(edSrc.includes('const isA4 ='), 'flipOrientation 应区分 A4 与全屏画幅，避免全屏切竖版逻辑宽骤缩')
+
+  const surfSrc = readFileSync(new URL('../mobile-web/js/mobile/sketch-surface.js', import.meta.url), 'utf8')
+  assert.ok(surfSrc.includes('const pageR = eraserRadiusForScale(toolState.r || 14, metrics.cssPerUnit)'), '橡皮光圈应按封顶后的实际擦除半径换算')
 })

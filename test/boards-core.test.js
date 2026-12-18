@@ -284,3 +284,42 @@ test('rename 遇损坏文件留档并清理索引后抛中文错误，遇未来�
   assert.equal(await fs.exists(`boards/${ID2}.json`), true)
   assert.equal(await fs.exists(`boards/${ID2}.corrupt-1.json`), false)
 })
+
+test('promptBoardRename：重名选项不自带「取消」（askChoice 已统一追加，避免出现两个取消按钮）', async () => {
+  const { promptBoardRename } = await import('../mobile-web/js/mobile/board-title.mjs')
+  let seen = null
+  await promptBoardRename({
+    currentTitle: 'A', excludeId: 'x', askText: async () => 'B',
+    askChoice: async (o) => { seen = o.choices; return null },
+    listBoards: async () => [{ id: 'y', title: 'B' }]
+  })
+  assert.deepEqual(seen.map(c => c.value), ['suffix', 'retry'])
+})
+
+test('sweepTmpOnce 遇瞬时 I/O 故障不烧毁清扫标志，setThumb 对已删画板拒绝写孤儿缩略图', async () => {
+  const fs = createMemFs()
+  await fs.mkdirp('boards')
+  await fs.writeText('boards/stale.json.tmp', 'half')
+  let failOnce = true
+  const origReaddir = fs.readdir.bind(fs)
+  fs.readdir = async (dir) => {
+    if (failOnce && dir === 'boards') {
+      failOnce = false
+      throw new Error('EIO temporary')
+    }
+    return origReaddir(dir)
+  }
+  const boards = createBoards({ fs, randomUUID: () => ID1 })
+  await assert.rejects(() => boards.list(), /EIO/)
+  // 恢复后再次访问应仍会清扫残留 .tmp
+  const list = await boards.list()
+  assert.deepEqual(list, [])
+  assert.equal(await fs.exists('boards/stale.json.tmp'), false, '瞬时故障恢复后应清扫 .tmp 残留')
+
+  // 创建后删除，再迟到调用 setThumb：应返回 false 且不落盘孤儿 .thumb.jpg
+  const created = await boards.create({ title: '临时板' })
+  await boards.remove(created.id)
+  const ok = await boards.setThumb(created.id, 'data:image/jpeg;base64,AA==')
+  assert.equal(ok, false, '已删画板迟到写缩略图应返回 false')
+  assert.equal(await fs.exists(`boards/${created.id}.thumb.jpg`), false, '不得遗留孤儿缩略图')
+})

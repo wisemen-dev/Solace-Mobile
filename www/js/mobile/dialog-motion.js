@@ -54,7 +54,25 @@ export function installDialogMotion () {
     timer = setTimeout(finish, 160)
   }
   const wrappedShowModal = function (...args) {
-    if (pendingFinish.has(this)) pendingFinish.get(this)()
+    if (pendingFinish.has(this)) {
+      // 退场动画期内立即重开（如 promptBoardRename 点「重新输入」重开 #inputDialog）：
+      // dialog.js 已在调用 showModal() 前绑好新 onclose，直接 origClose() 排入的旧 close 任务
+      // 会把新弹窗误结算为 null。先暂存 onclose、吞掉该枚陈旧 close 后再恢复
+      const savedOnClose = this.onclose
+      this.onclose = null
+      pendingFinish.get(this)()
+      const ret = origShowModal.apply(this, args)
+      const restore = () => { if (this.onclose === null) this.onclose = savedOnClose }
+      const swallow = (ev) => {
+        if (this.open) {
+          ev.stopImmediatePropagation()
+          restore()
+        }
+      }
+      this.addEventListener('close', swallow, { once: true, capture: true })
+      setTimeout(() => { this.removeEventListener('close', swallow, true); restore() }, 50)
+      return ret
+    }
     return origShowModal.apply(this, args)
   }
   // 具名便于上面的防重复安装判断（minifier 后仍稳定）

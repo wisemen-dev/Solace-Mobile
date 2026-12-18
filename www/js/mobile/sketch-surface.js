@@ -426,7 +426,9 @@ export function createSketchSurface ({
 
   function moveCursor (e, toolState) {
     const r = stage.getBoundingClientRect()
-    const d = (toolState.r || 14) * 2
+    // 光圈直径与实际擦除半径对齐（cssPerUnit < 0.5 时按封顶比例同步收缩，与 ink.js 一致）
+    const pageR = eraserRadiusForScale(toolState.r || 14, metrics.cssPerUnit)
+    const d = Math.max(8, pageR * metrics.cssPerUnit * 2)
     cursorEl.style.width = d + 'px'
     cursorEl.style.height = d + 'px'
     cursorEl.style.left = (e.clientX - r.left) + 'px'
@@ -477,6 +479,8 @@ export function createSketchSurface ({
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, touch: e.pointerType === 'touch' })
 
     if (pointers.size > 1) {
+      // 多指分支一律捕获：否则该指移出画布（如工具栏/把手）抬起时 pointerup 无处派发，pointers 永久残留
+      try { eventTarget.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
       if (drawing || erasing) {
         if (erasing && erasing.changed) {
           // 若橡皮已擦动过先回滚至本笔前状态，防双指误触半擦态直接残留
@@ -518,7 +522,10 @@ export function createSketchSurface ({
       return
     }
 
-    if (suppressDrawUntilAllUp) return
+    if (suppressDrawUntilAllUp) {
+      try { eventTarget.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
+      return
+    }
 
     const rect = stage.getBoundingClientRect()
     if (allowZoom) {
@@ -712,6 +719,7 @@ export function createSketchSurface ({
     suppressDrawUntilAllUp = false
     cancelInFlight()
   }
+  const onHiddenClean = () => { if (document.hidden) onBlurClean() }
   const onLeave = () => { cursorEl.style.display = 'none' }
 
   eventTarget.addEventListener('pointerdown', onDown)
@@ -723,6 +731,8 @@ export function createSketchSurface ({
   window.addEventListener('pointerup', onWindowClean, { passive: true })
   window.addEventListener('pointercancel', onWindowClean, { passive: true })
   window.addEventListener('blur', onBlurClean)
+  // visibilitychange 在 document 上触发且不冒泡，直接绑 document 并兼容精简测试桩
+  document.addEventListener?.('visibilitychange', onHiddenClean)
 
   resize()
 
@@ -817,6 +827,7 @@ export function createSketchSurface ({
       window.removeEventListener('pointerup', onWindowClean)
       window.removeEventListener('pointercancel', onWindowClean)
       window.removeEventListener('blur', onBlurClean)
+      document.removeEventListener?.('visibilitychange', onHiddenClean)
       for (const cv of [bgCv, staticCv, liveCv, hlOff]) {
         if (cv) { cv.width = 0; cv.height = 0 }
       }

@@ -3134,12 +3134,14 @@
     }
     async function sweepTmpOnce() {
       if (sweptTmp) return;
-      sweptTmp = true;
       let entries;
       try {
         entries = await fs2.readdir("boards");
       } catch (err) {
-        if (isNotFoundError(err)) return;
+        if (isNotFoundError(err)) {
+          sweptTmp = true;
+          return;
+        }
         throw err;
       }
       for (const ent of entries) {
@@ -3148,6 +3150,7 @@
           await fs2.rm(`boards/${ent.name}`);
         }
       }
+      sweptTmp = true;
     }
     async function archiveCorrupt(path, baseName, raw) {
       let n = 1;
@@ -3356,6 +3359,7 @@
       if (!m) throw new Error("\u65E0\u6548\u7684\u7F29\u7565\u56FE\u6570\u636E");
       return q.run(async () => {
         await sweepTmpOnce();
+        if (!await fs2.exists(boardPath(safeId))) return false;
         await fs2.mkdirp("boards");
         await fs2.writeFileAtomicB64(thumbPath(safeId), m[2]);
         return true;
@@ -4010,6 +4014,10 @@
     }
     const overlay = document.getElementById("previewOverlay");
     if (overlay && !overlay.hidden) {
+      if (window.__scratchClose?.()) {
+        lastBackAt = 0;
+        return;
+      }
       if (window.__dialClose?.()) {
         lastBackAt = 0;
         return;
@@ -4020,10 +4028,6 @@
       }
       if (window.linkSelecting) {
         window.dispatchEvent(new CustomEvent("solace-link-cancel-request"));
-        lastBackAt = 0;
-        return;
-      }
-      if (window.__scratchClose?.()) {
         lastBackAt = 0;
         return;
       }

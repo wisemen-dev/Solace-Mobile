@@ -136,7 +136,9 @@ export function strokeOpts (s, pts = null) {
     smoothing: 0.66,
     streamline: s.pressure ? 0.24 : 0.28,
     simulatePressure: !s.pressure,
-    easing: (t) => Math.sin((t * Math.PI) / 2),
+    // 不传 easing：perfect-freehand 的 easing 作用于「半径/笔宽」比值（常态 0.5），
+    // 套 sin 曲线会让成稿直径膨胀约 41%，与实时预览（ink-live 线性）不一致；
+    // 压感曲线已由 easePenPressure 在输入端处理
     start: {
       cap: true,
       taper: startTaper,

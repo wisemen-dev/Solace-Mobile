@@ -283,16 +283,23 @@ function previewAvailBox () {
   }
 }
 
+// 点 #btnZoomFit 的状态迁移（preview.js）：手动 → width；自动(fit/height/width) → 手动。
+// 其 .on 类在异步渲染完成后才更新，故首次点击后不能再读 .on 判断——
+// 自动态下第二次点击必须无条件发出（点击处理读的是同步的 zoomMode）。
+// fitSettling 期间（点击后到下一次页面布局落定）不重复适应，避免读到过期 .on 反向误切
+let fitSettling = false
 function clickFitWidth (cssW, availW) {
-  if (!zoomFitBtn) return false
+  if (!zoomFitBtn || fitSettling) return false
   programmaticZoom = true
   try {
     if (zoomFitBtn.classList.contains('on')) {
       zoomFitBtn.click()
+      fitSettling = true
     } else if (Math.abs(cssW - availW) > 6) {
       // 此前停在 fit/height（非 width）：借 #btnZoomFit 两连切进 width
       zoomFitBtn.click()
-      if (zoomFitBtn.classList.contains('on')) zoomFitBtn.click()
+      zoomFitBtn.click()
+      fitSettling = true
     } else {
       return false
     }
@@ -300,6 +307,7 @@ function clickFitWidth (cssW, availW) {
     programmaticZoom = false
   }
   previewBody.scrollLeft = 0
+  if (fitSettling) setTimeout(() => { fitSettling = false }, 800) // 兜底：点击未触发重渲染时不致永久锁住
   return true
 }
 
@@ -349,6 +357,8 @@ window.addEventListener('solace-ink-layout', (e) => {
   const d = e.detail
   if (!d) return
   lastPreviewLayout = d
+  // 本事件在 preview.js 的 updateZoomUI() 之前同步派发；延后一拍再解除，确保 .on 已更新
+  if (fitSettling) setTimeout(() => { fitSettling = false }, 0)
   if (d.docId && d.docId !== autoFitSessionDoc) {
     autoFitSessionDoc = d.docId
     userManualZoom = false
@@ -389,6 +399,10 @@ const docGrid = $('#docGrid')
 let lpTimer = 0
 let lpPtr = null
 let suppressCardClickUntil = 0
+// 长按进批量后，吞掉「本次长按手势」抬手合成的 click：以抬手为起点计时（而非 450ms 触发点），
+// 且任何新的 pointerdown 都清零——长按触发时 #docGrid 已重建，原卡片不会收到抬手 click，
+// 若按时间窗口硬扛会误吞随后立刻点选第二本书的真实点击
+let suppressNextCardClick = false
 
 function cancelCardLongPress () {
   clearTimeout(lpTimer)
@@ -432,7 +446,7 @@ if (docGrid) {
       const cover = docGrid.querySelector(`.doc-card[data-id="${cur.cardId}"] .doc-cover`)
       if (cover) cover.click()
       // 吞掉长按松手后浏览器合成的 click，防止刚勾选就被反选或误开简介卡
-      suppressCardClickUntil = Date.now() + 650
+      suppressNextCardClick = true
     }, 450)
   }, { passive: true })
 
@@ -450,8 +464,20 @@ if (docGrid) {
   window.addEventListener('blur', cancelCardLongPress)
 
   // document 捕获相早于 doc-info.js 在 docGrid 上的捕获相，确保松手合成 click 被干净吞掉
+  const armCardClickSuppress = () => {
+    if (!suppressNextCardClick) return
+    suppressNextCardClick = false
+    suppressCardClickUntil = Date.now() + 400 // 抬手后合成 click 紧随而至
+  }
+  document.addEventListener('pointerup', armCardClickSuppress, true)
+  document.addEventListener('pointercancel', armCardClickSuppress, true)
+  document.addEventListener('pointerdown', () => {
+    suppressNextCardClick = false
+    suppressCardClickUntil = 0
+  }, true)
   document.addEventListener('click', (e) => {
-    if (Date.now() < suppressCardClickUntil && e.target?.closest?.('#docGrid .doc-card')) {
+    if ((suppressNextCardClick || Date.now() < suppressCardClickUntil) && e.target?.closest?.('#docGrid .doc-card')) {
+      suppressNextCardClick = false
       suppressCardClickUntil = 0
       e.preventDefault()
       e.stopPropagation()

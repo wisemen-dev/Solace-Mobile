@@ -52,8 +52,7 @@ export async function promptBoardRename ({ currentTitle, excludeId, askText, ask
       text: '画板名称不能重复，可使用自动编号或重新输入。',
       choices: [
         { label: `使用「${suggested}」`, value: 'suffix', primary: true },
-        { label: '重新输入', value: 'retry' },
-        { label: '取消', value: 'cancel' }
+        { label: '重新输入', value: 'retry' }
       ]
     })
     if (choice === 'suffix') return { title: suggested, autoSuffixed: true }

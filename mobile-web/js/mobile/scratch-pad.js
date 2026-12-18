@@ -78,6 +78,7 @@ function initScratch () {
   let saveTimer = 0
   let undoTimer = 0
   let failToastAt = 0
+  let writeFailCount = 0
   let tabDrag = null
   let gripDrag = null
   let curDocId = null
@@ -135,8 +136,9 @@ function initScratch () {
     stageHost = panel.querySelector('.scratch-stage-host')
     undoPill = panel.querySelector('#scratchUndoPill')
 
-    // 隔离草稿抽屉内的所有指针与触摸事件，防止落到底层的 PDF 翻页或墨迹层
-    for (const ev of ['pointerdown', 'pointermove', 'pointerup', 'touchstart', 'touchend']) {
+    // 隔离草稿抽屉内的落指与移动事件，防止触发底层 PDF 翻页或墨迹层；
+    // 抬手/取消保留向 window 冒泡，确保 sketch-surface/mobile/immersive 的 window 兜底指针回收必达
+    for (const ev of ['pointerdown', 'pointermove', 'touchstart', 'touchmove']) {
       panel.addEventListener(ev, (e) => e.stopPropagation(), { passive: false })
     }
 
@@ -153,6 +155,7 @@ function initScratch () {
     if (!previewOpen() || open || tabDrag?.dragging) return false
     if (document.body.classList.contains('ink-zooming')) return false
     if (document.body.classList.contains('dial-open')) return false
+    if (document.body.classList.contains('tools-open')) return false
     if (window.linkSelecting) return false
     const toc = document.getElementById('tocPanel')
     const notes = document.getElementById('notesPanel')
@@ -404,6 +407,15 @@ function initScratch () {
     return loadingPromise
   }
 
+  function resyncEmptySheet () {
+    if (!surface || surface.getPage().length) return
+    const nextSize = scratchSheetSize(window.innerWidth, window.innerHeight)
+    if (nextSize.w !== curSize.w || nextSize.h !== curSize.h) {
+      curSize = nextSize
+      surface.setSize(curSize)
+    }
+  }
+
   function applyHeightRatio (ratio) {
     if (!panel) return
     const px = Math.max(120, Math.round((window.innerHeight || 800) * ratio))
@@ -413,6 +425,8 @@ function initScratch () {
 
   function openScratch (ratio = DEFAULT_RATIO) {
     ensureDom()
+    window.__toolsClose?.()
+    window.__dialClose?.()
     panel.classList.remove('scratch-dragging')
     panel.hidden = false
     open = true
@@ -437,6 +451,7 @@ function initScratch () {
     }
 
     ensureSurface()
+    resyncEmptySheet() // 收起期间可能旋过屏：空白草稿按当前视口重算画幅，避免沿用旧方向的扁/窄画纸
     applyHeightRatio(curRatio)
     syncToolbarUI()
     ensureLoaded()
@@ -464,6 +479,22 @@ function initScratch () {
     clearTimeout(saveTimer)
     saveTimer = 0
     if (!dirty || !surface) return
+    // 保存为画板进行中由 saveAsBoard 自己收尾（防止防抖写把刚归档清空的旧笔迹写回）
+    if (savingBoard) return
+    // 读盘完成前绝不写盘/清盘：慢读在途先等它结算；读失败（EIO / 未来版本文件）则保留磁盘原文件，
+    // 否则会把未读出的旧草稿覆写或删除
+    if (!loaded) {
+      await ensureLoaded()
+      if (!loaded) {
+        const now = Date.now()
+        if (now - failToastAt > 4000) {
+          failToastAt = now
+          window.toast?.('原草稿尚未成功读出，暂不保存以免覆盖旧草稿（再次打开将重试）')
+        }
+        return
+      }
+      if (!dirty || savingBoard) return
+    }
     const strokes = surface.getPage()
     dirty = false
     try {
@@ -472,6 +503,7 @@ function initScratch () {
       } else {
         await window.solace.writeScratch({ bg: curBg, size: curSize, strokes })
       }
+      writeFailCount = 0
     } catch (err) {
       dirty = true
       const now = Date.now()
@@ -479,11 +511,24 @@ function initScratch () {
         failToastAt = now
         window.toast?.(`草稿保存失败：${err?.message || err}`)
       }
+      // 写失败退避重试（3s→6s→12s→15s 封顶），避免 dirty 卡住而永不再落盘
+      if (!saveTimer) {
+        const delay = Math.min(15000, 3000 * 2 ** Math.min(writeFailCount, 3))
+        writeFailCount++
+        saveTimer = setTimeout(() => flushSave(), delay)
+      }
     }
   }
 
   async function saveAsBoard () {
     if (savingBoard || !surface) return
+    // 归档后会 clearScratch：原草稿未读出时不能清盘（会抹掉磁盘上未读出的旧草稿）
+    if (!loaded) {
+      await ensureLoaded()
+      if (!loaded) { window.toast?.('原草稿尚未成功读出，暂不能存为画板'); return }
+    }
+    clearTimeout(saveTimer)
+    saveTimer = 0
     const snapSeq = editSeq
     const strokes = surface.getPage()
     if (!strokes.length) return
@@ -534,6 +579,7 @@ function initScratch () {
     } finally {
       savingBoard = false
       syncToolbarUI()
+      if (dirty) markDirty() // 保存期间被暂缓的防抖写补排
     }
   }
 
@@ -554,6 +600,7 @@ function initScratch () {
       if (!tabDrag.dragging && dy >= OPEN_DRAG_THRESHOLD_PX) {
         tabDrag.dragging = true
         ensureSurface()
+        resyncEmptySheet()
         panel.classList.add('scratch-dragging')
         panel.hidden = false
         syncTabVisibility()
@@ -654,6 +701,9 @@ function initScratch () {
         twoFinger = null
         return
       }
+      // 阅读态双指无其它用途（捏合缩放仅标注态）：落指即拦下原生纵向滚动，
+      // 否则 48px 判定前正文已被 pan-y 滚走，后续 touchmove 也变成不可取消
+      if (e.cancelable) e.preventDefault()
       const a = e.touches[0], b = e.touches[1]
       twoFinger = {
         x0: (a.clientX + b.clientX) / 2,
@@ -661,7 +711,7 @@ function initScratch () {
         d0: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
         triggered: false
       }
-    }, { passive: true })
+    }, { passive: false })
     previewBody.addEventListener('touchmove', (e) => {
       if (!twoFinger) return
       if (!e.touches || e.touches.length !== 2 || !canTwoFingerOpen()) {
@@ -676,7 +726,7 @@ function initScratch () {
       const dx = mx - twoFinger.x0
       if (!twoFinger.triggered && shouldOpenFromTwoFingerSwipe(dy, dx, dist - twoFinger.d0)) {
         twoFinger.triggered = true
-        e.preventDefault()
+        if (e.cancelable) e.preventDefault()
         openScratch(DEFAULT_RATIO)
       }
     }, { passive: false })
@@ -705,8 +755,24 @@ function initScratch () {
 
   window.addEventListener('solace-ink-close', () => {
     twoFinger = null
+    // 把手半拉（panel 已显示但 open=false）时关预览：复位拖拽态与半截抽屉，防重开残留
+    tabDrag = null
+    gripDrag = null
     if (open) closeScratch()
-    else syncTabVisibility()
+    else {
+      if (panel) {
+        panel.classList.remove('scratch-dragging')
+        panel.hidden = true
+      }
+      syncTabVisibility()
+    }
+    // 退出阅读后释放 3~4 张全屏高分画布显存（R5-36）：草稿落盘后销毁画面，下次打开重建并重新读盘
+    flushSave().then(() => {
+      if (dirty || open || savingBoard || !surface) return
+      surface.destroy?.()
+      surface = null
+      loaded = false
+    })
   })
 
   const onFlush = () => flushSave()
@@ -714,13 +780,7 @@ function initScratch () {
   window.addEventListener('solace-ink-flush', onFlush)
   const syncViewportLayout = () => {
     if (!open) return
-    if (surface && !surface.getPage().length) {
-      const nextSize = scratchSheetSize(window.innerWidth, window.innerHeight)
-      if (nextSize.w !== curSize.w || nextSize.h !== curSize.h) {
-        curSize = nextSize
-        surface.setSize(curSize)
-      }
-    }
+    resyncEmptySheet()
     applyHeightRatio(curRatio)
   }
   const handleViewportChange = () => {
