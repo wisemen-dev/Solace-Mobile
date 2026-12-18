@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-18
+
+### 版本
+- 版本号 0.14.0 → 0.14.1（versionCode 1401），测试 343 → **348 全绿**，vivo 平板 `PA2353` 真机实测通过
+
+### 修复与加固（v0.14.0 双轴代码审查全部 P1/P2/P3 与规范项修复）
+- **缩放与钢笔渲染（P1）**：修复 `clickFitWidth` 误假定 `#btnZoomFit.click()` 同步更新 `.on` 类导致横屏从 `fit` 首开卡在 ~67%（增加 `fitSettling` 锁防异步期反向误切）；移除 `ink-render.mjs` 钢笔 `strokeOpts` 中误作用于半径比值的 `sin` `easing`，消除抬笔瞬间笔画膨胀 ~41% 及边界裁切风险
+- **小画板与封面交互（P2）**：修复小画板收起态旋屏后重开出现半屏无纸死区（`resyncEmptySheet` 在展开/拖出时重算空白画幅）；阅读态双指下滑在 `touchstart` 即拦下原生纵向滚动并加 `cancelable` 守卫，退出预览一并复位半拉抽屉；封面长按防误点改为抬手起算并遇新 `pointerdown` 即清零，不再误吞紧随其后的第二本书点选
+- **数据安全、显存与指针回收**：小画板读盘成功前严禁写盘/清盘（防覆盖未读出旧稿或 `futureVersion` 文件），`saveAsBoard` 取消防抖写防归档复活，写失败按 3s→15s 退避重试，退出阅读后自动 `surface.destroy()` 释放离屏画布显存；`sketch-surface` 多指与抑制态统一 `setPointerCapture` 并绑定 `document` `visibilitychange` 清理，抽屉面板放行抬手/取消向 `window` 冒泡；`boards-core` 修复 `sweepTmpOnce` 瞬时故障烧标志与 `setThumb` 删后写孤儿缩略图
+- **弹窗、返回键层级与 P3 细节**：重名弹窗移除重复的「取消」按钮；`dialog-motion` 在 120ms 退场期内重开弹窗时吞掉旧 `close` 任务防止新 `onclose` 误结算，`board-library` / `board-editor` 补齐退场重开与弹窗防重入锁；Android 返回键优先收起最顶层小画板且表盘/工具簇互斥；画板低倍率橡皮光圈按实际封顶半径同步，全屏画板翻转横竖版保持逻辑宽度 `1000`，后台冲刷同步更新首页缩略图，新建控件触控热区统一外扩至 ≥44px 并补齐 `-webkit-backdrop-filter` 与 `prefers-reduced-motion` 降级
+
 ## [0.14.0] - 2026-12-15
 
 ### 版本
