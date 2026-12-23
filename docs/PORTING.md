@@ -18,8 +18,9 @@ library.js / notes.js (纯 Node)           bridge/notes-core.mjs
     │ fs/crypto                            │ fs-adapter.mjs（异步）
 ```
 
-渲染层的全部能力收敛在 `window.solace.*` 约 35 个 Promise 方法上（桌面端
-preload 暴露、平板端 bridge/boot.mjs 组装），渲染代码零感知平台差异。
+渲染层的全部能力收敛在 `window.solace.*` 约 60 个方法上（桌面端 preload
+暴露、平板端 bridge/boot.mjs 组装；除 `isMobile` 常量与 `onWatchEvent` 订阅外
+均返回 Promise），渲染代码零感知平台差异。
 
 ## 共享纯函数层（library-shared.cjs，2026-10-14 C3）
 
@@ -395,11 +396,16 @@ index.html +1（`#btnLink`「🔗 链接」）、notespanel.js +4（行徽标钩
 - **入口替换**：预览中「＋新建」一律改走选词流程（`__linkNewOverride`
   钩子对本书预览无条件接管）；旧自由 .md 照常可读可改、不再新建。
 - **保存管线**：显式动作无防抖；两段写统一**先侧车后 `.md`**（渲染侧组合
-  `setNoteLinkEntry` + `writeNote`，bridge 无 writeNoteRecord）——侧车先成功
-  而 md 失败时，幽灵锚点由 readNoteLinks 的孤儿剪除自愈回旧态；反向会留下
-  剪不掉的摘录头。md 由 generate* 整重建，重试幂等；任一步失败留在编辑器
-  可重试。（全量审查 P2-5 定向，第四轮审查把编辑器 saveEditor 与併入
-  commitAppend 统一为同序并有测试锁定）
+  `setNoteLinkEntry` + `writeNote`，bridge 无 writeNoteRecord）。md 失败时
+  渲染侧把侧车**回滚到写前状态**（link.js `restoreEntry`）：併入回滚到追加前
+  的条目；编辑器回滚到保存时的缓存条目（缓存不可用则按打开编辑器时的
+  快照），本次编辑器新建的记录回滚为删条目。于是盘面、内存缓存、md 一致地
+  停在旧态，原样重试幂等；回滚自身失败（磁盘满等）则保持现状，由下次成功
+  保存重建一致。孤儿剪除（`readPruned`）只按「.md 是否存在」整条剪，救不了
+  「侧车新、md 旧」的单条摘录，不能替代回滚。反向（先 md 后侧车）会留下剪
+  不掉的摘录头。md 由 generate* 整重建；任一步失败留在编辑器可重试。（全量
+  审查 P2-5 定向，第四轮审查把编辑器 saveEditor 与併入 commitAppend 统一为
+  同序并有测试锁定，第六轮审查补上 md 失败的侧车回滚）
 - **编辑器等待保护**：普通笔记和摘录记录在保存完成前冻结输入、摘录移除和关闭（含返回键/Esc）；失败保留内容并恢复编辑
 - **侧车读取**：`links.read` 保持纯读；桥接 `readNoteLinks` 调用 `readPruned`，一次加载后剪除并返回同份数据，保留损坏告示
 
@@ -410,7 +416,9 @@ index.html +1（`#btnLink`「🔗 链接」）、notespanel.js +4（行徽标钩
 `SolaceLibrary/`：
 
 - 免任何运行时权限
-- debug 包可被 adb 读写（`npm run push:library` 依赖此）
+- debug 包可被 adb 读写（`npm run push:library` 依赖此）。`--wipe` 整库替换
+  不可恢复，交互终端会先要求确认；管道/脚本等非交互运行必须显式加 `--yes`，
+  否则在停止应用之前就中止
 - 卸载应用随之删除——重要资料库请保持桌面端为母本
 - 手写标注（`annotations/`）、摘录链接锚点（`links/`）与空白画板/草稿（`boards/`）没有桌面端母本：
   **卸载应用即永久丢失**，覆盖安装（`adb install -r`）/ 杀进程 / 重启

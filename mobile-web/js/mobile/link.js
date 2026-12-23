@@ -52,6 +52,7 @@ const selPtrs = new Map()            // 选词模式的活动指针 id -> {x,y}�
 let selScroll = null                 // 双指滚动锚点 {x,y}
 let flick = null                     // 单指快滑观察 { id, x, y }
 let flickScrolled = false            // 本次快滑是否真的滚动了（up 据此截断翻页语义）
+let linkFailToastAt = 0   // 侧车读失败提示的节流时钟（翻页时每页都会加载，不刷屏）
 
 window.linkSelecting = false
 
@@ -83,7 +84,15 @@ async function loadLinks (docId) {
     if (data.notice) window.toast?.(data.notice)
     linksCache.set(docId, data)
     return data
-  } catch {
+  } catch (err) {
+    // 读失败的原因要送达界面（第六轮审查）：「未来版本」是保护性拒绝、重试
+    // 永远不会成功——吞成 null 后用户只会看到「记录读取失败，请重试」。
+    // 翻页时每页都会经 buildLayer 调到这里，按 5 秒节流提示一次
+    const now = Date.now()
+    if (now - linkFailToastAt > 5000) {
+      linkFailToastAt = now
+      window.toast?.(`摘录记录读取失败：${(err && err.message) || err}`, 4000)
+    }
     return null
   }
 }
@@ -98,10 +107,24 @@ function ensureLayer () {
   // 点按/选择监听在模块底部统一绑定（见 onLayerTap；本函数只管图层 DOM）
 }
 
+// 页面画布在滚动内容里的位置（布局值）：取「容器内距 + 画布外边距」的计算值。
+// offsetLeft/offsetTop 是取整的——页面居中落在半像素上时文本层会相对 PDF
+// 字形偏出半个 CSS 像素（PORTING「页面位置取精确值」，与 ink.js 同口径）；
+// 读不到计算样式（替身环境）才退回取整值
+function pageOffset (axis) {
+  try {
+    const pad = parseFloat(getComputedStyle(host)[axis === 'x' ? 'paddingLeft' : 'paddingTop'])
+    const margin = parseFloat(getComputedStyle(pdfCanvas)[axis === 'x' ? 'marginLeft' : 'marginTop'])
+    if (Number.isFinite(pad) && Number.isFinite(margin)) return pad + margin
+  } catch { /* 替身环境 */ }
+  const o = axis === 'x' ? pdfCanvas.offsetLeft : pdfCanvas.offsetTop
+  return Number.isFinite(o) ? o : 0
+}
+
 function applyLayout (d) {
   if (!layer || !d) return
-  layer.style.left = pdfCanvas.offsetLeft + 'px'
-  layer.style.top = pdfCanvas.offsetTop + 'px'
+  layer.style.left = pageOffset('x') + 'px'
+  layer.style.top = pageOffset('y') + 'px'
   layer.style.width = d.cssW + 'px'
   layer.style.height = d.cssH + 'px'
   layer.style.transform = '' // 清掉沉浸过渡期间 follow 的临时缩放
@@ -1014,6 +1037,28 @@ function stepDrag (dir) {
   renderMarkers(lastLayout)
 }
 
+// 归属独占（设计书 §2 决策 6 / §7.4：一句只属一条记录）：待入选区间与本书
+// 其它记录在该页的摘录区间求交，有交即拒绝。不查的话同一句会同属两条记录
+// ——重叠段只渲染先登记者的标记，点字形与点带留边打开不同记录（第六轮审查
+// P2）。追加会话的目标记录自身不算冲突：同记录内的重叠是同一条带，无歧义
+function overlapsForeignExcerpt (docId, page, a, b, exceptFile) {
+  const entry = textCache.get(`${docId}:${page}`)
+  const docLinks = linksCache.get(docId)
+  if (!entry || !docLinks) return null
+  for (const [file, rec] of Object.entries(docLinks.records || {})) {
+    if (file === exceptFile) continue
+    for (const ex of (rec && rec.excerpts) || []) {
+      if (ex.page !== page) continue
+      const hint = ex.hint != null && entry.spans[ex.hint.item]
+        ? entry.spans[ex.hint.item].start + ex.hint.char
+        : null
+      const r = findRangeByText(entry.pageText, ex.text, hint)
+      if (r && r.start < b && a < r.end) return { file, rec }
+    }
+  }
+  return null
+}
+
 function commitDragPending () {
   if (!dragPending) return
   const p = dragPending
@@ -1023,6 +1068,10 @@ function commitDragPending () {
   if (idx >= 0) {
     selections.splice(idx, 1)
     window.toast?.('已移除该选区')
+  } else if (lastLayout && overlapsForeignExcerpt(lastLayout.docId, p.page, p.a, p.b, appendTarget)) {
+    // 保留待确认选区：用户可以收窄两端，或取消后去原记录移除那条摘录
+    window.toast?.('选中内容与其它记录的摘录重叠，未入选：一句只属一条记录，请调整选区，或先在原记录中移除那条摘录', 4000)
+    return
   } else {
     selections.push({ page: p.page, text: p.text, hint: p.hint, color: validColor(p.color) })
   }
@@ -1142,11 +1191,15 @@ bodyEl?.addEventListener('pointerdown', (e) => {
   if (press || dragSel) return
   const { x, y } = { x: e.clientX, y: e.clientY }
   const pid = e.pointerId
+  // 记下按下时的布局：长按窗口内翻了页或改了缩放（另一指点托盘 ‹/›、底栏
+  // 缩放钮不经本容器的 pointerdown，清不掉这个定时器），400ms 后的坐标属于
+  // 旧布局，不得拿去新页上建拖选（第六轮审查 P3）
+  const layoutAtPress = lastLayout
   press = { id: pid, x, y }
   pressTimer = setTimeout(() => {
     pressTimer = null
     press = null
-    if (!lastLayout) return
+    if (!lastLayout || lastLayout !== layoutAtPress) return
     const entry = textCache.get(`${lastLayout.docId}:${lastLayout.page}`)
     if (!entry) return
     const off = caretOffsetForDrag(x, y)
@@ -1478,6 +1531,23 @@ async function openViewer (docId, file) {
 // 每句已经过确认小条，併入即保存；改正文走查看器的「编辑」专路
 let appendSaving = false
 
+// 两段写的后半（md）失败时，把侧车回滚到写前状态：盘面与内存缓存、md
+// 三者一致地停在旧态，「保存失败」名副其实，原样重试也幂等（缓存仍是写前
+// 的基底）。回滚自身也失败（磁盘满等）时保持现状，由下次成功保存重建一致
+async function restoreEntry (docId, file, prev) {
+  try {
+    const has = prev && ((Array.isArray(prev.excerpts) && prev.excerpts.length) || prev.summary)
+    const entry = has
+      ? {
+          excerpts: prev.excerpts.map(x => ({ ...x })),
+          body0: prev.body0 || '',
+          ...(prev.summary ? { summary: { ...prev.summary } } : {})
+        }
+      : null
+    await window.solace.setNoteLinkEntry(docId, file, entry)
+  } catch { /* 回滚失败：保持现状，见函数头 */ }
+}
+
 async function commitAppend () {
   if (appendSaving || !appendTarget || !lastLayout) return
   const docId = lastLayout.docId
@@ -1515,17 +1585,23 @@ async function commitAppend () {
     const ld = await loadRecordMd(docId, file)
     if (ld.error) { window.toast?.(`读取失败：${ld.error.message || ld.error}`); return }
     const { parsed } = ld
-    // 两段写的顺序（全量审查 P2-5 修正）：先侧车后 md。readNoteLinks 的
-    // 孤儿剪除以「现存 .md」为权威剪侧车——侧车先成功而 md 失败时，多出
-    // 的幽灵摘录下次读取即被自动剪除、回到追加前状态（可自愈）；反向顺序
-    // md 先成功侧车失败则留下剪不掉的头部（md 多头无法被侧车剪除）。md
-    // 本身由 generateRecordMd 整重建，重试幂等不重复
+    // 两段写的顺序：先侧车后 md，md 失败即回滚侧车（第六轮审查）。孤儿剪除
+    // 只按「.md 是否存在」整条剪，剪不掉单条摘录——此前后半失败会留下
+    // 「侧车新、md 旧」的半截状态。md 由 generateRecordMd 整重建，重试幂等
     // body0 是行显示快照（§7.2），併入只动摘录——原快照必须随行保留
     await window.solace.setNoteLinkEntry(docId, file, { excerpts: merged, body0: rec.body0 || '' })
     // 降级（正文被外部改过）→ md 原样不动、仅写侧车：与编辑器「降级按原样
     // 保存」语义一致，不重建摘录区
     if (parsed.ok) {
-      await window.solace.writeNote(docId, file, generateRecordMd(merged, parsed.body))
+      try {
+        await window.solace.writeNote(docId, file, generateRecordMd(merged, parsed.body))
+      } catch (err) {
+        // md 没写成：把侧车回滚到追加前。孤儿剪除只按 .md 是否存在整条剪，
+        // 剪不掉「侧车新、md 旧」的半截——不回滚的话内存缓存与 md 都是旧态、
+        // 盘上侧车却已是新态，重开书后「追加失败」的条目反而出现
+        await restoreEntry(docId, file, rec)
+        throw err
+      }
     }
     window.toast?.(`已追加 ${fresh.length} 处摘录`)
     closeSelection(true)
@@ -1572,8 +1648,8 @@ function ensureEditor () {
   edDlg.querySelector('#btnLinkEdSave').addEventListener('click', saveEditor)
   edDlg.querySelector('#btnLinkEdCancel').addEventListener('click', requestEditorClose)
   edDlg.querySelector('#btnLinkEdClose').addEventListener('click', requestEditorClose)
-  // 返回键：boot.mjs 先给最上层对话框一次拦截机会（未保存时弹确认）
-  edDlg.addEventListener('solace-close-request', (e) => { if (edSaving || edDirty) { e.preventDefault(); requestEditorClose() } })
+  // 返回键：boot.mjs 先给最上层对话框一次拦截机会（未保存或已建空骨架待清理时走 requestEditorClose）
+  edDlg.addEventListener('solace-close-request', (e) => { if (edSaving || edDirty || edCtx?.createdHere) { e.preventDefault(); requestEditorClose() } })
   edDlg.addEventListener('cancel', (e) => { e.preventDefault(); requestEditorClose() })
 }
 
@@ -1631,7 +1707,14 @@ async function openEditor (opts = {}) {
         mode: 'edit', flow: 'edit', docId: opts.docId, file: opts.file,
         excerpts: rec.excerpts.map(x => ({ ...x })),
         summary: rec.summary ? { ...rec.summary } : null,
-        degraded, fromViewer: !!opts.fromViewer
+        degraded, fromViewer: !!opts.fromViewer,
+        // 写前快照：md 写失败时回滚侧车的兜底基准（正常取保存时的缓存条目，
+        // 缓存若在编辑期间重载失败就退回这里——否则会把回滚做成删条目）
+        prevRec: {
+          excerpts: rec.excerpts.map(x => ({ ...x })),
+          body0: rec.body0 || '',
+          ...(rec.summary ? { summary: { ...rec.summary } } : {})
+        }
       }
       edDlg.querySelector('#linkRecordText').value = parsed.body
       edDlg.querySelector('#linkRecordTitle').textContent = rec.summary ? '章节总结' : '摘录记录'
@@ -1685,6 +1768,18 @@ async function requestEditorClose () {
     }
     edDirty = false
     edDlg.close()
+    // 新建流在本次编辑器里建了骨架文件却始终没保存成功：关闭即把这份没有
+    // 内容的笔记清掉，否则笔记列表里多出一条空笔记（第六轮审查 P3）
+    if (edCtx && edCtx.createdHere) {
+      const { docId, file } = edCtx
+      edCtx.createdHere = false
+      window.solace.trashNote(docId, file)
+        .then(() => {
+          window.__linkNoteDeleted?.(docId, file)
+          window.dispatchEvent(new CustomEvent('solace-note-saved', { detail: { docId } }))
+        })
+        .catch(() => {})
+    }
     // 创建流取消：选集保留、仍在选词模式（spec §6.3），无需额外动作。
     // 编辑流取消（放弃修改）：来源是查看器则回看旧内容（§6.7）
     if (edCtx && edCtx.fromViewer) openViewer(edCtx.docId, edCtx.file).catch(() => {})
@@ -1705,6 +1800,7 @@ async function saveEditor () {
       const { file } = await window.solace.createNote(edCtx.docId, { title: edCtx.title, page, total: edCtx.total })
       edCtx.file = file
       edCtx.mode = 'edit' // 失败重试时不再重复建文件（幂等）
+      edCtx.createdHere = true // 骨架是本次编辑器建的：始终没保存成功就关闭时清掉
     }
     const body = edDlg.querySelector('#linkRecordText').value
     // body0：正文首个非空行快照（列表行内容优先显示用；§7.2 侧车镜像字段）
@@ -1712,20 +1808,34 @@ async function saveEditor () {
     const content = edCtx.summary
       ? (edCtx.degraded ? body : generateSummaryMd(edCtx.summary, body))
       : (edCtx.degraded ? body : generateRecordMd(edCtx.excerpts, body))
+    // 写前侧车条目：两段写后半（md）失败时的回滚基准。本次编辑器新建的记录
+    // 没有「写前」；编辑已有记录取缓存里的现条目，缓存不可用时退回打开编辑器
+    // 时的快照
+    const prevRec = edCtx.createdHere ? null
+      : (recordEntry(edCtx.docId, edCtx.file) || edCtx.prevRec || null)
+    // 降级记录只改正文时锚点本不动，但 body0（列表主行快照）变了仍要写侧车，
+    // 否则列表行一直显示旧首行
+    const body0Changed = !!prevRec && !prevRec.summary && prevRec.excerpts.length > 0 &&
+      prevRec.body0 !== body0
     // 摘录全移除 → entry 传 null 即删条目（.md 退化成普通笔记/外改格式原样）；
     // 降级时仅在摘录被改动过才写侧车（未动则承诺「锚点保留不动」）；
     // 总结流锚点恒在（章锚点即记录身份），总是写
-    if (edCtx.summary || !edCtx.degraded || edExcerptsTouched) {
+    let sidecarWritten = false
+    if (edCtx.summary || !edCtx.degraded || edExcerptsTouched || body0Changed) {
       const entry = edCtx.summary
         ? { excerpts: [], summary: edCtx.summary, body0 }
         : (edCtx.excerpts.length ? { excerpts: edCtx.excerpts, body0 } : null)
-      // 两段写顺序与 commitAppend 统一（第四轮审查）：先侧车后 md——侧车先
-      // 成功而 md 失败时，幽灵/缺失锚点由 readNoteLinks 的孤儿剪除自愈回旧
-      // 态；反向（md 先）会留下剪不掉的摘录头，且 md 实已落盘却仍报「放弃
-      // 修改」语义错乱。md 由 generate* 整重建，重试幂等不重复
+      // 两段写：先侧车后 md，md 失败即回滚侧车（见 restoreEntry）
       await window.solace.setNoteLinkEntry(edCtx.docId, edCtx.file, entry)
+      sidecarWritten = true
     }
-    await window.solace.writeNote(edCtx.docId, edCtx.file, content)
+    try {
+      await window.solace.writeNote(edCtx.docId, edCtx.file, content)
+    } catch (err) {
+      if (sidecarWritten) await restoreEntry(edCtx.docId, edCtx.file, prevRec)
+      throw err
+    }
+    edCtx.createdHere = false
     const { docId } = edCtx
     edDirty = false
     edDlg.close()
@@ -1734,7 +1844,7 @@ async function saveEditor () {
     // 仅创建流程完成才退出选词（skip rebuild，由下方唯一一次 buildLayer 统一重建，R5-32）
     if (edCtx.flow === 'create' && window.linkSelecting) closeSelection(true, false)
     linksCache.delete(docId)
-    await loadLinks(docId).catch(() => {})
+    await loadLinks(docId) // 失败不 reject：原因已在 loadLinks 内提示
     // 数据已落盘，后续标记重建失败不得反过来报「保存失败」
     if (lastLayout && lastLayout.docId === docId) buildLayer(lastLayout).catch(() => {})
     // 来源是查看器的编辑：保存后回看最新内容（§6.7）；摘录被全删则记录已

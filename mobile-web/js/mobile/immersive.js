@@ -2,10 +2,10 @@
 // 顶/底栏；点按正文中心区切换；翻页/滚动只重置计时、不唤出（唤出仅靠
 // 点按与工作状态）。任何「工作状态」（标注/选词/工具簇/目录/笔记面板/
 // 对话框）自动唤出并暂停自动沉浸，全部退出后恢复计时。
-// 隐藏形态是**原地淡出**（opacity + pointer-events，见 mobile.css）：栏在
-// flex 布局流里（flex-shrink:0），display/位移会让正文区重排——跳动的
-// 布局比常驻的栏更伤阅读。沉浸时贴底一条 2px 进度线保住位置感（翻页
-// 短暂增亮）。移动端专有资产（零补丁），桌面无此行为。
+// 隐藏形态是**滑出 + 淡出**（translateY ±100% + opacity，见 mobile.css「覆盖式
+// 毛玻璃顶/底栏」）：两栏是 position:absolute 的覆盖浮层，#previewBody 始终占满
+// 整屏，进出沉浸只动栏本身——正文尺寸与位置零跳动、零重渲染。沉浸时贴底一条
+// 2px 进度线保住位置感（翻页短暂增亮）。移动端专有资产（零补丁），桌面无此行为。
 const body = document.body
 const overlay = document.getElementById('previewOverlay')
 const host = document.getElementById('previewBody')

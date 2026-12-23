@@ -25,8 +25,8 @@ import { getStroke } from '../../vendor/perfect-freehand.js'
 import { askConfirm } from '../dialog.js'
 import { jumpPage } from './page-jump.mjs'
 import { splitStroke } from './ink-erase.mjs'
-import { STREAMLINE, streamlineFor, newModel, feed, liveWidth, sampleMinDist, strokeWidthForScale, eraserRadiusForScale, boxFor, boxContains, clipBox, growBox } from './ink-live.mjs'
-import { encodeStroke, strokeBox, createInkRenderer } from './ink-render.mjs'
+import { STREAMLINE, newModel, feed, liveWidth, sampleMinDist, strokeWidthForScale, eraserRadiusForScale, boxFor, boxContains, clipBox, growBox } from './ink-live.mjs'
+import { encodeStroke, createInkRenderer } from './ink-render.mjs'
 import { pinchFrame, clampFrame, settleScroll, computeRegion, needShift, gestureK, smoothPinchSample, MARGIN_RATIO } from './ink-zoom.mjs'
 
 // 工具配置：色板与粗细按工具独立（荧光笔 5 色、笔 5 色、粗细三档；
@@ -80,6 +80,11 @@ Object.defineProperty(window, 'inkActive', { get: () => active })
 window.__inkPenState = () => ({ color: toolMemo.pen.color, width: toolMemo.pen.width, eraserR: toolMemo.eraser.r })
 
 let lastLayout = null    // 最近一次 layout 事件 detail（含 docId/page/尺寸）
+// lastLayout 是否属于当前预览会话：layout 事件置真，关预览同步置假。关预览
+// 的冲刷收尾要用 lastLayout 的对象身份判断「冲刷期间用户已重开」，所以不能
+// 把它置空——但重开另一本书、首帧布局到达前它是上一本书的残留，进标注不得
+// 按它归位书模型（第六轮审查 P1：残留布局会把新笔画写进上一本书的侧车）
+let layoutLive = false
 const emptyBook = () => ({ version: 1, pages: {} }) // 空墨迹模型工厂
 let book = emptyBook()   // 整本书内存模型；防抖写盘
 let loadedDoc = null     // book 当前归属的 docId（null = 空置，等 layout 对账）
@@ -340,7 +345,12 @@ function resetGestures () {
   pointers.clear()
   penDown = false
   drawing = null
-  erasing = null
+  if (erasing) {
+    const settled = settleErase(erasing)
+    erasing = null
+    if (settled) updateLayerVisibility()
+  }
+  if (cursorEl) cursorEl.style.display = 'none'
   cancelNav()
   clearLive()
   closePops() // 色板/粗细弹层不跨模式残留
@@ -358,13 +368,16 @@ function setActive (on) {
   if (on) {
     // 进标注先收表盘（表盘 z7 会压住 ink 工具栏；两者不同时工作）
     if (document.body.classList.contains('dial-open')) window.__dialClose?.()
-    if (lastLayout) {
+    // 仅当布局属于当前预览会话才归位：关预览后 lastLayout 是上一本书的残留，
+    // 重开新书而首帧未到时不得按它 syncBookToDoc（见 layoutLive 注释）
+    if (lastLayout && layoutLive) {
       applyLayout(lastLayout)
       syncBookToDoc(lastLayout.docId)
+      // applyLayout 在尺寸变化时会清空位图；统一重画一次（syncBookToDoc
+      // 同书路径不再自行重绘）。残留布局上什么都不铺：静态层已在关预览时
+      // 清零，新书首帧布局到达时由 layout 处理器重画
+      redrawStatic()
     }
-    // applyLayout 在尺寸变化时会清空位图；统一重画一次（syncBookToDoc
-    // 同书路径不再自行重绘）
-    redrawStatic()
   } else {
     flushSave() // 退出标注立即冲刷（不等 1.5s 防抖）
     if (settling) finishSettle()
@@ -389,6 +402,7 @@ window.addEventListener('solace-ink-layout', (e) => {
   ensureDom()
   if (!layer) return
   lastLayout = d
+  layoutLive = true
   if (settling && settle) {
     // 落定中：新布局已定下画布在滚动内容里的位置，先按锚点恢复滚动——静态层
     // 区域跟着滚动位置算，必须排在 applyLayout 之前。落定期间翻了页的除外：
@@ -449,6 +463,8 @@ function probeLayoutSettle () {
 
 window.addEventListener('solace-ink-close', async () => {
   if (!layer) return
+  // 同步置假：此刻起到下一帧布局之前，lastLayout 属于已关闭的会话（见 layoutLive）
+  layoutLive = false
   // 先同步收手势状态，再 await 冲刷：活动笔画未提交，直接丢弃活层；
   // 冲刷只负责已提交模型的落盘/重试。这样关预览/重开不会带幽灵指。
   // 落定中的缩放已经提交，快照直接撤（预览即将隐藏，留着会盖住下一本）
@@ -491,6 +507,12 @@ window.addEventListener('solace-ink-exit-request', () => { if (active) setActive
 // 防抖窗口内的笔画必须立刻落盘。不设 active 守卫——阅读模式下模型仍可能带脏
 // （写失败的快照队列），flushSave 内部自有 dirty 与归属校验
 window.addEventListener('solace-ink-flush', () => { flushSave() })
+
+// 失焦/切后台兜底（第六轮审查，与 sketch-surface、mobile.js 对齐）：系统切后台
+// 或窗口失焦时未必派发 pointercancel / lostpointercapture，pointers / penDown /
+// drawing 残留会让恢复后的首次触摸被当成第二指（或被 penDown 吞）
+window.addEventListener('blur', resetGestures)
+document.addEventListener?.('visibilitychange', () => { if (document.hidden) resetGestures() })
 
 /* ================= 数据加载与保存 ================= */
 
@@ -764,8 +786,24 @@ function suspendDrawing () {
   return !!document.querySelector('dialog[open], .toc-panel:not([hidden])')
 }
 
+// 手写笔落下时清场（第六轮审查 P2）：掌先落、笔后落时，先落屏的掌根已被
+// 登记成普通触摸、甚至起了一笔。不清场的话掌指针会把笔的按下顶成「第二指」
+// ——走下方 size >= 2 分支被吞，且掌不离屏则此后每一笔都写不出。笔一落即
+// 由笔接管：移出全部触摸指针，作废它们未提交的笔画；擦除已切下的部分按
+// 既有语义结算（屏幕已切，须补记录并落盘）
+function dropTouches (penId) {
+  for (const [id, p] of [...pointers]) if (p.touch) pointers.delete(id)
+  if (drawing && drawing.ptr !== penId) { drawing = null; clearLive() }
+  if (erasing && erasing.ptr !== penId) {
+    const settled = settleErase(erasing)
+    erasing = null
+    if (cursorEl) cursorEl.style.display = 'none'
+    if (settled) updateLayerVisibility()
+  }
+}
+
 function onDown (e) {
-  if (!active || !lastLayout) return
+  if (!active || !lastLayout || !layoutLive) return // 残留布局（已关闭的会话）上不起笔
   if (loadState !== 'ready') {
     if (loadState === 'error') startLoad(lastLayout.docId)
     window.toast?.('正在读取标注，请稍候再落笔', 1600)
@@ -778,6 +816,7 @@ function onDown (e) {
   if (e.pointerType === 'pen') {
     if (nav) endNav(true) // 手写笔落下：导航立即结束并提交（抬笔后捏合恢复可用）
     if (settling) return  // endNav(true) 进入落定态：不得提前置 penDown 致无捕获泄漏
+    dropTouches(e.pointerId)
     penDown = true
   } else if (touch && penDown) return // 手掌：笔在屏，绘制与导航都让位
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, touch })

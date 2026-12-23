@@ -73,6 +73,9 @@ function initScratch () {
   let loaded = false
   let loadingPromise = null
   let dirty = false
+  let writing = 0 // 在途写盘数：期间 dirty 已清但数据尚未落盘，不得据此销毁书写面
+  let surfaceSeq = 0 // 书写面实例代数：销毁 +1，在途读盘的结果只属于发起时的实例
+  let releasePending = false // 仅退出阅读（solace-ink-close）后允许释放显存；阅读中收起保留书写面与撤销栈
   let editSeq = 0
   let savingBoard = false
   let saveTimer = 0
@@ -376,11 +379,16 @@ function initScratch () {
   async function ensureLoaded () {
     if (loaded) return
     if (loadingPromise) return loadingPromise
+    const seqAtStart = surfaceSeq
     const loadSeqAtStart = editSeq
     loadingPromise = (async () => {
       try {
         const data = await window.solace.readScratch()
         if (data?.notice) window.toast?.(data.notice, 5000)
+        // 读盘期间书写面已被销毁（关预览）或重建（关后重开）：结果属于旧实例，
+        // 丢弃且不得置 loaded——置了的话新面不再读盘，之后落笔会用「只有新笔」
+        // 的内容覆盖盘上旧草稿（第六轮审查 P2）。已重建的新实例由 finally 补读
+        if (seqAtStart !== surfaceSeq) return
         // 仅在用户尚未抢先落笔或修改背景时回灌盘上草稿（bg/size/strokes 整体保护）
         if (
           data && Array.isArray(data.strokes) && data.strokes.length &&
@@ -398,10 +406,12 @@ function initScratch () {
         }
         loaded = true
       } catch (err) {
-        window.toast?.(`读取草稿失败：${err?.message || err}`)
+        if (seqAtStart === surfaceSeq) window.toast?.(`读取草稿失败：${err?.message || err}`)
       } finally {
         loadingPromise = null
         syncToolbarUI()
+        // 过期结果作废后，若期间已重建新书写面，为它补一次读盘
+        if (seqAtStart !== surfaceSeq && surface && !loaded) ensureLoaded()
       }
     })()
     return loadingPromise
@@ -425,6 +435,7 @@ function initScratch () {
 
   function openScratch (ratio = DEFAULT_RATIO) {
     ensureDom()
+    releasePending = false
     window.__toolsClose?.()
     window.__dialClose?.()
     panel.classList.remove('scratch-dragging')
@@ -497,6 +508,11 @@ function initScratch () {
     }
     const strokes = surface.getPage()
     dirty = false
+    // 写盘在途期间不得销毁书写面（第六轮审查 P2）：此刻 dirty 已清但数据尚未
+    // 落盘，若关预览据 dirty=false 销毁实例，写失败后的退避重试会因 surface
+    // 为空直接返回——草稿只存在于已销毁实例的闭包里，静默丢失
+    writing++
+    let saved = false
     try {
       if (!strokes.length) {
         await window.solace.clearScratch()
@@ -504,6 +520,7 @@ function initScratch () {
         await window.solace.writeScratch({ bg: curBg, size: curSize, strokes })
       }
       writeFailCount = 0
+      saved = true
     } catch (err) {
       dirty = true
       const now = Date.now()
@@ -517,7 +534,23 @@ function initScratch () {
         writeFailCount++
         saveTimer = setTimeout(() => flushSave(), delay)
       }
+    } finally {
+      writing--
     }
+    // 关预览时写失败被暂时跳过的显存释放，在重试成功这里补上
+    if (saved) maybeReleaseSurface()
+  }
+
+  // 退出阅读后释放 3~4 张全屏高分画布显存（R5-36）。仅在 solace-ink-close 置位
+  // releasePending 后才销毁，避免阅读中临时收起草稿时误销毁书写面、丢掉撤销栈。
+  // 关预览那一刻与之后的写失败重试成功共用
+  function maybeReleaseSurface () {
+    if (!releasePending || dirty || writing || open || savingBoard || !surface) return
+    releasePending = false
+    surface.destroy?.()
+    surface = null
+    loaded = false
+    surfaceSeq++
   }
 
   async function saveAsBoard () {
@@ -599,6 +632,7 @@ function initScratch () {
       const dy = e.clientY - tabDrag.y
       if (!tabDrag.dragging && dy >= OPEN_DRAG_THRESHOLD_PX) {
         tabDrag.dragging = true
+        releasePending = false
         ensureSurface()
         resyncEmptySheet()
         panel.classList.add('scratch-dragging')
@@ -745,6 +779,7 @@ function initScratch () {
   window.addEventListener('solace-ink-layout', (e) => {
     const d = e.detail
     if (!d) return
+    releasePending = false
     if (d.docId) curDocId = d.docId
     if (d.page != null) curPage = Number(d.page) || 1
     if (previewOpen()) {
@@ -755,6 +790,7 @@ function initScratch () {
 
   window.addEventListener('solace-ink-close', () => {
     twoFinger = null
+    releasePending = true
     // 把手半拉（panel 已显示但 open=false）时关预览：复位拖拽态与半截抽屉，防重开残留
     tabDrag = null
     gripDrag = null
@@ -766,13 +802,9 @@ function initScratch () {
       }
       syncTabVisibility()
     }
-    // 退出阅读后释放 3~4 张全屏高分画布显存（R5-36）：草稿落盘后销毁画面，下次打开重建并重新读盘
-    flushSave().then(() => {
-      if (dirty || open || savingBoard || !surface) return
-      surface.destroy?.()
-      surface = null
-      loaded = false
-    })
+    // 退出阅读后释放 3~4 张全屏高分画布显存（R5-36）：草稿落盘后销毁画面，下次打开重建并重新读盘。
+    // 判据并入 maybeReleaseSurface——写盘在途时不得销毁（见 flushSave 注释）
+    flushSave().then(() => maybeReleaseSurface())
   })
 
   const onFlush = () => flushSave()

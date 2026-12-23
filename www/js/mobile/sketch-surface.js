@@ -470,11 +470,33 @@ export function createSketchSurface ({
     swipeNav = { ids, x0: mx, y0: my, lastX: mx, lastY: my }
   }
 
+  // 手写笔落下时清场（与 ink.js 对齐）：掌先落屏、笔后落时，作废已登记的触控指针
+  // 及其未提交笔画/半途擦除/双指缩放，立即由笔接管，不必等手掌抬起
+  function dropTouches (penId) {
+    for (const [id, p] of [...pointers]) if (p.touch) pointers.delete(id)
+    if (pinchNav) {
+      cancelPinchRaf()
+      pinchNav = null
+      applySettledView()
+    }
+    swipeNav = null
+    suppressDrawUntilAllUp = false
+    if ((drawing && drawing.ptr !== penId) || (erasing && erasing.ptr !== penId)) {
+      if (erasing && erasing.changed) {
+        strokes = erasing.before.slice()
+        redrawStatic()
+      }
+      cancelInFlight()
+    }
+  }
+
   function onDown (e) {
     if (destroyed) return
     if (e.button && e.button !== 0) return
-    if (e.pointerType === 'pen') penDown = true
-    else if (e.pointerType === 'touch' && penDown) return
+    if (e.pointerType === 'pen') {
+      dropTouches(e.pointerId)
+      penDown = true
+    } else if (e.pointerType === 'touch' && penDown) return
 
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, touch: e.pointerType === 'touch' })
 

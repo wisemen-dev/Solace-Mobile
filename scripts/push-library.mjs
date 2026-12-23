@@ -4,8 +4,14 @@
 // 用法：npm run push:library [-- --wipe] [--serial <设备序列号>]
 //   --wipe   整库替换（默认 adb push 只往里合并）；平板端专有的手写标注
 //            （annotations/）、摘录链接锚点（links/）与空白画板/草稿（boards/）
-//            随旧库一并移除，桌面端没有这三份数据，无从恢复
+//            随旧库一并移除，桌面端没有这三份数据，无从恢复。不可恢复，
+//            交互终端会先要求确认；非交互（管道/脚本）必须显式加 --yes
+//   --yes    跳过 --wipe 的确认
 //   --serial 多设备连接时指定目标（adb devices 查看）；缺省走 adb 默认设备
+//
+// 合并模式只追加文件，但 library.json 会被桌面端的整份覆盖：平板端此后
+// 新增的书会从书目里消失（PDF 副本仍在 files/，未删），平板端的阅读进度与
+// 监视文件夹设置也被桌面端的取值替换。
 //
 // 前提：平板已连 adb 且应用至少启动过一次（目录已建立）；
 // 目标路径是应用专属外部目录（debug 包可被 adb 写入）：
@@ -17,7 +23,7 @@
 // 合并模式推送后按「源相对路径集合」精确比对（旧实现拿平板全库计数与源数
 // 比大小，合并下恒真形同虚设、adb 故障还打「校验通过」），缺文件提示重跑。
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { LIB_ROOT, ANDROID_PKG } from '../bridge/constants.mjs'
@@ -71,6 +77,31 @@ if (!existsSync(join(SRC, 'library.json'))) {
   process.exit(1)
 }
 
+const WIPE = process.argv.includes('--wipe')
+
+// --wipe 不可恢复地移除平板端专有数据：交互终端先确认，非交互（管道/CI/
+// 嵌在别的脚本里）必须显式 --yes。确认放在停止应用之前——拒绝时平板上的
+// 应用不受打扰，目标目录零改动
+function confirmWipe () {
+  process.stdout.write('输入 yes 继续，其它任意输入取消：')
+  const buf = Buffer.alloc(64)
+  let n = 0
+  try { n = readSync(0, buf, 0, 64) } catch { return false }
+  return /^y(es)?\s*$/i.test(buf.toString('utf8', 0, n).trim())
+}
+
+if (WIPE && !process.argv.includes('--yes')) {
+  console.log('注意：--wipe 将永久删除平板端现有的手写标注（annotations/）、摘录链接锚点（links/）与空白画板/草稿（boards/）。桌面端均无此数据，删除后不可恢复。')
+  if (!(process.stdin && process.stdin.isTTY)) {
+    console.error('非交互运行：请加 --yes 确认执行 --wipe')
+    process.exit(1)
+  }
+  if (!confirmWipe()) {
+    console.log('已取消，平板端未做任何修改。')
+    process.exit(1)
+  }
+}
+
 // 先停止应用，防止旧内存的进度/封面/监视写入覆盖正在推送的资料库。
 // run 会在停止失败时结束脚本，目标目录尚未发生任何修改。
 console.log('停止平板端 Solace…')
@@ -79,7 +110,7 @@ run('adb', adb(['shell', 'am', 'force-stop', ANDROID_PKG]))
 const srcRel = listLocal(SRC)
 const srcFiles = srcRel.length
 
-if (process.argv.includes('--wipe')) {
+if (WIPE) {
   console.log(`整库替换模式（源 ${srcFiles} 个文件）：先推临时目录并校验，通过后才替换旧库——中断不会破坏旧库`)
   console.log('注意：旧库中的手写标注（annotations/）、摘录链接锚点（links/）与空白画板/草稿（boards/）将随替换移除，桌面端均无此数据，不可恢复（如需保留请改用默认合并模式）')
   run('adb', adb(['shell', 'rm', '-rf', INCOMING])) // 清理上次中断的残留
@@ -105,6 +136,7 @@ if (process.argv.includes('--wipe')) {
   console.log(`\n完成（${srcFiles} 个文件校验通过，旧库已替换并清理）。重新打开平板端 Solace 即生效。`)
 } else {
   console.log(`合并模式（源 ${srcFiles} 个文件）：${SRC}\n  → ${DST}`)
+  console.log('注意：library.json 会被桌面端的整份覆盖——平板端此后新增的书会从书目里消失（PDF 副本仍在 files/），平板端的阅读进度与监视文件夹设置也被桌面端的取值替换；annotations/、links/、boards/ 不受影响')
   run('adb', adb(['push', SRC, DST_PARENT + '/.']))
   // 校验（第四轮审查）：按源相对路径精确比对平板库文件集合——旧实现拿全库
   // 计数与源数比大小（合并下恒真）且 adb 故障也打「校验通过」

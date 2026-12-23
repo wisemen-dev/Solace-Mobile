@@ -3346,8 +3346,17 @@
       const safeId = checkDocId(id);
       return q.run(async () => {
         const idx = await loadIndex();
+        if (!await fs2.rm(thumbPath(safeId))) throw new Error("\u5220\u9664\u753B\u677F\u7F29\u7565\u56FE\u5931\u8D25\uFF08\u6587\u4EF6\u53EF\u80FD\u88AB\u5360\u7528\uFF09");
         if (!await fs2.rm(boardPath(safeId))) throw new Error("\u5220\u9664\u753B\u677F\u6587\u4EF6\u5931\u8D25\uFF08\u6587\u4EF6\u53EF\u80FD\u88AB\u5360\u7528\uFF09");
-        await fs2.rm(thumbPath(safeId));
+        let entries = [];
+        try {
+          entries = await fs2.readdir("boards");
+        } catch {
+        }
+        const re = new RegExp(`^${safeId}\\.corrupt-\\d+\\.json$`);
+        for (const e of entries) {
+          if (re.test(e.name)) await fs2.rm(`boards/${e.name}`);
+        }
         idx.boards = idx.boards.filter((b) => b.id !== safeId);
         await saveIndex(idx);
         return true;

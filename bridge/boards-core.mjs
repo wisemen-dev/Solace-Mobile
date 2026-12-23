@@ -380,8 +380,20 @@ export function createBoards ({ fs, randomUUID, now = () => new Date() }) {
     const safeId = checkDocId(id)
     return q.run(async () => {
       const idx = await loadIndex()
+      // 先删缩略图：它删不掉（被占用等）就此刻中止，本体与索引都原样保留，
+      // 用户可重试。反过来先删本体的话，缩略图删失败只会留下一张无人认领、
+      // 也无从重试的孤儿缩略图
+      if (!await fs.rm(thumbPath(safeId))) throw new Error('删除画板缩略图失败（文件可能被占用）')
       if (!await fs.rm(boardPath(safeId))) throw new Error('删除画板文件失败（文件可能被占用）')
-      await fs.rm(thumbPath(safeId))
+      // 画板的损坏留档（<id>.corrupt-N.json）也属于这块画板：删画板一并清
+      // （与 library-core 删书清 annotations/links 的 .corrupt 留档同策略）。
+      // boards/ 没有通用的孤儿清扫，不清会永久积留
+      let entries = []
+      try { entries = await fs.readdir('boards') } catch { /* 目录不存在 */ }
+      const re = new RegExp(`^${safeId}\\.corrupt-\\d+\\.json$`)
+      for (const e of entries) {
+        if (re.test(e.name)) await fs.rm(`boards/${e.name}`)
+      }
       idx.boards = idx.boards.filter(b => b.id !== safeId)
       await saveIndex(idx)
       return true

@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import { createAnnotations } from '../bridge/annotations-core.mjs'
 import { createMemFs } from './mem-fs.mjs'
 import { generateRecordMd, parseRecordMd } from '../mobile-web/js/mobile/link-md.mjs'
-import { makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences } from '../mobile-web/js/mobile/link-text.mjs'
+import { makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, offsetToItem } from '../mobile-web/js/mobile/link-text.mjs'
 import { splitStroke } from '../mobile-web/js/mobile/ink-erase.mjs'
 import { makeLru } from '../mobile-web/js/mobile/lru-cache.mjs'
 import { groupRectsToBands } from '../mobile-web/js/mobile/bands.mjs'
@@ -130,7 +130,7 @@ function uiHarness (name, expose, solace) {
   const timers = new Map()
   const context = {
     window, document, console, generateRecordMd, parseRecordMd, splitStroke, makeLru, groupRectsToBands,
-    makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, ...inkLive, ...inkRender, ...inkZoom, ...chapPrompt,
+    makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, offsetToItem, ...inkLive, ...inkRender, ...inkZoom, ...chapPrompt,
     pdfjsLib: {
       TextLayer: class {
         constructor ({ textContentSource }) {
@@ -161,7 +161,8 @@ function uiHarness (name, expose, solace) {
 function inkHarness (solace) {
   return uiHarness('ink', `({
     setup(d) {
-      lastLayout = d; active = true;
+      // 等价于真实的 solace-ink-layout 已到达：lastLayout 属于当前预览会话
+      lastLayout = d; layoutLive = true; active = true;
       layer = document.createElement('div');
       host = document.getElementById('previewBody');
       pdfCanvas = document.createElement('canvas');
@@ -190,7 +191,7 @@ function inkHarness (solace) {
     settling() { return settling }, settle() { return settle }, snap() { return snapCv }, layout() { return lastLayout },
     gesture() { return gestureCv }, canvas() { return pdfCanvas }, staticCv() { return staticCv },
     relayout() { applyLayout(lastLayout); redrawStatic() }, scrolled() { onScroll() }, fire(type, detail) { window.dispatchEvent(new CustomEvent(type, { detail })) },
-    flushSave, retry() {syncBookToDoc(lastLayout.docId)},
+    flushSave, retry() {syncBookToDoc(lastLayout.docId)}, enter() { setActive(true) },
     state() { return {book, dirty, pendingWrite, loadedDoc} }
   })`, solace)
 }
@@ -1386,8 +1387,9 @@ test('编辑器保存两段写：先侧车后 md（与併入同序；第四轮�
   h.element('linkRecordText').input('批注正文')
   await h.api.save()
   await settle()
-  // 先建文件（拿文件名）→ 侧车 → md：侧车先成功而 md 失败时幽灵锚点可被
-  // 孤儿剪除自愈；反向会留下剪不掉的 md 头（全量审查 P2-5 的方向，本处统一）
+  // 先建文件（拿文件名）→ 侧车 → md：md 失败时按写前状态回滚侧车（见文末
+  // 第六轮回滚用例；孤儿剪除只按 .md 是否存在整条剪，救不了单条摘录）；
+  // 反向会留下剪不掉的 md 头（全量审查 P2-5 的方向，本处统一）
   assert.deepEqual(order, ['createNote', 'setNoteLinkEntry', 'writeNote'])
   assert.equal(entry.excerpts.length, 1)
   assert.ok(toasts.some(t => t.includes('已保存')))
@@ -1609,7 +1611,8 @@ test('放大 300% 落笔：钢笔按缩放折算存入更细的页面宽度，�
 test('标注工具栏：落笔自动淡隐、抬笔定时恢复；收折切至角落圆钮，退出标注复位', async () => {
   const h = uiHarness('ink', `({
     setup(d) {
-      lastLayout = d; active = true;
+      // 等价于真实的 solace-ink-layout 已到达：lastLayout 属于当前预览会话
+      lastLayout = d; layoutLive = true; active = true;
       layer = document.createElement('div');
       host = document.getElementById('previewBody');
       pdfCanvas = document.createElement('canvas');
@@ -3971,4 +3974,764 @@ test('审查收口：退场重开吞旧 close 防误结算、画板列表退场�
 
   const surfSrc = readFileSync(new URL('../mobile-web/js/mobile/sketch-surface.js', import.meta.url), 'utf8')
   assert.ok(surfSrc.includes('const pageR = eraserRadiusForScale(toolState.r || 14, metrics.cssPerUnit)'), '橡皮光圈应按封顶后的实际擦除半径换算')
+})
+
+/* ================= 第六轮全量审查回归（2026-12-18） ================= */
+
+const ID2 = '00000000-0000-4000-8000-000000000002'
+const penEvent = (x, y, pointerId = 1, pointerType = 'pen') => ({ pointerId, pointerType, button: 0, clientX: x, clientY: y, pressure: 0.5, preventDefault () {} })
+
+test('ink：关预览后 lastLayout 残留不属于新会话——重开另一本书、首帧布局前进标注不归位旧书、不起笔；新书布局到达后正常', async () => {
+  const { api } = inkHarness({
+    readAnnotations: async id => ({ version: 1, pages: id === ID ? { 1: { w: 100, h: 100, strokes: [oldStroke] } } : {} }),
+    writeAnnotations: async () => {}
+  })
+  api.setup(layout) // 书 A 的布局已到达
+  await settle()
+  assert.equal(api.state().loadedDoc, ID)
+  api.fire('solace-ink-close', {}) // 关预览
+  await settle()
+  assert.equal(api.state().loadedDoc, null, '关预览后书模型已弃')
+  assert.equal(api.layout()?.docId, ID, 'lastLayout 保留（冲刷收尾要用它的对象身份）')
+  // 重开书 B：首帧布局未到，用户已点进标注
+  api.enter()
+  await settle()
+  assert.equal(api.state().loadedDoc, null, '残留布局上不得把上一本书的墨迹模型装回')
+  api.draw()
+  await settle()
+  assert.deepEqual(Object.keys(api.state().book.pages), [], '残留布局上落笔不得写进上一本书')
+  assert.equal(api.state().dirty, false)
+  // 书 B 的首帧布局到达：正常归位并可写
+  api.fire('solace-ink-layout', { ...layout, docId: ID2 })
+  await settle()
+  assert.equal(api.state().loadedDoc, ID2)
+  api.draw()
+  await settle()
+  assert.equal(api.state().book.pages[1].strokes.length, 1)
+})
+
+test('ink：掌先落屏、笔后落——笔落下即接管，掌不离屏也能连续书写', async () => {
+  const { api } = inkHarness({ readAnnotations: async () => ({ version: 1, pages: {} }), writeAnnotations: async () => {} })
+  api.setup(layout)
+  await settle()
+  const palm = (x, y) => penEvent(x, y, 7, 'touch')
+  api.down(palm(80, 80)) // 掌根先落屏：此前会被登记成普通触摸并起笔
+  assert.equal(api.stroke()?.ptr, 7)
+  api.down(penEvent(10, 10)) // 笔随后落下
+  assert.equal(api.stroke()?.ptr, 1, '笔的按下接管为当前笔画')
+  assert.equal(api.nav(), null, '笔 + 掌不进入双指导航')
+  api.move(penEvent(30, 30)); api.up(penEvent(30, 30))
+  assert.equal(api.strokes().length, 1, '第一笔提交')
+  // 掌仍压在屏上：抬笔再落，仍走笔路径（不被残留的掌指针顶成第二指）
+  api.down(penEvent(40, 10)); api.move(penEvent(50, 20)); api.up(penEvent(50, 20))
+  assert.equal(api.strokes().length, 2, '掌不离屏时第二笔同样提交')
+  api.up(palm(80, 80))
+  assert.equal(api.strokes().length, 2, '掌的抬起不产生笔迹')
+})
+
+test('ink：失焦兜底——活动指针与未提交笔画复位（与画板书写面引擎对齐）', async () => {
+  const { api } = inkHarness({ readAnnotations: async () => ({ version: 1, pages: {} }), writeAnnotations: async () => {} })
+  api.setup(layout)
+  await settle()
+  api.down(penEvent(10, 10))
+  assert.ok(api.stroke(), '落笔后有活动笔画')
+  api.window().dispatchEvent({ type: 'blur' })
+  assert.equal(api.stroke(), null, '失焦后未提交的笔画不得残留')
+})
+
+// scratch-pad.js 的 vm 运行环境：定时器可手动触发、书写面实例与读/写次数可观测
+function scratchVm (solaceOverrides = {}) {
+  const scratchSrc = readFileSync(new URL('../mobile-web/js/mobile/scratch-pad.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
+    const listeners = new Map()
+    const node = {
+      tag, id, hidden: false, disabled: false, textContent: '', value: '',
+      dataset: {}, children: [], classList: stubClassList(), style: stubStyle(),
+      setAttribute () {}, getAttribute () { return null },
+      appendChild (c) { node.children.push(c); if (c.id) byId.set(c.id, c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      querySelector (s) {
+        if (s.includes('.ink-dot')) return dotNode
+        if (s.includes('.ink-wl')) return wlNode
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+        if (s === '.scratch-stage-host') return stageHost
+        if (s === '.scratch-grip') return gripNode
+        return null
+      },
+      querySelectorAll (s) { return s === '.scratch-tool' ? [penBtn, eraserBtn] : [] },
+      closest () { return null }
+    }
+    Object.defineProperty(node, 'innerHTML', { set () {}, get () { return '' } })
+    if (id) byId.set(id, node)
+    return node
+  }
+  const overlay = makeNode('div', 'previewOverlay')
+  const titleEl = makeNode('span', 'previewTitle'); titleEl.textContent = '算法导论'
+  makeNode('input', 'pageJump').value = '9'
+  const stageHost = makeNode('div')
+  const gripNode = makeNode('div')
+  const dotNode = makeNode('span')
+  const wlNode = makeNode('span')
+  const penBtn = makeNode('button'); penBtn.dataset = { tool: 'pen' }
+  const eraserBtn = makeNode('button'); eraserBtn.dataset = { tool: 'eraser' }
+  for (const id of [
+    'btnScratchUndo', 'btnScratchRedo', 'btnScratchColor', 'btnScratchWidth',
+    'btnScratchBg', 'btnScratchClear', 'btnScratchSave', 'btnScratchHide',
+    'scratchUndoPill', 'btnScratchQuickUndo', 'scratchPalette', 'scratchWidths', 'scratchBgPop'
+  ]) makeNode('button', id)
+  const win = makeNode('window')
+  win.innerWidth = 1000; win.innerHeight = 1400
+  win.toast = () => {}
+  const h = {
+    win, overlay, timers: [], reads: 0, writes: [], destroyed: 0, surfaceStrokes: [], surfaceCfg: null
+  }
+  win.solace = {
+    readScratch: async () => {
+      h.reads++
+      return { version: 1, bg: { pattern: 'dot', paper: 'ivory', spacing: 24 }, size: { w: 1000, h: 1414 }, strokes: [] }
+    },
+    writeScratch: async (data) => { h.writes.push(data); return true },
+    clearScratch: async () => true,
+    ...solaceOverrides
+  }
+  runInNewContext(scratchSrc, {
+    window: win,
+    document: { body: makeNode('body'), documentElement: { dataset: { theme: 'paper' } }, getElementById: id => byId.get(id) || null, createElement: t => makeNode(t) },
+    console,
+    localStorage: { getItem: () => null, setItem () {} },
+    setTimeout: (fn) => { h.timers.push(fn); return h.timers.length },
+    clearTimeout () {},
+    performance: { now: () => 1000 },
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    MutationObserver: class { observe () {} },
+    createSketchSurface: (cfg) => {
+      h.surfaceCfg = cfg
+      return {
+        setPage (s) { h.surfaceStrokes = s.slice() },
+        getPage () { return h.surfaceStrokes.slice() },
+        setBg () {}, setSize () {}, resize () {},
+        canUndo: () => false, canRedo: () => false,
+        renderThumbnail: () => 'data:image/jpeg;base64,AA==',
+        destroy () { h.destroyed++ }
+      }
+    },
+    ...sketchBg, ...scratchCore
+  })
+  h.tab = byId.get('scratchTab')
+  h.panel = byId.get('scratchPanel')
+  h.open = () => {
+    h.tab.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: 500, clientY: 60, preventDefault () {}, stopPropagation () {} })
+    h.tab.dispatchEvent({ type: 'pointerup', pointerId: 1, clientX: 500, clientY: 60 })
+  }
+  return h
+}
+
+test('scratch-pad.js：关预览时写盘在途不得销毁书写面；写失败后的退避重试仍落盘，重试成功后释放', async () => {
+  const writeGate = deferred()
+  let fail = false
+  const h = scratchVm({
+    writeScratch: async (data) => { h.writes.push(data); await writeGate.promise; if (fail) throw new Error('EIO'); return true }
+  })
+  h.open()
+  await settle()
+  const old = { tool: 'pen', color: '#212529', width: 2.5, pressure: 0, pts: [0, 0] }
+  const s1 = { tool: 'pen', color: '#e03131', width: 2.5, pressure: 0, pts: [1, 1, 2, 2] }
+  h.surfaceStrokes = [old, s1]
+  h.surfaceCfg.onChange(h.surfaceStrokes) // 落一笔：置脏并排防抖写
+  h.win.dispatchEvent({ type: 'solace-ink-close' }) // 关预览：closeScratch 触发的写盘挂起
+  await settle()
+  assert.equal(h.writes.length, 1)
+  assert.equal(h.destroyed, 0, '写盘在途：并发的第二路 flushSave 不得销毁书写面')
+  fail = true
+  writeGate.resolve()
+  await settle()
+  assert.equal(h.destroyed, 0, '写失败：保留书写面供退避重试')
+  fail = false
+  h.timers.at(-1)() // 退避重试
+  await settle()
+  assert.equal(h.writes.length, 2, '退避重试必须真的再写一次（旧实现在此因 surface 为空直接返回）')
+  assert.equal(h.writes[1].strokes.length, 2, '重试写入的是完整草稿')
+  assert.equal(h.destroyed, 1, '重试成功后释放书写面')
+})
+
+test('scratch-pad.js：首次读盘在途时关预览，读盘结果作废；再次打开重新读盘并回灌旧草稿', async () => {
+  const readGate = deferred()
+  const old = { tool: 'pen', color: '#f1f3f5', width: 2.5, pressure: 0, pts: [0, 0, 5, 5] }
+  const h = scratchVm({
+    readScratch: async () => {
+      h.reads++
+      if (h.reads === 1) await readGate.promise
+      return { version: 1, bg: { pattern: 'grid', paper: 'slate', spacing: 32 }, size: { w: 1000, h: 600 }, strokes: [old] }
+    }
+  })
+  h.open()
+  await settle()
+  assert.equal(h.reads, 1, '首次打开发起读盘（挂起）')
+  h.win.dispatchEvent({ type: 'solace-ink-close' })
+  await settle()
+  assert.equal(h.destroyed, 1, '无未保存修改：关预览即释放书写面')
+  readGate.resolve() // 过期的读盘结果此时才返回
+  await settle()
+  h.open()
+  await settle()
+  assert.equal(h.reads, 2, '过期结果不得把 loaded 置真——再次打开必须重新读盘')
+  assert.equal(h.surfaceStrokes.length, 1, '盘上旧草稿回灌到新书写面')
+})
+
+/* ===== 第六轮全量审查回归：摘录模块（2026-12-20） ===== */
+
+// 选词手势桩：选词模式 + 一页文本（可选带本书记录表）。手势命中依赖真 DOM
+// 的 caret/行盒，这里不驱动 move，只驱动「按下 → 长按定时器到点」这一段
+function linkSelectHarness (solace, expose, toasts) {
+  const h = uiHarness('link', `({
+    setup(d, entry, links) {
+      lastLayout = d
+      layer = document.createElement('div')
+      dragBar = document.createElement('div')
+      window.linkSelecting = true
+      ensureTray(); tray.hidden = false
+      textCache.set(d.docId + ':' + d.page, entry)
+      if (links) linksCache.set(d.docId, links)
+    },
+    ${expose}
+  })`, solace)
+  h.context.window.toast = m => toasts.push(m)
+  return h
+}
+
+const linkSolace = {
+  readNoteLinks: async () => ({ version: 1, records: {} }),
+  readNote: async () => ''
+}
+const PAGE_TEXT = { pageText: 'abcdefgh', spans: [{ start: 0, end: 8 }] }
+
+test('归属独占：入选时与本书其它记录的摘录重叠即拒绝并保留选区；追加目标自身与相邻区间不算冲突（第六轮审查 P2）', () => {
+  // 另一条记录已占 cde（2..5）
+  const links = {
+    version: 1,
+    records: { 'other.md': { excerpts: [{ page: 1, text: 'cde', hint: { item: 0, char: 2 } }], body0: '' } }
+  }
+  const mk = () => {
+    const toasts = []
+    const h = linkSelectHarness({
+      readNoteLinks: async () => links,
+      readNote: async () => ''
+    }, `
+      pending(a, b, text) {
+        dragPending = { page: lastLayout.page, a, b, text, hint: { item: 0, char: a }, color: 0 }
+        dragBar.hidden = false
+      },
+      target(f) { appendTarget = f },
+      commit() { commitDragPending() },
+      sels() { return selections.map(s => s.text) },
+      kept() { return !!dragPending }
+    `, toasts)
+    h.api.setup({ docId: 'doc', page: 1 }, PAGE_TEXT, links)
+    return { h, toasts }
+  }
+  // ① 新建流（无追加目标）：cdef 与其它记录的 cde 有交 → 不入选，选区保留可收窄
+  const a = mk()
+  a.h.api.pending(2, 6, 'cdef')
+  a.h.api.commit()
+  assert.equal(a.h.api.sels().join(','), '')
+  assert.equal(a.h.api.kept(), true, '待确认选区保留：用户可收窄两端')
+  assert.ok(a.toasts.some(t => t.includes('与其它记录的摘录重叠')), `应说明拒绝原因：${a.toasts.join(' | ')}`)
+  // ② 相邻区间（gh，紧贴 cde 之后）与其它记录无交 → 正常入选
+  a.h.api.pending(6, 8, 'gh')
+  a.h.api.commit()
+  assert.equal(a.h.api.sels().join(','), 'gh')
+  // ③ 追加会话：目标就是持有 cde 的那条记录，同记录内的重叠是同一条带
+  const b = mk()
+  b.h.api.target('other.md')
+  b.h.api.pending(2, 6, 'cdef')
+  b.h.api.commit()
+  assert.equal(b.h.api.sels().join(','), 'cdef')
+  assert.equal(b.toasts.length, 0)
+})
+
+test('文本层定位取「容器内距 + 画布外边距」的计算值，不用取整的 offsetLeft（第六轮审查）', () => {
+  const expose = `({
+    setup(d) { ensureDom(); lastLayout = d; layer = document.createElement('div'); applyLayout(d) },
+    pos() { return [layer.style.left, layer.style.top] }
+  })`
+  const d = { docId: 'doc', page: 1, cssW: 200, cssH: 280, baseW: 200, baseH: 280 }
+  // 页面居中落在半像素上：offsetLeft 取整成 18，计算值是 18.5
+  const a = uiHarness('link', expose, linkSolace)
+  a.element('previewCanvas').offsetLeft = 18
+  a.element('previewCanvas').offsetTop = 18
+  a.context.getComputedStyle = el => (el && el.id === 'previewCanvas')
+    ? { marginLeft: '2px', marginTop: '0px' }
+    : { paddingLeft: '16.5px', paddingTop: '18px' }
+  a.api.setup(d)
+  assert.equal(a.api.pos().join(' '), '18.5px 18px')
+  // 读不到计算样式（或不是有限数）才退回取整的布局值
+  const b = uiHarness('link', expose, linkSolace)
+  b.element('previewCanvas').offsetLeft = 18
+  b.element('previewCanvas').offsetTop = 30
+  b.api.setup(d)
+  assert.equal(b.api.pos().join(' '), '18px 30px')
+})
+
+test('长按窗口内翻页/换布局：到点后的旧坐标不得拿去新页建拖选（第六轮审查 P3）', () => {
+  const mk = () => linkSelectHarness(linkSolace, `
+    hit() { caretOffsetForDrag = () => 3 },
+    // 翻到的那一页文本已在缓存里（真实翻页后如此）：旧代码会带着旧坐标继续走
+    seed2(entry) { textCache.set('doc:2', entry) },
+    flip(d) { lastLayout = d },
+    arm(p) { dragPending = p; dragBar.hidden = false },
+    sel() { return dragSel },
+    pending() { return dragPending }
+  `, [])
+  const press = h => h.element('previewBody').dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: 10, clientY: 10 })
+  const fire = h => { for (const fn of [...h.timers.values()]) fn() } // 400ms 长按到点
+  const old = { page: 1, a: 0, b: 2, text: 'ab', hint: { item: 0, char: 0 }, color: 0 }
+  // ① 对照：布局未变 → 长按照常开新段（替换掉旧的待确认选区）
+  const a = mk()
+  a.api.setup({ docId: 'doc', page: 1 }, PAGE_TEXT)
+  a.api.hit()
+  a.api.arm(old)
+  press(a)
+  fire(a)
+  assert.ok(a.api.sel(), '未翻页：长按应进入拖选')
+  assert.equal(a.api.pending(), null)
+  // ② 按下后翻到第 2 页（托盘 ‹/› 不经本容器，清不掉定时器）：旧坐标作废
+  const b = mk()
+  b.api.setup({ docId: 'doc', page: 1 }, PAGE_TEXT)
+  b.api.seed2(PAGE_TEXT)
+  b.api.hit()
+  b.api.arm(old)
+  press(b)
+  b.api.flip({ docId: 'doc', page: 2 })
+  fire(b)
+  assert.equal(b.api.sel(), null, '旧布局的长按不得在新页上建拖选')
+  assert.equal(b.api.pending(), old, '旧页的待确认选区也不被误清')
+})
+
+test('併入两段写：md 写失败即把侧车回滚到追加前，不留「侧车新、md 旧」的半截；重试幂等（第六轮审查 P3）', async () => {
+  const novo = { page: 6, text: '回滚句', hint: { item: 4, char: 0 } }
+  const toasts = []
+  const entries = []
+  const ctl = { fail: true }
+  let mds = 0
+  const { api, element } = linkFlowHarness({
+    readNoteLinks: async () => ({ version: 1, records: { 'r.md': { excerpts: [OLD], body0: '旧首行' } } }),
+    readNote: async () => generateRecordMd([OLD], '原有批注'),
+    writeNote: async () => { if (ctl.fail) throw new Error('EIO'); mds++ },
+    setNoteLinkEntry: async (_id, _file, e) => { entries.push(e) }
+  }, toasts)
+  api.setup({ docId: 'doc', page: 1 }, 'r.md')
+  api.select([novo])
+  await api.run() // md 失败
+  assert.equal(mds, 0)
+  assert.equal(entries.length, 2, '侧车写了两次：新条目 + 回滚')
+  assert.equal(entries[0].excerpts.length, 2)
+  assert.equal(entries[1].excerpts.length, 1, '回滚后侧车应回到追加前')
+  assert.equal(entries[1].excerpts[0].text, OLD.text)
+  assert.equal(entries[1].body0, '旧首行', '原首行快照随行保留')
+  assert.ok(toasts.some(t => t.includes('追加失败')))
+  assert.equal(element('btnLinkDone').disabled, false)
+  // 重试：缓存仍是写前的基底，合并结果一致；md 成功
+  ctl.fail = false
+  await api.run()
+  assert.equal(mds, 1)
+  assert.equal(entries.length, 3)
+  assert.equal(entries[2].excerpts.length, 2)
+  assert.equal(api.state().appendTarget, null)
+  // 回滚自身失败（磁盘满等）：仍如实报「追加失败」、留在选词，不抛未捕获错误
+  const toasts2 = []
+  let calls2 = 0
+  const b = linkFlowHarness({
+    readNoteLinks: async () => ({ version: 1, records: { 'r.md': { excerpts: [OLD], body0: '' } } }),
+    readNote: async () => generateRecordMd([OLD], ''),
+    writeNote: async () => { throw new Error('EIO') },
+    setNoteLinkEntry: async () => { if (++calls2 === 2) throw new Error('ENOSPC') }
+  }, toasts2)
+  b.api.setup({ docId: 'doc', page: 1 }, 'r.md')
+  b.api.select([novo])
+  await b.api.run()
+  assert.equal(calls2, 2)
+  assert.ok(toasts2.some(t => t.includes('追加失败')))
+  assert.equal(b.api.state().appendTarget, 'r.md')
+})
+
+test('编辑器两段写：md 写失败即回滚侧车，留在编辑器可重试；缓存不可用时按打开时的快照回滚而非删条目（第六轮审查 P3）', async () => {
+  const rec = { excerpts: [OLD], body0: '旧首行' }
+  const mk = () => {
+    const toasts = []
+    const entries = []
+    const ctl = { fail: true }
+    let mds = 0
+    const h = uiHarness('link', `({
+      setup(r) {
+        lastLayout = { docId: 'doc', page: 1 }
+        layer = document.createElement('div')
+        linksCache.set('doc', { version: 1, records: { 'note.md': r } })
+      },
+      open() { return openEditor({ mode: 'edit', docId: 'doc', file: 'note.md' }) },
+      save() { return saveEditor() },
+      close() { return requestEditorClose() },
+      dropCache() { linksCache.delete('doc') },
+      setBody(t) { edDlg.querySelector('#linkRecordText').value = t; edDirty = true },
+      dialogOpen() { return edDlg.open }
+    })`, {
+      readNoteLinks: async () => ({ version: 1, records: { 'note.md': rec } }),
+      readNote: async () => generateRecordMd([OLD], '原批注'),
+      writeNote: async () => { if (ctl.fail) throw new Error('EIO'); mds++ },
+      setNoteLinkEntry: async (_id, _file, e) => { entries.push(e) },
+      trashNote: async () => { throw new Error('已有记录不得被当成空骨架清掉') }
+    })
+    h.context.window.toast = m => toasts.push(m)
+    h.api.setup(rec)
+    return { h, toasts, entries, ctl, mds: () => mds }
+  }
+  // ① 保存时缓存条目可用：回滚写成缓存里的原条目
+  const a = mk()
+  await a.h.api.open()
+  a.h.api.setBody('改过的批注')
+  await a.h.api.save()
+  assert.equal(a.mds(), 0)
+  assert.equal(a.entries.length, 2)
+  assert.equal(a.entries[0].body0, '改过的批注')
+  assert.equal(a.entries[1].body0, '旧首行', '侧车应回到保存前')
+  assert.equal(a.entries[1].excerpts.length, 1)
+  assert.ok(a.toasts.some(t => t.includes('保存失败')))
+  assert.equal(a.h.api.dialogOpen(), true, '留在编辑器')
+  // 重试成功：侧车重写为本次内容，关闭不清记录
+  a.ctl.fail = false
+  await a.h.api.save()
+  assert.equal(a.mds(), 1)
+  assert.equal(a.entries.length, 3)
+  assert.equal(a.entries[2].body0, '改过的批注')
+  await a.h.api.close()
+  await settle()
+  // ② 编辑期间缓存被重载失败清空：回滚基准退回打开编辑器时的快照
+  const b = mk()
+  await b.h.api.open()
+  b.h.api.setBody('改过的批注')
+  b.h.api.dropCache()
+  await b.h.api.save()
+  assert.equal(b.entries.length, 2)
+  assert.equal(b.entries[1] && b.entries[1].body0, '旧首行', '缓存不可用不得把回滚做成删条目')
+})
+
+test('新建流：md 写失败即撤回刚写的侧车条目；始终没保存成功就关闭时清掉骨架笔记，保存成功过则不清（第六轮审查 P3）', async () => {
+  const mk = () => {
+    const toasts = []
+    const entries = []
+    const trashed = []
+    const ctl = { fail: true }
+    let mds = 0
+    const h = uiHarness('link', `({
+      setup(d) { lastLayout = d; layer = document.createElement('div') },
+      async create(list) { selections = list; await openEditor({ mode: 'create' }) },
+      save() { return saveEditor() },
+      close() { return requestEditorClose() }
+    })`, {
+      readNoteLinks: async () => ({ version: 1, records: {} }),
+      readNote: async () => '',
+      createNote: async () => ({ file: 'n.md' }),
+      setNoteLinkEntry: async (_id, _file, e) => { entries.push(e) },
+      writeNote: async () => { if (ctl.fail) throw new Error('EIO'); mds++ },
+      trashNote: async (id, file) => { trashed.push([id, file]); return true }
+    })
+    h.context.window.toast = m => toasts.push(m)
+    h.api.setup({ docId: 'doc', page: 1 })
+    return { h, toasts, entries, trashed, ctl, mds: () => mds }
+  }
+  const sel = [{ page: 1, text: '编辑句', hint: { item: 0, char: 0 } }]
+  // ① md 失败：新建记录没有「写前」，回滚即撤回条目
+  const a = mk()
+  await a.h.api.create(sel)
+  a.h.element('linkRecordText').input('批注正文')
+  await a.h.api.save()
+  assert.equal(a.mds(), 0)
+  assert.equal(a.entries.length, 2)
+  assert.equal(a.entries[0].excerpts.length, 1)
+  assert.equal(a.entries[1], null, 'md 没写成：刚写的侧车条目应撤回')
+  // 重试成功后关闭：骨架已承载内容，不清
+  a.ctl.fail = false
+  await a.h.api.save()
+  assert.equal(a.mds(), 1)
+  await a.h.api.close()
+  await settle()
+  assert.deepEqual(a.trashed, [], '保存成功过的记录不得被当成空骨架清掉')
+  // ② 一直没保存成功就放弃（askConfirm 桩恒确认）：关闭即清掉空骨架笔记
+  const b = mk()
+  await b.h.api.create(sel)
+  b.h.element('linkRecordText').input('批注正文')
+  await b.h.api.save()
+  assert.ok(b.toasts.some(t => t.includes('保存失败')))
+  await b.h.api.close()
+  await settle()
+  assert.deepEqual(b.trashed, [['doc', 'n.md']], '骨架笔记应被清掉')
+})
+
+test('降级记录只改正文：侧车的 body0（列表主行快照）随之刷新；首行没变则仍不写侧车（第六轮审查 P3）', async () => {
+  const mk = (body0) => {
+    const rec = { excerpts: [OLD], body0 }
+    const entries = []
+    const mds = []
+    const h = uiHarness('link', `({
+      setup(r) {
+        lastLayout = { docId: 'doc', page: 1 }
+        layer = document.createElement('div')
+        linksCache.set('doc', { version: 1, records: { 'note.md': r } })
+      },
+      open() { return openEditor({ mode: 'edit', docId: 'doc', file: 'note.md' }) },
+      save() { return saveEditor() },
+      setBody(t) { edDlg.querySelector('#linkRecordText').value = t; edDirty = true }
+    })`, {
+      readNoteLinks: async () => ({ version: 1, records: { 'note.md': rec } }),
+      readNote: async () => '桌面端改过的正文', // 无【摘录】头 → 降级：正文按原样保存
+      writeNote: async (_id, _file, text) => { mds.push(text) },
+      setNoteLinkEntry: async (_id, _file, e) => { entries.push(e) }
+    })
+    h.context.window.toast = () => {}
+    h.api.setup(rec)
+    return { h, entries, mds }
+  }
+  // ① 改了正文：锚点不动，但首行快照变了
+  const a = mk('桌面端改过的正文')
+  await a.h.api.open()
+  a.h.api.setBody('新首行\n第二行')
+  await a.h.api.save()
+  assert.equal(a.mds.length, 1)
+  assert.equal(a.mds[0], '新首行\n第二行', '降级：正文按原样保存')
+  assert.equal(a.entries.length, 1, 'body0 变了就要写侧车，否则列表行一直显示旧首行')
+  assert.equal(a.entries[0].body0, '新首行')
+  assert.equal(a.entries[0].excerpts.length, 1)
+  assert.equal(a.entries[0].excerpts[0].text, OLD.text)
+  // ② 摘录和正文都没动（只点了保存）：兑现「锚点保留不动」
+  const b = mk('桌面端改过的正文')
+  await b.h.api.open()
+  await b.h.api.save()
+  assert.equal(b.mds.length, 1)
+  assert.equal(b.entries.length, 0, '首行未变：不写侧车')
+})
+
+test('记录读取失败的原因要送达界面，按 5 秒节流且不缓存失败（第六轮审查 P3）', async () => {
+  const toasts = []
+  let reads = 0
+  const h = uiHarness('link', `({ load() { return loadLinks('doc') } })`, {
+    readNoteLinks: async () => { reads++; throw new Error('链接数据版本 9 高于本应用支持（2），已停止读写以保护数据') },
+    readNote: async () => ''
+  })
+  h.context.window.toast = m => toasts.push(m)
+  assert.equal(await h.api.load(), null)
+  assert.equal(await h.api.load(), null)
+  assert.equal(reads, 2, '失败不缓存：下次照常重试')
+  assert.equal(toasts.length, 1, '5 秒内不重复提示')
+  assert.ok(toasts[0].includes('摘录记录读取失败') && toasts[0].includes('版本 9'), `应带上原因：${toasts[0]}`)
+})
+
+test('下拉草稿阅读中收起保存成功不得销毁书写面，仅在退出阅读（solace-ink-close）后释放显存', async () => {
+  const scratchSrc = readFileSync(new URL('../mobile-web/js/mobile/scratch-pad.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+  const byId = new Map()
+  const makeNode = (tag = '', id = '') => {
+    const listeners = new Map()
+    const node = {
+      tag, id, hidden: false, disabled: false, textContent: '', value: '',
+      dataset: {}, children: [], classList: stubClassList(), style: stubStyle(),
+      setAttribute () {}, getAttribute () { return null },
+      appendChild (c) { node.children.push(c); if (c.id) byId.set(c.id, c); return c },
+      addEventListener (t, fn) { const l = listeners.get(t) || []; l.push(fn); listeners.set(t, l) },
+      dispatchEvent (ev) { for (const fn of listeners.get(ev.type) || []) fn(ev) },
+      querySelector (s) {
+        if (s.includes('.ink-dot') || s.includes('.ink-wl')) return makeNode('span')
+        if (s.startsWith('#')) return byId.get(s.slice(1)) || null
+        if (s === '.scratch-stage-host') return stageHost
+        if (s === '.scratch-grip') return gripNode
+        return null
+      },
+      querySelectorAll () { return [] },
+      closest () { return null }
+    }
+    if (id) byId.set(id, node)
+    return node
+  }
+  makeNode('div', 'previewOverlay')
+  makeNode('div', 'previewBody')
+  const tocPanel = makeNode('div', 'tocPanel'); tocPanel.hidden = true
+  const notesPanel = makeNode('div', 'notesPanel'); notesPanel.hidden = true
+  const stageHost = makeNode('div')
+  const gripNode = makeNode('div')
+  for (const id of [
+    'btnScratchUndo', 'btnScratchRedo', 'btnScratchColor', 'btnScratchWidth',
+    'btnScratchBg', 'btnScratchClear', 'btnScratchSave', 'btnScratchHide',
+    'scratchUndoPill', 'btnScratchQuickUndo', 'scratchPalette', 'scratchWidths', 'scratchBgPop'
+  ]) makeNode('button', id)
+  const docBody = makeNode('body')
+  const win = makeNode('window')
+  win.innerWidth = 800; win.innerHeight = 1200
+  win.inkActive = false
+  win.toast = () => {}
+  let writeCount = 0
+  win.solace = {
+    readScratch: async () => ({ version: 1, strokes: [] }),
+    writeScratch: async () => { writeCount++; return true },
+    clearScratch: async () => true
+  }
+  let onChangeCb = null
+  let destroyCount = 0
+  let pageStrokes = []
+  const makePanel = (t) => { const n = makeNode(t); Object.defineProperty(n, 'innerHTML', { set () {}, get () { return '' } }); return n }
+  runInNewContext(scratchSrc, {
+    window: win,
+    document: { body: docBody, documentElement: { dataset: { theme: 'paper' } }, getElementById: id => byId.get(id) || null, querySelector: () => null, createElement: t => makePanel(t) },
+    console, localStorage: { getItem: () => null, setItem () {} },
+    setTimeout: () => 1, clearTimeout () {}, performance: { now: () => 1000 },
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    MutationObserver: class { observe () {} },
+    createSketchSurface: (opts) => {
+      onChangeCb = opts.onChange
+      return {
+        setPage (s) { pageStrokes = s.slice() },
+        getPage: () => pageStrokes.slice(),
+        setBg () {}, setSize () {}, resize () {}, canUndo: () => false, canRedo: () => false,
+        destroy () { destroyCount++ }
+      }
+    },
+    ...sketchBg, ...scratchCore
+  })
+
+  // 打开草稿、落一笔，然后在阅读中收起抽屉（未关预览）
+  const tab = byId.get('scratchTab')
+  tab.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: 400, clientY: 60, preventDefault () {}, stopPropagation () {} })
+  tab.dispatchEvent({ type: 'pointerup', pointerId: 1, clientX: 400, clientY: 60 })
+  await settle()
+  pageStrokes = [{ id: 's1' }]
+  onChangeCb()
+  win.__scratchClose()
+  await settle()
+  assert.equal(writeCount, 1, '收起抽屉应正常落盘')
+  assert.equal(destroyCount, 0, '仍在阅读预览内收起抽屉时不得销毁书写面、丢掉撤销栈')
+
+  // 真正退出阅读预览后才释放显存
+  win.dispatchEvent({ type: 'solace-ink-close' })
+  await settle()
+  assert.equal(destroyCount, 1, '退出预览后应销毁书写面释放显存')
+})
+
+test('摘录新建流正文未改（edDirty=false）且保存失败后按返回键：拦截关闭并清理空骨架笔记', async () => {
+  const trashed = []
+  const h = uiHarness('link', `({
+    setup() {
+      lastLayout = { docId: 'doc', page: 1, cssW: 100, cssH: 100, baseW: 100, baseH: 100 }
+      selections.push({ page: 1, text: '一句摘录', hint: null, color: 0 })
+    },
+    open() { return openEditor({ mode: 'create' }) },
+    save() { return saveEditor() },
+    back() {
+      let prevented = false
+      edDlg.dispatchEvent({ type: 'solace-close-request', preventDefault () { prevented = true } })
+      return prevented
+    }
+  })`, {
+    createNote: async () => ({ file: 'skeleton.md' }),
+    setNoteLinkEntry: async () => {},
+    writeNote: async () => { throw new Error('EIO') },
+    trashNote: async (docId, file) => { trashed.push(`${docId}/${file}`) }
+  })
+  h.context.window.toast = () => {}
+  h.api.setup()
+  await h.api.open()
+  await h.api.save() // createNote 建出骨架、writeNote 失败；用户未输入正文故 edDirty=false
+  const intercepted = h.api.back()
+  await settle()
+  assert.equal(intercepted, true, '存在待清理的空骨架笔记时返回键必须走 requestEditorClose')
+  assert.deepEqual(trashed, ['doc/skeleton.md'], '按返回键放弃新建应清掉空骨架笔记且不重复删除')
+})
+
+test('ink.js：擦除中途失焦（blur）必须结算已切掉的笔画并隐藏橡皮光圈', async () => {
+  const h = uiHarness('ink', `({
+    setup() {
+      ensureDom()
+      lastLayout = { docId: 'doc', page: 1, w: 200, h: 200, cssW: 200, cssH: 200, baseW: 200, baseH: 200 }
+      layoutLive = true
+      loadedDoc = 'doc'; loadState = 'ready'; active = true
+      const orig = { tool: 'pen', color: '#000', width: 2, pts: [10, 10, 0.5, 50, 10, 0.5] }
+      book = { version: 1, pages: { '1': { strokes: [] } } } // 模拟擦除已把原笔切掉
+      erasing = {
+        ptr: 1, page: 1, docId: 'doc',
+        origins: new Map([[orig, 0]]),
+        segOrigin: new Map()
+      }
+      cursorEl.style.display = 'block'
+    },
+    state: () => ({ dirty, undoLen: undoStack.length, cursor: cursorEl.style.display, erasing })
+  })`, {})
+  h.api.setup()
+  h.context.window.dispatchEvent({ type: 'blur' })
+  const st = h.api.state()
+  assert.equal(st.erasing, null, '失焦后应复位 erasing')
+  assert.equal(st.dirty, true, '已切掉的笔画必须结算置脏，防切后台漏存')
+  assert.equal(st.undoLen, 1, '已切掉的笔画应写入撤销栈')
+  assert.equal(st.cursor, 'none', '失焦后应隐藏橡皮光圈')
+})
+
+test('sketch-surface.js：掌先落屏、笔后落时，笔落下即清场接管并正常成笔', () => {
+  const src = readFileSync(new URL('../mobile-web/js/mobile/sketch-surface.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replace(/^export /gm, '')
+  const makeCanvas = () => ({
+    className: '', width: 0, height: 0, style: stubStyle(),
+    getContext: () => ({
+      save () {}, restore () {}, setTransform () {}, clearRect () {}, fillRect () {},
+      beginPath () {}, moveTo () {}, lineTo () {}, quadraticCurveTo () {}, closePath () {},
+      fill () {}, stroke () {}, arc () {}, drawImage () {}, clip () {}, rect () {}
+    }),
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 600, bottom: 800, width: 600, height: 800 })
+  })
+  const listeners = new Map()
+  const makeNode = (tag) => {
+    if (tag === 'canvas') return makeCanvas()
+    const l = new Map()
+    const n = {
+      tag, className: '', style: stubStyle(), children: [],
+      clientWidth: 600, clientHeight: 800,
+      appendChild (c) { n.children.push(c); return c },
+      append (...cs) { n.children.push(...cs) },
+      remove () {},
+      addEventListener (t, fn) { const a = l.get(t) || []; a.push(fn); l.set(t, a) },
+      removeEventListener () {},
+      dispatchEvent (ev) { for (const fn of l.get(ev.type) || []) fn(ev) },
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 600, bottom: 800, width: 600, height: 800 }),
+      setPointerCapture () {}
+    }
+    return n
+  }
+  const host = makeNode('div')
+  const win = {
+    devicePixelRatio: 1,
+    addEventListener (t, fn) { const a = listeners.get(t) || []; a.push(fn); listeners.set(t, a) },
+    removeEventListener () {}
+  }
+  const { createSketchSurface } = runInNewContext(src + '; ({ createSketchSurface })', {
+    window: win,
+    document: { hidden: false, createElement: makeNode, addEventListener () {}, removeEventListener () {} },
+    console, performance: { now: () => 1000 }, requestAnimationFrame: fn => fn(),
+    getStroke: () => [[0, 0], [1, 0], [1, 1]], splitStroke, ...inkLive, ...inkRender, ...sketchBg, ...sketchZoom
+  })
+  const surface = createSketchSurface({
+    host, size: { w: 600, h: 800 },
+    bg: { pattern: 'blank', paper: 'white', spacing: 24 },
+    getTool: () => ({ tool: 'pen', color: '#000', width: 2.5 }),
+    allowZoom: true, allowSwipePage: false
+  })
+  const ev = (type, pointerId, pointerType, clientX, clientY) => ({
+    type, pointerId, pointerType, button: 0, clientX, clientY, pressure: 0.6,
+    preventDefault () {}, stopPropagation () {}
+  })
+  // 掌（touch）先落屏并微动，随后未抬掌直接落笔（pen）书写并抬笔
+  host.dispatchEvent(ev('pointerdown', 1, 'touch', 100, 100))
+  host.dispatchEvent(ev('pointermove', 1, 'touch', 110, 105))
+  host.dispatchEvent(ev('pointerdown', 2, 'pen', 200, 200))
+  host.dispatchEvent(ev('pointermove', 2, 'pen', 260, 220))
+  host.dispatchEvent(ev('pointerup', 2, 'pen', 280, 230))
+  assert.equal(surface.getPage().length, 1, '掌先落屏、笔后落时应由笔接管并成功落下一笔（掌的未提交笔迹被作废）')
+  surface.destroy()
 })

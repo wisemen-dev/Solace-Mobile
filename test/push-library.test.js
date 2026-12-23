@@ -9,14 +9,16 @@ const DST = `/storage/emulated/0/Android/data/${ANDROID_PKG}/files/${LIB_ROOT}`
 const source = readFileSync(new URL('../scripts/push-library.mjs', import.meta.url), 'utf8').replace(/^import .+\r?\n/gm, '')
 
 // findOut：adb shell find 的回显（校验合并结果用）；findFails：find 退出非 0
-//（adb 故障）；swapFails：wipe 换入那条 shell 串失败
-function runScript ({ wipe = false, stopFails = false, findOut = '1', findFails = false, swapFails = false, serial = '' } = {}) {
+//（adb 故障）；swapFails：wipe 换入那条 shell 串失败；yes：wipe 是否带 --yes
+//（非交互运行不加就被拦下，见下方用例）
+function runScript ({ wipe = false, yes = true, stopFails = false, findOut = '1', findFails = false, swapFails = false, serial = '' } = {}) {
   const calls = []
   const logs = []
   const errors = []
   let exited = false
   const argv = ['node', 'push-library']
   if (wipe) argv.push('--wipe')
+  if (wipe && yes) argv.push('--yes')
   if (serial) argv.push('--serial', serial)
   const context = {
     LIB_ROOT, ANDROID_PKG, join, homedir: () => 'desktop-user', existsSync: () => true,
@@ -67,6 +69,19 @@ test('推库和 wipe 的任何写入之前先停止应用', () => {
 
 test('停止应用失败时不得 wipe 或推送', () => {
   assert.equal(runScript({ wipe: true, stopFails: true }).calls.length, 1)
+})
+
+test('--wipe 非交互运行必须显式 --yes：不加就在停止应用之前中止（第六轮审查）', () => {
+  const { calls, logs, errors, exited } = runScript({ wipe: true, yes: false })
+  assert.deepEqual(calls, [], '确认之前不得有任何 adb 调用')
+  assert.ok(exited)
+  assert.ok(logs.some(m => m.includes('永久删除')), '应先说明不可恢复的后果')
+  assert.ok(errors.some(m => m.includes('--yes')))
+})
+
+test('合并模式：提示 library.json 会被整份覆盖（第六轮审查）', () => {
+  const { logs } = runScript({ findOut: `${DST}/library.json` })
+  assert.ok(logs.some(m => m.includes('library.json 会被桌面端的整份覆盖')))
 })
 
 test('合并模式：源文件未到达平板时告警退出，不误报通过（第四轮审查）', () => {

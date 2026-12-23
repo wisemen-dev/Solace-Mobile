@@ -31,6 +31,11 @@
 
     <!-- Permissions -->
 
+    <!-- 触感反馈（navigator.vibrate）：翻页表冠跨刻度/跨章、封面长按进批量、
+         摘录长按拖选。WebView 要求宿主应用声明该权限，否则调用被静默忽略。
+         普通权限，无运行时弹窗 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- Android 11+ 包可见性：不声明 queries 则 queryIntentActivities 与

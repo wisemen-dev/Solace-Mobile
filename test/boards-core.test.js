@@ -98,6 +98,41 @@ test('单个画板 JSON 损坏时留档 corrupt-1 并返回带 notice 的空结�
   assert.equal(await fs.exists(`boards/${ID1}.corrupt-1.json`), true)
 })
 
+test('删画板一并清掉它的损坏留档；其它画板的留档与索引留档不动（第六轮审查）', async () => {
+  const { fs, boards } = harness()
+  const b1 = await boards.create({ title: '坏过两次的板' })
+  await boards.create({ title: '另一块板' })
+  await fs.writeText(`boards/${b1.id}.json`, 'not json')
+  await boards.read(b1.id) // 损坏 → 留档 corrupt-1（文件被挪走）
+  await fs.writeText(`boards/${b1.id}.json`, 'still not json')
+  await boards.read(b1.id) // 再坏 → corrupt-2
+  await fs.writeText(`boards/${ID2}.corrupt-1.json`, '{}')
+  await fs.writeText('boards/index.corrupt-1.json', '{}')
+  assert.equal(await fs.exists(`boards/${b1.id}.corrupt-2.json`), true)
+  await boards.remove(b1.id)
+  assert.equal(await fs.exists(`boards/${b1.id}.corrupt-1.json`), false, '删画板应清掉它的损坏留档')
+  assert.equal(await fs.exists(`boards/${b1.id}.corrupt-2.json`), false, '多份留档全清')
+  assert.equal(await fs.exists(`boards/${ID2}.corrupt-1.json`), true, '其它画板的留档不动')
+  assert.equal(await fs.exists('boards/index.corrupt-1.json'), true, '索引的留档不属于任何画板')
+  assert.equal((await boards.list()).length, 1)
+})
+
+test('删画板：缩略图删不掉就中止，本体与索引原样保留可重试（第六轮审查）', async () => {
+  const { fs, boards } = harness()
+  const b1 = await boards.create({ title: '缩略图被占用的板' })
+  await boards.setThumb(b1.id, 'data:image/jpeg;base64,' + Buffer.from('jpgbytes').toString('base64'))
+  const origRm = fs.rm.bind(fs)
+  fs.rm = async (p, opt) => (String(p).endsWith('.thumb.jpg') ? false : origRm(p, opt))
+  await assert.rejects(() => boards.remove(b1.id), /缩略图/)
+  assert.equal(await fs.exists(`boards/${b1.id}.json`), true, '本体未动')
+  assert.equal(await boards.hasThumb(b1.id), true, '缩略图仍在')
+  assert.equal((await boards.list()).length, 1, '索引未动')
+  fs.rm = origRm
+  assert.equal(await boards.remove(b1.id), true, '占用解除后重试成功')
+  assert.equal((await boards.list()).length, 0)
+  assert.equal(await fs.exists(`boards/${b1.id}.thumb.jpg`), false)
+})
+
 test('未来版本（version > 1）拒绝读取并原地保留（画板 / 索引 / 草稿）', async () => {
   const { fs, boards } = harness()
   await fs.mkdirp('boards')

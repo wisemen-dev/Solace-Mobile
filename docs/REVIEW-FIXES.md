@@ -123,3 +123,39 @@
 | **批次 B** | `R5-08 ~ R5-10`、`R5-31 ~ R5-45` + M3 P3 | 摘录段末 `hasEOL` 剥除空白恢复手柄；`ink` `settling`/双指前 `setPointerCapture` 防工具栏永隐、关预览释放 `staticCv`/`hlOff` 显存、`flushSave` `docId` 快照、窄屏工具栏断点；`link` `lostpointercapture`/翻页清 `linkDragging`/`commitAppend`/`saveEditor`/`openViewer`/`openEditor`/空白页保选集/右手柄 `b-1`；章节提醒守卫抑制在途旧页、回跳派发 `solace-dial-close`、胶囊互斥让位、表冠多指/吞配对 `click`、`dial-sound` 试听防叠音与 `closed` 重建 | `mobile-regressions` / `link-text` / `ink-zoom` / `dial-sound` |
 | **批次 C** | `R5-01 ~ R5-07`、`R5-19 ~ R5-30`、`R5-51` + M1/M2/M5 P3 | 坏 JSON/非字符串索引分片主动删坏片自愈；`appStateChange` 等 `ready`、`loadRoot` 校验后写 `data`；`committedDocsById` 隔离回滚窗；`importVia` 出队复制；返回键按预览内层级收起 `#tocPanel`/`#notesPanel`；`olib-watch` 失败不烧节流窗；Android SAF 异常/空指针/`getColumnIndex`/环保护/`pickerInFlight`/`handleOnDestroy`/`Bridge.execute`/严格路径包含/Android 15 `adjustMarginsForEdgeToEdge: auto`；`sync-www` `dialSound` 幂等补丁与原子写共享层、`push-library --wipe` `&&` 短路、`build-apk` 条件 `GRADLE_USER_HOME` | `library-core` / `olib-watch` / `fs-adapter` / `push-library` + Gradle Java 编译 |
 | **批次 D** | `R5-52`、`R5-53` + P3 | 补齐表冠惯性/刹停/自动收起/多指、缩放橡皮与收折圆钮淡隐、空白页保选集、`DIAL_SOUNDS` 五处跨层哨兵与 `mobile.css` 哨兵；修复 `color-palette.test.js` 死函数；同步更新 `PORTING.md` / `UI-THEME-SYSTEM-DESIGN.md` / `PAGE-DIAL-DESIGN.md` / `INK-V2-DESIGN.md` / `EXCERPT-LINK-DESIGN.md` / `README.md` / `CHANGELOG.md` | 全量 `npm test` + 真机 `PA2353` 构建推送实测 |
+
+## 第六轮（全量代码审查，2026-12-18 审查 / 2026-12-20 修复）
+
+对 v0.14.1 全树做两轴审查（规范轴：PORTING 不变量与各设计书；标准轴：实现缺陷）。子代理给的候选逐条回主会话读源码复核，去重后 **1 P1 / 4 P2 / 11 P3 + 规范轴 10 条**。按 P1 → P2 → P3 分批修复，每条补锁定用例并做修复前对照。
+
+| 级别 | 发现 | 修复 | 验证 |
+|---|---|---|---|
+| P1 | `ink.js` 关预览不清 `lastLayout`：重开另一本书、首帧布局到达前进标注，沿用上一本书的布局，笔画写进上一本书的 `annotations/<id>.json` | `layoutLive` 会话守卫：布局事件置真、关预览置假；进入标注只在布局属于本会话时套用，`onDown` 同样拦截。不置空 `lastLayout`——冲刷收尾靠它的对象身份判断「冲刷期间已重开」 | mobile-regressions：重开另一本书后首帧进标注不归位旧书、不起笔，新书布局到达后正常（对照 RED） |
+| P2 | `ink.js` 掌先落屏再落笔：笔的按下被当第二指吞掉，手掌不离屏一直写不了 | 笔落下即 `dropTouches`：作废此前登记的触控指针及其未提交笔画 | mobile-regressions：掌先笔后，笔落下即接管、掌不离屏连续书写（对照 RED） |
+| P2 | `scratch-pad.js` 关预览时写盘在途：第二路 `flushSave` 见 `dirty=false` 即销毁书写面，写失败后的退避重试因书写面为空直接返回——草稿丢失 | `writing` 计数 + `maybeReleaseSurface`：有写在途/脏/打开中/保存中一律不释放，重试成功后才释放 | mobile-regressions：写在途关闭 → 写失败 → 退避重试仍落盘 → 成功后释放（对照 RED） |
+| P2 | `scratch-pad.js` 首次读盘在途时关预览：读盘回调无条件置 `loaded`，下次打开不读盘，新笔覆盖旧草稿 | `surfaceSeq` 代数：读盘结果与发起时的书写面代数不符即作废并重读 | mobile-regressions：读盘在途关闭后再开，重新读盘并回灌旧草稿（对照 RED） |
+| P2 | `link.js` 长按拖选可把已链接的句子再归入另一条记录（查重只看本会话与目标记录），违反设计书「归属独占」 | `overlapsForeignExcerpt`：入选前与本书其它记录在该页的摘录区间求交，有交即拒绝并保留待确认选区（提示收窄，或先去原记录移除那条摘录）；追加目标自身不算冲突。口径取设计书 §2 决策 6 与 §6.2（已链接句子不可选，想改归属先去原记录移除）：拒绝 + 提示，不自动释放、不合并 | mobile-regressions：重叠拒绝且保留选区、相邻区间放行、追加目标自身放行（对照 RED） |
+| P3 | 摘录两段写的后半（md）失败留下「侧车新、md 与缓存旧」的半截；孤儿剪除只按 .md 是否存在整条剪，救不了单条摘录 | `restoreEntry` 回滚：併入回滚到追加前的条目；编辑器回滚到保存时的缓存条目（缓存不可用则退回打开编辑器时的快照），本次新建的记录回滚为删条目；回滚自身失败保持现状，由下次成功保存重建一致 | mobile-regressions：併入/编辑器/新建流 md 失败后的侧车写序、重试幂等、缓存不可用按快照回滚、回滚自身失败不抛（对照 RED） |
+| P3 | 新建摘录记录 `createNote` 后保存失败、随后放弃：笔记列表留一条空骨架笔记 | `createdHere` 标记：始终没保存成功就关闭即 `trashNote` 清掉骨架并通知列表；保存成功过则不清 | mobile-regressions：失败后关闭清掉、成功后关闭不清（对照 RED） |
+| P3 | 降级记录只改正文不写侧车，列表主行 `body0` 一直是旧首行 | 首行快照变了就写侧车；摘录与首行都没动仍不写（兑现「锚点保留不动」） | mobile-regressions：改首行写侧车、未改不写（对照 RED） |
+| P3 | `loadLinks` 吞掉全部读错误：「未来版本」是保护性拒绝、重试无用，用户只看到「请重试」 | 读失败原因 toast 送达界面（4s），翻页路径 5 秒节流，失败仍不缓存 | mobile-regressions：原因送达、节流、不缓存（对照 RED） |
+| P3 | 长按定时器不校验布局：托盘 ‹/›、缩放钮不经选词容器，清不掉定时器，400ms 后的旧坐标拿去新页建拖选 | 按下时记下布局对象，到点不符即作废 | mobile-regressions：按下后翻页不建拖选、旧待确认选区不被误清（对照 RED） |
+| P3 | `ink.js` 缺 blur/visibilitychange 手势兜底（画板书写面引擎已有） | 模块级监听，失焦/转后台复位活动指针与未提交笔画 | mobile-regressions：blur 复位（对照 RED） |
+| P3 | 删画板不清 `.corrupt-N.json` 留档；缩略图删除失败被丢弃，留下无人认领也无从重试的孤儿缩略图 | 留档随画板一并清（只清本画板的）；缩略图改在最前删，删不掉即中止，本体与索引原样保留可重试 | boards-core：留档全清且不误删其它画板/索引的留档；缩略图占用时中止、解除后重试成功（对照 RED） |
+| P3 | 草稿写失败重试成功后书写面不释放（显存） | 并入 `maybeReleaseSurface`：重试成功即释放 | 同「写在途关闭」用例的末段断言 |
+| P3 | 清单未声明 `VIBRATE`：`navigator.vibrate` 需宿主应用声明，否则调用被忽略 | `AndroidManifest.xml` 声明（普通权限，无运行时弹窗） | 合并后的清单含该权限；触感效果待真机确认 |
+| P3 | `push-library --wipe` 无确认；合并模式整份覆盖平板 `library.json` 无提示 | 交互终端先确认（说明不可恢复的后果），非交互必须显式 `--yes`，确认放在停止应用之前；合并模式打印覆盖提示 | push-library：非交互缺 `--yes` 在任何 adb 调用前中止、合并模式提示（对照 RED） |
+| 规范 | `link.js applyLayout` 用取整的 `offsetLeft/Top`，违反 PORTING「页面位置取精确值」 | 改取「容器内距 + 画布外边距」的计算值，读不到才退回取整值 | mobile-regressions：半像素定位与回退（对照 RED） |
+| 规范 | `ink.js` 两个未使用的 import | 删除 | 全量测试 |
+| 规范 | 文档滞后：README 命令面板两处与 Olib 步骤、`immersive.js` 头注释（顶底栏已是覆盖浮层）、`ink-live.mjs`（成稿 streamline/thinning 自 v0.14.0 另有取值）、`SKETCH-BOARD-DESIGN.md`（缩放已落地、双指滑翻页停用、草稿把手阅读态可用）、PORTING「约 35 个 Promise 方法」与「md 失败由孤儿剪除自愈」 | 逐处订正为现状；两份设计书补记本轮明确的口径（回滚与骨架清理、掌先笔后） | 人工比对源码 |
+
+**未修（有意保留）**：
+- 超大页捏合下限 0.2 与 `__previewZoomTo` 钳 0.25 不一致：根因在上游 `www/js/preview.js` 的 `clampZoom`，按 PORTING 纪律不在本仓库打补丁，应回桌面仓库修。
+- `ink.js` 收尾逻辑两份、`sketch-surface.js` 的 `allowSwipePage` 死分支（F1 开启缩放后无人使用）：属重构，不在修复范围。
+
+## 第六轮已完成验证
+
+- `npm test`：365/365 通过（348 → 365，新增 17 项）。新增的 17 项逐条做过修复前对照：把对应实现文件临时换回提交版本后全部失败，换回后全部通过。
+- `npm run apk`：桥接重新打包、`www/` 副本同步、Capacitor 同步与 debug 构建成功；合并后的清单含 `VIBRATE`；包内 436 个网页资源与 `www/` 逐字节一致；`apksigner verify` 通过（v1 + v2）。
+- 构建中 `build-bridge` 换入 `www/js/mobile` 时遇到过一次 `EPERM` 重命名被拒（脚本自带回滚，目录完好），重试即过；未查出占用方。
+- 未做真机验证。须真机复验：掌先笔后接管、失焦复位、关预览后重开另一本书进标注、摘录重叠拒绝提示、触感反馈是否生效。
