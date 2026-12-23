@@ -161,6 +161,38 @@ window.addEventListener('keydown', (e) => {
   }
 }
 
+// ⑤ 主题切换入口改到左上角软件名（.brand）：复用 #btnTheme 原有循环/落库/提示逻辑，零桌面补丁
+{
+  const brand = $('.brand')
+  const themeBtn = $('#btnTheme')
+  if (brand && themeBtn) {
+    brand.setAttribute?.('role', 'button')
+    brand.setAttribute?.('tabindex', '0')
+    brand.setAttribute?.('aria-label', '切换主题')
+    brand.title = '点击切换主题'
+    let spinTimer = 0
+    const triggerTheme = () => {
+      themeBtn.click()
+      brand.classList.remove('theme-spin')
+      clearTimeout(spinTimer)
+      // 触发一次柔和旋转反馈
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => brand.classList.add('theme-spin'))
+      } else {
+        brand.classList.add('theme-spin')
+      }
+      spinTimer = setTimeout(() => { spinTimer = 0; brand.classList.remove('theme-spin') }, 360)
+    }
+    brand.addEventListener('click', triggerTheme)
+    brand.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        triggerTheme()
+      }
+    })
+  }
+}
+
 /* ================= 预览手势：滑动翻页 + 边缘点按翻页 ================= */
 
 // 用 Pointer Events 而非 Touch Events：previewBody 是 overflow:auto 的
@@ -277,6 +309,21 @@ function previewAvailBox () {
     padT = num(cs.paddingTop, padL)
     padB = num(cs.paddingBottom, padT)
   } catch { /* 测试桩 */ }
+  // #previewBody 上下内距启用了平滑过渡：刚切进/出沉浸时 getComputedStyle 返回的是过渡初值而非终值，
+  // 按目标沉浸态校正上下内距，保证竖屏退出沉浸瞬间按顶底栏间最终可视高度精确适应
+  const isImmersive = document.body.classList.contains('preview-immersive')
+  const isPortrait = (window.innerWidth || 0) <= (window.innerHeight || 0)
+  if (isImmersive) {
+    const targetPad = isPortrait ? 0 : 4
+    padT = Math.min(padT, targetPad)
+    padB = Math.min(padB, targetPad)
+  } else {
+    const headH = document.querySelector?.('.preview-head')?.offsetHeight || 54
+    const footHidden = document.body.classList.contains('ink-active') || document.body.classList.contains('link-selecting')
+    const footH = footHidden ? 0 : (document.querySelector?.('.preview-foot')?.offsetHeight || 58)
+    padT = Math.max(padT, headH + 8)
+    if (!footHidden) padB = Math.max(padB, footH + 8)
+  }
   return {
     w: Math.max(120, w - padL - padR),
     h: Math.max(120, h - padT - padB)

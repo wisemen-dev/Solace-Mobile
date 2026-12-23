@@ -12,22 +12,24 @@ import {
 const TOOL_STATE_KEY = 'solace.board.tools'
 const HL_COLORS = ['#fff00a', '#ff6b6b', '#51cf66', '#4dabf7', '#b197fc']
 const TOOL_CFG = {
-  pen: { widths: [1.5, 2.5, 4.0] },
+  pen: { widths: [1.8, 2.8, 4.2] },
   hl: { colors: HL_COLORS, widths: [8, 12, 18] },
   eraser: { colors: [], sizes: [4, 8, 14, 22] }
 }
+const LEGACY_PEN_WIDTH_MAP = { 1.5: 1.8, 2.5: 2.8, 4: 4.2 }
 
 const toolMemo = {
   tool: 'pen',
-  pen: { color: '#212529', width: 2.5 },
+  pen: { color: '#212529', width: 2.8 },
   hl: { color: '#fff00a', width: 12 },
   eraser: { r: 14 }
 }
 try {
   const raw = JSON.parse(localStorage.getItem(TOOL_STATE_KEY) || '{}')
   if (TOOL_CFG[raw.tool]) toolMemo.tool = raw.tool
-  if (raw.pen && typeof raw.pen.color === 'string' && TOOL_CFG.pen.widths.includes(raw.pen.width)) {
-    toolMemo.pen = { color: raw.pen.color, width: raw.pen.width }
+  if (raw.pen && typeof raw.pen.color === 'string') {
+    const w = LEGACY_PEN_WIDTH_MAP[raw.pen.width] ?? raw.pen.width
+    if (TOOL_CFG.pen.widths.includes(w)) toolMemo.pen = { color: raw.pen.color, width: w }
   }
   if (raw.hl && HL_COLORS.includes(raw.hl.color) && TOOL_CFG.hl.widths.includes(raw.hl.width)) {
     toolMemo.hl = { color: raw.hl.color, width: raw.hl.width }

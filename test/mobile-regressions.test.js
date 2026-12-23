@@ -1604,7 +1604,7 @@ test('放大 300% 落笔：钢笔按缩放折算存入更细的页面宽度，�
   api.draw()
   const list = api.strokes()
   assert.equal(list.length, 2)
-  assert.equal(list[0].width, 0.833) // 默认 2.5 / 3
+  assert.equal(list[0].width, 0.933) // 默认 2.8 / 3
   assert.equal(list[1].width, 12)    // 荧光笔保持纸面单位
 })
 
@@ -2268,6 +2268,18 @@ test('R5-52：link.js 空白页保留多页摘录选集（R5-38）与 lostpointe
       selections.push({ page: 1, text: '第一页摘录', hint: { item: 0, char: 0 }, color: 0 })
     },
     state: () => ({ selecting: !!window.linkSelecting, count: selections.length, dragging: !!window.linkDragging }),
+    triggerChildCaptureTransfer: () => {
+      const childSpan = { nodeType: 1 }
+      const origContains = layer.contains
+      layer.contains = (el) => el === childSpan
+      try {
+        dragSel = { ptr: 9, page: '1', docId: 'd1', a: 0, b: 1 }
+        window.linkDragging = true
+        bodyEl?.dispatchEvent({ type: 'lostpointercapture', pointerId: 9, target: childSpan })
+      } finally {
+        layer.contains = origContains
+      }
+    },
     triggerLostCapture: () => {
       dragSel = { ptr: 9, page: 2, docId: 'd1', active: true, anchor: 0, cur: 1 }
       window.linkDragging = true
@@ -2290,6 +2302,10 @@ test('R5-52：link.js 空白页保留多页摘录选集（R5-38）与 lostpointe
   await h.api.openSelection()
   h.api.seed()
   assert.equal(h.api.state().selecting, true)
+
+  // SPAN -> layer 隐式指针捕获交接期间的 lostpointercapture 不得误杀 dragSel
+  h.api.triggerChildCaptureTransfer()
+  assert.equal(h.api.state().dragging, true, '子项 SPAN 移交指针捕获给 layer 时不得中断 dragSel')
 
   // 翻到第 2 页纯图片/空白页：已有选集必须保留，不得退出选词丢弃第一页摘录（R5-38）
   h.element('pageJump').value = '2'
@@ -3499,11 +3515,11 @@ test('mobile.js：退出画笔与旋屏自动适应 + 封面长按拦截原生�
     askConfirm: async () => true
   })
 
-  // 1. 竖屏退出画笔：此前为手动 250%（.on），自动切回满宽适应并清零 scrollLeft
+  // 1. 竖屏退出画笔（非沉浸态含顶底栏安全区 62+66）：自动整页适应顶底栏间可视区并清零 scrollLeft
   zoomFitBtn.classList.add('on')
   win.dispatchEvent({ type: 'solace-ink-layout', detail: { docId: ID, page: 1, baseW: 595, baseH: 842, cssW: 1480, cssH: 2100 } })
   assert.equal(win.__mobileAutoFit('ink-exit'), true)
-  assert.equal(zoomFitClicks, 1)
+  assert.equal(zoomedScales.length, 1, '竖屏非沉浸退出画笔应按顶底栏间可视高度适应')
   assert.equal(previewBody.scrollLeft, 0)
 
   // 2. 旋屏至横屏（1200x760）：按宽铺满（恢复原约 180% 宽幅阅读），不再缩成按高适应（73%）
@@ -3515,8 +3531,8 @@ test('mobile.js：退出画笔与旋屏自动适应 + 封面长按拦截原生�
   const orientTimer = [...timers.values()].find(t => t.ms >= 140 && t.ms <= 200)
   assert.ok(orientTimer, '旋屏应触发延迟重适应')
   orientTimer.fn()
-  assert.equal(zoomedScales.length, 0, '横屏不应调用 __previewZoomTo 缩成按高整页适应')
-  assert.equal(zoomFitClicks, 2, '横屏应通过 #btnZoomFit 切回按宽铺满（width 模式）')
+  assert.equal(zoomedScales.length, 1, '横屏不应调用 __previewZoomTo 缩成按高整页适应')
+  assert.equal(zoomFitClicks, 1, '横屏应通过 #btnZoomFit 切回按宽铺满（width 模式）')
   assert.equal(zoomFitBtn.classList.contains('on'), false, '横屏按宽铺满后应回到自动适应态')
 
   // 3. 封面卡长按：原生 dragstart/contextmenu 被屏蔽，450ms 自动进批量并勾选当前书，松手合成 click 被吞
@@ -4734,4 +4750,79 @@ test('sketch-surface.js：掌先落屏、笔后落时，笔落下即清场接管
   host.dispatchEvent(ev('pointerup', 2, 'pen', 280, 230))
   assert.equal(surface.getPage().length, 1, '掌先落屏、笔后落时应由笔接管并成功落下一笔（掌的未提交笔迹被作废）')
   surface.destroy()
+})
+
+test('六项打磨回归：主题改点软件名、书架去粘滞 hover、沉浸/标注光环动效与摘录 250ms 触发反馈', () => {
+  const cssSrc = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
+  const mobSrc = readFileSync(new URL('../mobile-web/js/mobile/mobile.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replace(/^import ['"][^'"]+['"]\r?\n/gm, '')
+  const linkSrc = readFileSync(new URL('../mobile-web/js/mobile/link.js', import.meta.url), 'utf8')
+
+  // ⑤ 菜单内 #btnTheme 隐藏，点击左上角 .brand 转发触发 #btnTheme.click()
+  assert.match(cssSrc, /#btnTheme\s*\{\s*display:\s*none\s*!important;\s*\}/, 'CSS 须隐藏 ⋯ 菜单里的 #btnTheme')
+  const byId = new Map()
+  const makeEl = (id = '') => {
+    const ls = new Map()
+    const el = {
+      id, hidden: false, disabled: false, value: '', textContent: '', title: '',
+      scrollWidth: 800, clientWidth: 800, scrollLeft: 0, scrollTop: 0,
+      dataset: {}, classList: stubClassList(), style: stubStyle(),
+      setAttribute () {},
+      addEventListener (t, fn) { const a = ls.get(t) || []; a.push(fn); ls.set(t, a) },
+      dispatchEvent (ev) { ev.target ||= el; for (const fn of ls.get(ev.type) || []) fn(ev) },
+      click () { el.dispatchEvent({ type: 'click', preventDefault () {}, stopPropagation () {} }) },
+      querySelector () { return null }, querySelectorAll () { return [] },
+      appendChild (c) { return c }, closest () { return null },
+      getBoundingClientRect () { return { left: 0, top: 0, width: 800, height: 600 } }
+    }
+    if (id) byId.set(id, el)
+    return el
+  }
+  const brand = makeEl('brandEl')
+  const themeBtn = makeEl('btnTheme')
+  let themeClicks = 0
+  themeBtn.addEventListener('click', () => { themeClicks++ })
+  for (const id of ['previewOverlay', 'previewBody', 'btnZoomFit', 'btnZoomIn', 'btnZoomOut', 'btnNextPage', 'btnPrevPage', 'btnDrawer', 'drawerBackdrop', 'docGrid']) makeEl(id)
+  const sidebar = makeEl('sidebar')
+  const win = makeEl('window')
+  win.innerWidth = 1120; win.innerHeight = 708
+  win.matchMedia = () => ({ matches: false, addEventListener () {} })
+  win.toast = () => {}
+  runInNewContext(mobSrc, {
+    window: win,
+    document: {
+      body: makeEl('body'), hidden: false,
+      getElementById: id => byId.get(id) || null,
+      querySelector: s => (s === '.brand' ? brand : s === '.sidebar' ? sidebar : (s.startsWith('#') ? byId.get(s.slice(1)) || null : null)),
+      querySelectorAll () { return [] },
+      createElement () { const n = makeEl(); Object.defineProperty(n, 'innerHTML', { set () {}, get () { return '' } }); n.querySelector = s => makeEl(s); return n },
+      addEventListener () {}
+    },
+    console, navigator: {}, getComputedStyle: () => ({ paddingLeft: '0px' }),
+    setTimeout: () => 1, clearTimeout () {}, setInterval: () => 1, clearInterval () {},
+    requestAnimationFrame: fn => fn(),
+    CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+    askConfirm: async () => true
+  })
+  brand.click()
+  assert.equal(themeClicks, 1, '点击左上角软件名 .brand 应触发 #btnTheme.click() 切换主题')
+
+  // ⑥ 书架卡片禁用粘滞 :hover 抬升，改由 :active 按压反馈
+  assert.match(cssSrc, /#docGrid\s+\.pile-card:hover\s+\.pile-stack\s*\{\s*transform:\s*none;\s*\}/, '书架书堆须屏蔽粘滞 :hover 抬升')
+  assert.match(cssSrc, /\.doc-card:not\(\.pile-card\):hover\s*\{\s*box-shadow:\s*var\(--shadow-sm\);\s*\}/, '封面卡须清除粘滞 :hover 阴影加深')
+
+  // ④ 沉浸顶底栏柔和过渡（±40% + 280/240ms）与三段式标注光环（0% opacity:0 渐入）
+  assert.match(cssSrc, /body\.preview-immersive\s+\.preview-head\s*\{[^}]*translateY\(-40%\)/, '沉浸顶栏应收敛为 -40% 柔和滑出')
+  assert.match(cssSrc, /@keyframes\s+ink-breathe\s*\{\s*0%\s*\{[^}]*opacity:\s*0;/, '标注光环应从 opacity 0 柔和渐入而非 0% 硬框闪现')
+  assert.match(cssSrc, /@keyframes\s+ink-bar-in\b/, '标注工具栏应有柔和上浮淡入动画')
+
+  // ② 摘录长按缩短至 250ms，含预备光环、字数浮标、边缘自动滚动，且绝不回落触发 onLayerTap 整句点选
+  assert.match(linkSrc, /const LONG_PRESS_MS = 250/, '摘录长按触发时长应缩短为 250ms')
+  assert.match(linkSrc, /if \(e\.__consumedByLink\) return/, 'onLayerTap 必须跳过已被长按/拖选消费的事件')
+  assert.match(linkSrc, /Math\.min\(220,\s*LONG_PRESS_MS - 20\)/, '选词态点按判定上限必须严格小于 LONG_PRESS_MS')
+  assert.match(linkSrc, /lnk-press-ring/, '摘录长按应包含预备光环反馈')
+  assert.match(linkSrc, /lnk-drag-hud/, '摘录拖选应包含字数浮标反馈')
+  assert.match(linkSrc, /maybeEdgeScroll/, '摘录拖选应包含边缘自动滚动')
+  assert.match(cssSrc, /@keyframes\s+lnk-ring-pop\b/, '长按激活态光环应使用独立外扩脉冲动画，不被 forwards 锁死')
 })

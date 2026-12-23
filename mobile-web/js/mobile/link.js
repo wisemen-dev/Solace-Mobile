@@ -162,10 +162,11 @@ function syncLayerToCanvas () {
     layer.style.transform = Math.abs(k - 1) > 0.001 ? `scale(${k.toFixed(5)})` : ''
   }
 }
-function followStep () {
+function followStep (ts) {
   followRaf = 0
   syncLayerToCanvas()
-  if (Date.now() < followUntil) followRaf = requestAnimationFrame(followStep)
+  // 测试桩的同步 rAF 不传数字时间戳，单次同步后即停防递归爆栈
+  if (typeof ts === 'number' && Date.now() < followUntil) followRaf = requestAnimationFrame(followStep)
 }
 window.addEventListener('solace-preview-follow', () => {
   syncLayerToCanvas()
@@ -442,14 +443,24 @@ function renderMarkers (d) {
     // 自由拖选（§6.6）：进行中与待确认共用；offset 是页面文本偏移，无需重锚定
     // （dragSel 也要对账页码：buildLayer 异步窗口内旧页拖选可能尚未被清）
     const drag = dragPending && String(dragPending.page) === String(d.page)
-      ? { a: dragPending.a, b: dragPending.b, color: dragPending.color }
+      ? { a: dragPending.a, b: dragPending.b, color: dragPending.color, live: false }
       : (dragSel && String(dragSel.page) === String(d.page)
-        ? { a: dragSel.a, b: dragSel.b, color: pickColor }
+        ? { a: dragSel.a, b: dragSel.b, color: pickColor, live: true }
         : null)
     if (drag) {
+      let lo = Math.min(drag.a, drag.b)
+      let hi = Math.max(drag.a, drag.b)
+      // 长按刚激活（a === b）时先在落点高亮 1 字作视觉锚点，避免无振动马达的平板上长按后毫无可见变化
+      if (drag.live && lo === hi && entry.pageText.length > 0) {
+        let p = Math.min(lo, entry.pageText.length - 1)
+        if (/\s/.test(entry.pageText[p]) && p > 0 && !/\s/.test(entry.pageText[p - 1])) p--
+        else if (/\s/.test(entry.pageText[p]) && p + 1 < entry.pageText.length) p++
+        lo = p
+        hi = Math.min(entry.pageText.length, p + 1)
+      }
       const seg = { map: new Map(), cls: 'lnk-band-drag', color: validColor(drag.color) }
       dragGroups.push(seg)
-      rangesToItems(entry, Math.min(drag.a, drag.b), Math.max(drag.a, drag.b), null, null, seg.map)
+      rangesToItems(entry, lo, hi, null, null, seg.map)
     }
   }
   // 上一轮画过标记的项也要重切：byItem 只含本轮有条目的项，不补则旧标记
@@ -645,6 +656,8 @@ async function openSelection (opts = {}) {
   trayUpdate()
   tray.hidden = false
   document.body.classList.add('link-selecting')
+  // 底栏收起会触发 #previewBody padding-bottom 平滑过渡，启动跟随确保文本层与画布对齐
+  window.dispatchEvent(new CustomEvent('solace-preview-follow'))
   if (lastLayout) await buildLayer(lastLayout)
 }
 
@@ -654,6 +667,7 @@ function closeSelection (clear, rebuild = true) {
   clearDragState() // 拖选/确认小条随模式退出一并清理（§6.6）
   window.linkSelecting = false
   document.body.classList.remove('link-selecting')
+  if (rebuild && lastLayout) window.dispatchEvent(new CustomEvent('solace-preview-follow'))
   if (tray) tray.hidden = true
   buildSeq++
   if (rebuild && lastLayout) buildLayer(lastLayout).catch(() => {})
@@ -822,13 +836,14 @@ function rowAnchorForOffset (off) {
 
 function onLayerTap (e) {
   if (!lastLayout) return
-  // 点按判定（§6.2，同 mobile.js 风格）：<300ms 且位移 <12px 才算点按。
-  // 横向滑动翻页在选词模式是保留手势（跨页累积靠它），其释放也会路过本层
-  // ——不设门槛会把翻页当成选句，甚至误开标记编辑器
+  // 点按判定（§6.2，同 mobile.js 风格）：已由长按/拖选/手柄/滚动消费的事件
+  // 绝不可回落为整句点选；选词态点按上限严小于 LONG_PRESS_MS，彻底消除重叠窗口
   const d = layerDown
   layerDown = null
+  if (e.__consumedByLink) return
   if (!d || e.pointerId !== d.id) return
-  if (Date.now() - d.t >= 300 || Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 12) return
+  const maxTapMs = window.linkSelecting ? Math.min(220, LONG_PRESS_MS - 20) : 300
+  if (Date.now() - d.t >= maxTapMs || Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 12) return
   const mk = e.target && e.target.closest && e.target.closest('.lnk')
   if (mk && mk.dataset.file !== '__sel__') {
     // §6.7：点标记先看后编——查看器（只读）里再进编辑/追加
@@ -1108,9 +1123,136 @@ function settleHandleAdjust () {
   renderMarkers(lastLayout) // 重画带 + 重放手柄
 }
 
+let preRingTimer = null
+let armedRingTimer = null
+let pressRingEl = null
+let dragHudEl = null
+let edgeScrollRaf = 0
+let dragLastPtr = null
+let lastRowTickAt = 0
+const LONG_PRESS_MS = 250
+const PRE_RING_DELAY_MS = 90
+const PRESS_SLOP_PX = 14
+const EDGE_SCROLL_ZONE_PX = 48
+
+function ensurePressRing () {
+  const ov = document.getElementById('previewOverlay')
+  if (pressRingEl || !ov) return pressRingEl
+  pressRingEl = document.createElement('div')
+  pressRingEl.className = 'lnk-press-ring'
+  pressRingEl.hidden = true
+  ov.appendChild(pressRingEl)
+  return pressRingEl
+}
+
+function showPressRing (x, y, armed = false) {
+  const el = ensurePressRing()
+  if (!el) return
+  clearTimeout(armedRingTimer)
+  armedRingTimer = null
+  el.style.left = x + 'px'
+  el.style.top = y + 'px'
+  el.classList.toggle('armed', armed)
+  el.hidden = false
+}
+
+function hidePressRing () {
+  clearTimeout(preRingTimer)
+  preRingTimer = null
+  clearTimeout(armedRingTimer)
+  armedRingTimer = null
+  if (!pressRingEl) return
+  pressRingEl.classList.remove('armed')
+  pressRingEl.hidden = true
+}
+
+function ensureDragHud () {
+  const ov = document.getElementById('previewOverlay')
+  if (dragHudEl || !ov) return dragHudEl
+  dragHudEl = document.createElement('div')
+  dragHudEl.className = 'lnk-drag-hud'
+  dragHudEl.hidden = true
+  ov.appendChild(dragHudEl)
+  return dragHudEl
+}
+
+function showDragHudText (x, y, label) {
+  const el = ensureDragHud()
+  if (!el) return
+  if (!label) { el.hidden = true; return }
+  el.textContent = label
+  const vw = window.innerWidth || 800
+  const clampedX = Math.max(64, Math.min(vw - 64, x))
+  const clampedY = Math.max(54, y - 54)
+  el.style.left = clampedX + 'px'
+  el.style.top = clampedY + 'px'
+  el.hidden = false
+}
+
+function updateDragHud (x, y, count) {
+  if (!(count >= 1)) { showDragHudText(x, y, '拖动选字'); return }
+  showDragHudText(x, y, `已选 ${count} 字`)
+}
+
+function hideDragHud () {
+  if (dragHudEl) dragHudEl.hidden = true
+}
+
+function stopEdgeScroll () {
+  if (edgeScrollRaf) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(edgeScrollRaf)
+    edgeScrollRaf = 0
+  }
+  dragLastPtr = null
+}
+
+function maybeEdgeScroll (clientX, clientY) {
+  if (!bodyEl || typeof requestAnimationFrame !== 'function') return
+  const r = bodyEl.getBoundingClientRect?.()
+  if (!r || !(r.height > 0)) return
+  const topDist = clientY - r.top
+  const botDist = r.bottom - clientY
+  let speed = 0
+  if (topDist < EDGE_SCROLL_ZONE_PX && bodyEl.scrollTop > 0) {
+    speed = -Math.max(3, Math.round(((EDGE_SCROLL_ZONE_PX - Math.max(0, topDist)) / EDGE_SCROLL_ZONE_PX) * 12))
+  } else if (botDist < EDGE_SCROLL_ZONE_PX && bodyEl.scrollTop < bodyEl.scrollHeight - bodyEl.clientHeight) {
+    speed = Math.max(3, Math.round(((EDGE_SCROLL_ZONE_PX - Math.max(0, botDist)) / EDGE_SCROLL_ZONE_PX) * 12))
+  }
+  if (!speed) { stopEdgeScroll(); return }
+  dragLastPtr = { x: clientX, y: clientY, speed }
+  if (edgeScrollRaf) return
+  const step = (ts) => {
+    edgeScrollRaf = 0
+    // 测试桩的同步 rAF 不传数字时间戳，直接退出防死循环
+    if (typeof ts !== 'number' || !dragLastPtr || (!dragSel && !handleDrag) || !lastLayout) {
+      dragLastPtr = null
+      return
+    }
+    const before = bodyEl.scrollTop
+    bodyEl.scrollTop += dragLastPtr.speed
+    if (bodyEl.scrollTop === before) { dragLastPtr = null; return }
+    const cur = dragLastPtr
+    if (dragSel) {
+      const off = endpointOffsetForDrag(cur.x, cur.y, dragSel.b)
+      if (off != null && off !== dragSel.b) {
+        dragSel.b = off
+        const anchor = rowAnchorForOffset(off)
+        if (anchor) { dragRowY = anchor.y; dragRowH = anchor.h }
+        renderMarkers(lastLayout)
+        updateDragHud(cur.x, cur.y, Math.abs(dragSel.b - dragSel.a))
+      }
+    }
+    edgeScrollRaf = requestAnimationFrame(step)
+  }
+  edgeScrollRaf = requestAnimationFrame(step)
+}
+
 function clearDragState () {
   clearTimeout(pressTimer)
   pressTimer = null
+  hidePressRing()
+  hideDragHud()
+  stopEdgeScroll()
   press = null
   dragSel = null
   dragRowY = null
@@ -1156,6 +1298,9 @@ bodyEl?.addEventListener('pointerdown', (e) => {
   // （同墨迹层惯例）；手柄只拖到一半时选区保持当前态，抬手后可再抓
   if (selPtrs.size >= 2) {
     clearTimeout(pressTimer); pressTimer = null; press = null
+    hidePressRing()
+    hideDragHud()
+    stopEdgeScroll()
     if (dragSel) { dragSel = null; window.linkDragging = false; if (lastLayout) renderMarkers(lastLayout) }
     if (handleDrag) settleHandleAdjust() // D3：打断也要重算 text/hint，防落盘错位
     flick = null; flickScrolled = false
@@ -1196,24 +1341,36 @@ bodyEl?.addEventListener('pointerdown', (e) => {
   // 旧布局，不得拿去新页上建拖选（第六轮审查 P3）
   const layoutAtPress = lastLayout
   press = { id: pid, x, y }
+  // 100ms 起展示预备光环，250ms 点亮激活并加强振动反馈（比原 400ms 更灵敏且可见）
+  clearTimeout(preRingTimer)
+  preRingTimer = setTimeout(() => {
+    preRingTimer = null
+    if (press && press.id === pid && lastLayout && lastLayout === layoutAtPress) {
+      showPressRing(x, y, false)
+    }
+  }, PRE_RING_DELAY_MS)
   pressTimer = setTimeout(() => {
     pressTimer = null
     press = null
-    if (!lastLayout || lastLayout !== layoutAtPress) return
+    if (!lastLayout || lastLayout !== layoutAtPress) { hidePressRing(); return }
     const entry = textCache.get(`${lastLayout.docId}:${lastLayout.page}`)
-    if (!entry) return
+    if (!entry) { hidePressRing(); return }
     const off = caretOffsetForDrag(x, y)
-    if (off == null) return
+    if (off == null) { hidePressRing(); return }
     cancelDragPending() // 长按开新段：此刻才替换待确认选区
+    layerDown = null // 长按已接管：抬手绝不触发 onLayerTap 整句点选
     dragSel = { ptr: pid, a: off, b: off, page: String(lastLayout.page), docId: lastLayout.docId }
     const anchor = rowAnchorForOffset(off)
     dragRowY = anchor ? anchor.y : null
     dragRowH = anchor ? anchor.h : 0
     window.linkDragging = true
-    try { navigator.vibrate?.(8) } catch { /* 无振动模块忽略 */ }
+    showPressRing(x, y, true)
+    armedRingTimer = setTimeout(() => { armedRingTimer = null; if (!press) hidePressRing() }, 280)
+    showDragHudText(x, y, '拖动选字')
+    try { navigator.vibrate?.(14) } catch { /* 无振动模块忽略 */ }
     try { layer.setPointerCapture?.(pid) } catch { /* 合成事件无真实指针 */ }
     renderMarkers(lastLayout)
-  }, 400)
+  }, LONG_PRESS_MS)
 }, true)
 bodyEl?.addEventListener('pointermove', (e) => {
   const p = selPtrs.get(e.pointerId)
@@ -1278,9 +1435,27 @@ bodyEl?.addEventListener('pointermove', (e) => {
     }
     const off = endpointOffsetForDrag(e.clientX, cy, dragSel.b)
     if (off != null && off !== dragSel.b) {
+      const prevRowY = dragRowY
       dragSel.b = off
       const anchor = rowAnchorForOffset(off)
-      if (anchor) { dragRowY = anchor.y; dragRowH = anchor.h }
+      if (anchor) {
+        dragRowY = anchor.y
+        dragRowH = anchor.h
+        // 跨行微振动反馈（50ms 节流防连续抖动）
+        if (prevRowY != null && Math.abs(anchor.y - prevRowY) > 4) {
+          const now = Date.now()
+          if (now - lastRowTickAt >= 50) {
+            lastRowTickAt = now
+            try { navigator.vibrate?.(6) } catch { /* 忽略 */ }
+          }
+        }
+      }
+      // 手指旁实时浮显「已选 N 字」
+      const entry = textCache.get(`${lastLayout.docId}:${lastLayout.page}`)
+      const lo = Math.min(dragSel.a, dragSel.b)
+      const hi = Math.max(dragSel.a, dragSel.b)
+      const charCount = entry ? entry.pageText.slice(lo, hi).replace(/\s+/g, '').length : (hi - lo)
+      updateDragHud(e.clientX, e.clientY, charCount)
       // rAF 节流：renderMarkers 重切 span 足够轻，但不随 move 事件频率跑
       if (!dragRaf) {
         dragRaf = requestAnimationFrame(() => {
@@ -1288,13 +1463,22 @@ bodyEl?.addEventListener('pointermove', (e) => {
           if (dragSel && lastLayout) renderMarkers(lastLayout)
         })
       }
+    } else if (dragHudEl && !dragHudEl.hidden) {
+      // 尚未跨字时浮标仍跟手微移，保持明确处于拖选态
+      const entry = textCache.get(`${lastLayout.docId}:${lastLayout.page}`)
+      const lo = Math.min(dragSel.a, dragSel.b)
+      const hi = Math.max(dragSel.a, dragSel.b)
+      const charCount = entry ? entry.pageText.slice(lo, hi).replace(/\s+/g, '').length : (hi - lo)
+      updateDragHud(e.clientX, e.clientY, charCount)
     }
+    maybeEdgeScroll(e.clientX, e.clientY)
     return
   }
   // 长按窗口内位移超限 = 快滑开始，取消定时器转入跟手滚动
-  if (press && e.pointerId === press.id && Math.hypot(e.clientX - press.x, e.clientY - press.y) >= 12) {
+  if (press && e.pointerId === press.id && Math.hypot(e.clientX - press.x, e.clientY - press.y) >= PRESS_SLOP_PX) {
     clearTimeout(pressTimer)
     pressTimer = null
+    hidePressRing()
     flick = { id: e.pointerId, x: e.clientX, y: e.clientY }
     flickScrolled = false
     press = null
@@ -1312,6 +1496,9 @@ bodyEl?.addEventListener('pointermove', (e) => {
 bodyEl?.addEventListener('pointerup', (e) => {
   clearTimeout(pressTimer)
   pressTimer = null
+  hidePressRing()
+  hideDragHud()
+  stopEdgeScroll()
   press = null
   selPtrs.delete(e.pointerId)
   if (selScroll) {
@@ -1371,6 +1558,9 @@ bodyEl?.addEventListener('pointerup', (e) => {
 const onSelCancel = (e) => {
   clearTimeout(pressTimer)
   pressTimer = null
+  hidePressRing()
+  hideDragHud()
+  stopEdgeScroll()
   press = null
   selPtrs.delete(e.pointerId)
   if (selPtrs.size < 2) selScroll = null
@@ -1385,7 +1575,20 @@ const onSelCancel = (e) => {
   }
 }
 bodyEl?.addEventListener('pointercancel', onSelCancel, true)
-bodyEl?.addEventListener('lostpointercapture', onSelCancel, true)
+// 触屏落指时 Chromium 默认把隐式指针捕获挂在落点子元素（如文本项 SPAN）上；
+// 长按 250ms 期间手指但凡有 1px 微抖就会坐实 SPAN 的隐式捕获，随后定时器调
+// layer.setPointerCapture(pid) 把捕获移交给 layer，首次滑动前浏览器会先在旧目标
+// SPAN 上派发 lostpointercapture。此类「子项 → layer」的内部捕获交接并非丢失捕获，
+// 绝不可走 onSelCancel 清掉 dragSel（真机一滑动发光条就消失的直接根因）
+const onLostCapture = (e) => {
+  if (layer?.hasPointerCapture?.(e.pointerId)) return
+  if (e.target && layer && e.target !== layer && layer.contains?.(e.target) &&
+      ((dragSel && e.pointerId === dragSel.ptr) || (handleDrag && e.pointerId === handleDrag.ptr))) {
+    return
+  }
+  onSelCancel(e)
+}
+bodyEl?.addEventListener('lostpointercapture', onLostCapture, true)
 // 系统长按菜单（复制/分享）：选词与拖选期间全部抑制
 bodyEl?.addEventListener('contextmenu', (e) => {
   if (window.linkSelecting || window.linkDragging) e.preventDefault()

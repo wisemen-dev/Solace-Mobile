@@ -7,15 +7,32 @@ import {
   normalizeBg, paperPalette, adaptPenColorForPaper
 } from './sketch-bg.mjs'
 import {
-  DEFAULT_RATIO, OPEN_DRAG_THRESHOLD_PX,
-  shouldOpenFromPull, shouldOpenFromTwoFingerSwipe, snapScratchRatio, scratchSheetSize,
+  SNAP_RATIOS, DEFAULT_RATIO, MIN_OPEN_RATIO, OPEN_DRAG_THRESHOLD_PX,
+  clampScratchRatio, magneticSnapRatio, shouldOpenFromPull, shouldOpenFromTwoFingerSwipe, snapScratchRatio, scratchSheetSize,
   defaultScratchPaper, formatScratchTitle
 } from './scratch-core.mjs'
 
 const BG_KEY = 'solace.scratch.bg'
 const TOOL_KEY = 'solace.scratch.tools'
-const PEN_WIDTHS = [1.5, 2.5, 4.0]
+const RATIO_KEY_PREFIX = 'solace.scratch.ratio.'
+const PEN_WIDTHS = [1.8, 2.8, 4.2]
 const ERASER_SIZES = [4, 8, 14, 22]
+
+function ratioKey () {
+  return RATIO_KEY_PREFIX + ((window.innerWidth || 0) <= (window.innerHeight || 0) ? 'portrait' : 'landscape')
+}
+
+function readSavedRatio () {
+  try {
+    const raw = Number(localStorage.getItem(ratioKey()))
+    if (Number.isFinite(raw) && raw >= MIN_OPEN_RATIO) return clampScratchRatio(raw)
+  } catch { /* 忽略 */ }
+  return DEFAULT_RATIO
+}
+
+function saveRatio (r) {
+  try { localStorage.setItem(ratioKey(), String(clampScratchRatio(r))) } catch { /* 忽略 */ }
+}
 
 const overlay = document.getElementById('previewOverlay')
 const icon = paths => `<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`
@@ -38,14 +55,16 @@ function saveBg (bg) {
 
 const toolMemo = {
   tool: 'pen',
-  pen: { color: '#212529', width: 2.5 },
+  pen: { color: '#212529', width: 2.8 },
   eraser: { r: 14 }
 }
+const LEGACY_PEN_WIDTH_MAP = { 1.5: 1.8, 2.5: 2.8, 4: 4.2 }
 try {
   const raw = JSON.parse(localStorage.getItem(TOOL_KEY) || '{}')
   if (raw.tool === 'pen' || raw.tool === 'eraser') toolMemo.tool = raw.tool
-  if (raw.pen && typeof raw.pen.color === 'string' && PEN_WIDTHS.includes(raw.pen.width)) {
-    toolMemo.pen = { color: raw.pen.color, width: raw.pen.width }
+  if (raw.pen && typeof raw.pen.color === 'string') {
+    const w = LEGACY_PEN_WIDTH_MAP[raw.pen.width] ?? raw.pen.width
+    if (PEN_WIDTHS.includes(w)) toolMemo.pen = { color: raw.pen.color, width: w }
   }
   if (raw.eraser && ERASER_SIZES.includes(raw.eraser.r)) toolMemo.eraser = { r: raw.eraser.r }
 } catch { /* 忽略 */ }
@@ -66,7 +85,8 @@ function initScratch () {
   let surface = null
 
   let open = false
-  let curRatio = DEFAULT_RATIO
+  let curRatio = readSavedRatio()
+  let lastOrient = (window.innerWidth || 0) <= (window.innerHeight || 0)
   let curBg = readSavedBg()
   let curSize = scratchSheetSize(window.innerWidth, window.innerHeight)
 
@@ -433,7 +453,7 @@ function initScratch () {
     surface?.resize()
   }
 
-  function openScratch (ratio = DEFAULT_RATIO) {
+  function openScratch (ratio = readSavedRatio()) {
     ensureDom()
     releasePending = false
     window.__toolsClose?.()
@@ -441,7 +461,9 @@ function initScratch () {
     panel.classList.remove('scratch-dragging')
     panel.hidden = false
     open = true
-    curRatio = ratio
+    curRatio = clampScratchRatio(ratio)
+    saveRatio(curRatio)
+    lastOrient = (window.innerWidth || 0) <= (window.innerHeight || 0)
     document.body.classList.add('scratch-open')
     syncTabVisibility()
 
@@ -657,14 +679,17 @@ function initScratch () {
       const dy = e.clientY - d.y
       const dist = Math.hypot(e.clientX - d.x, dy)
       if (!d.dragging) {
-        if (!canceled && Date.now() - d.t < 320 && dist < 12) openScratch(DEFAULT_RATIO)
+        if (!canceled && Date.now() - d.t < 320 && dist < 12) openScratch()
         syncTabVisibility()
         return
       }
       const ratio = (e.clientY || 0) / Math.max(1, window.innerHeight || 800)
-      if (!canceled && shouldOpenFromPull(dy, ratio)) {
-        const snapped = snapScratchRatio(ratio, d.velY || 0)
-        openScratch(snapped > 0 ? snapped : 0.4)
+      if (!canceled && shouldOpenFromPull(dy, ratio, d.velY || 0)) {
+        const target = ratio < MIN_OPEN_RATIO ? MIN_OPEN_RATIO : magneticSnapRatio(ratio)
+        if (SNAP_RATIOS.includes(target) && Math.abs(ratio - target) <= 0.03) {
+          try { navigator.vibrate?.(6) } catch { /* 忽略 */ }
+        }
+        openScratch(target)
       } else {
         panel.hidden = true
         syncTabVisibility()
@@ -711,7 +736,11 @@ function initScratch () {
       const snapped = snapScratchRatio(ratio, g.velY)
       if (snapped === 0) closeScratch()
       else {
+        if (SNAP_RATIOS.includes(snapped) && Math.abs(ratio - snapped) <= 0.03) {
+          try { navigator.vibrate?.(6) } catch { /* 忽略 */ }
+        }
         curRatio = snapped
+        saveRatio(curRatio)
         applyHeightRatio(curRatio)
       }
     }
@@ -761,7 +790,7 @@ function initScratch () {
       if (!twoFinger.triggered && shouldOpenFromTwoFingerSwipe(dy, dx, dist - twoFinger.d0)) {
         twoFinger.triggered = true
         if (e.cancelable) e.preventDefault()
-        openScratch(DEFAULT_RATIO)
+        openScratch()
       }
     }, { passive: false })
     const clearTwoFinger = () => { twoFinger = null }
@@ -812,6 +841,11 @@ function initScratch () {
   window.addEventListener('solace-ink-flush', onFlush)
   const syncViewportLayout = () => {
     if (!open) return
+    const orient = (window.innerWidth || 0) <= (window.innerHeight || 0)
+    if (orient !== lastOrient) {
+      lastOrient = orient
+      curRatio = readSavedRatio()
+    }
     resyncEmptySheet()
     applyHeightRatio(curRatio)
   }

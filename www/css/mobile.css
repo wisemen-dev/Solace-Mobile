@@ -384,6 +384,28 @@ body,
 #btnNoteReveal { display: none; }
 /* 平板端移除命令面板入口（Olib 启动已迁入 设置 → 资料库 → 下载工具「打开」钮） */
 #btnPalette { display: none !important; }
+/* 平板端将「主题切换」移至左上角软件名（.brand），隐藏 ⋯ 菜单里的 #btnTheme（保留 DOM 复用 app.js 监听） */
+#btnTheme { display: none !important; }
+.brand {
+  cursor: pointer;
+  min-height: 44px;
+  border-radius: 10px;
+  padding: 6px 8px;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+  transition: background var(--dur-fast) var(--ease-out-expo), transform var(--dur-fast) var(--ease-out-expo);
+}
+.brand:active {
+  background: var(--card-hover);
+  transform: scale(0.97);
+}
+.brand-mark {
+  transition: transform 320ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.brand.theme-spin .brand-mark {
+  transform: rotate(172deg);
+}
 /* 设置面板：笔记编辑器是桌面概念（平板内置编辑器），导航与分区隐藏；
    「资料库」分区保留——监视文件夹（Olib 自动入库）与下载工具是平板功能，
    只藏桌面专属的「资料库位置」行（fillPanel 的读取逻辑不动） */
@@ -593,10 +615,12 @@ body,
 .lnk-band-lnk.lnk-flash { animation: lnk-flash 0.45s ease-in-out 2; }
 @keyframes lnk-flash { 50% { background: rgba(var(--lnk-c, var(--lnk-amber)), 0.75); } }
 
-/* 选词模式：放开文本层指针并取手势主权（§6.6 修订）。touch-action:none 是
-   关键：浏览器 pan-y 会在拖选带纵向分量时启动滚动并发 pointercancel 杀死
-   拖选（真机实测）；交出 pan 后，快滑滚动/双指滚动由 link.js 自实现 */
-body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; touch-action: none; }
+/* 选词模式：放开文本层指针并连同滚动容器一并取手势主权（§6.6 修订）。
+   touch-action:none 是关键：浏览器 pan-y 会在拖选带纵向分量或落在页边空白时
+   启动原生滚动并发 pointercancel 杀死拖选（真机实测）；交出 pan 后，
+   快滑滚动/双指滚动统一由 link.js 自实现 */
+body.link-selecting #previewBody { user-select: none; -webkit-user-select: none; touch-action: none; }
+body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; -webkit-user-select: none; touch-action: none; }
 
 /* 选词托盘：创作模式收起底栏后下移贴底，彻底消除「底栏 + 托盘」双层叠放。
    内置极简翻页步进（‹ 页码 ›）承接跨页摘录。注意 [hidden] 压回 display:none */
@@ -638,8 +662,57 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; t
    位置/尺寸由 renderBands 按视觉坐标内联给出 */
 .lnk-bands { position: absolute; inset: 0; pointer-events: none; }
 .lnk-band { position: absolute; border-radius: 3px; }
-.lnk-band-drag { background: rgba(var(--lnk-c, var(--lnk-drag)), 0.26); outline: 1px dashed rgba(var(--lnk-c, var(--lnk-drag)), 0.75); }
+.lnk-band-drag {
+  background: rgba(var(--lnk-c, var(--lnk-drag)), 0.38);
+  border-bottom: 2px solid rgba(var(--lnk-c, var(--lnk-drag)), 0.9);
+}
 .lnk-band-sel { background: rgba(var(--lnk-c, var(--lnk-picked)), 0.25); outline: 1px dashed rgba(var(--lnk-c, var(--lnk-picked)), 0.7); }
+
+/* 长按划词预备光环（直径 64px 越出指腹可见；激活态改用独立外扩脉冲动画，
+   避免被 forwards 填充态锁死 transform）与拖选字数浮标 */
+.lnk-press-ring {
+  position: fixed;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  border: 2.5px solid var(--accent);
+  background: var(--accent-soft);
+  pointer-events: none;
+  z-index: 12;
+  transform: translate(-50%, -50%) scale(0.6);
+  opacity: 0.78;
+  animation: lnk-ring-grow 160ms cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+}
+.lnk-press-ring.armed {
+  box-shadow: 0 0 18px var(--accent-soft);
+  animation: lnk-ring-pop 260ms cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+}
+.lnk-press-ring[hidden] { display: none; }
+@keyframes lnk-ring-grow {
+  from { transform: translate(-50%, -50%) scale(0.5); opacity: 0.35; }
+  to { transform: translate(-50%, -50%) scale(1); opacity: 0.85; }
+}
+@keyframes lnk-ring-pop {
+  0% { transform: translate(-50%, -50%) scale(0.95); opacity: 0.95; }
+  100% { transform: translate(-50%, -50%) scale(1.45); opacity: 0; }
+}
+.lnk-drag-hud {
+  position: fixed;
+  transform: translate(-50%, -100%);
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 12;
+  background: var(--float-surface);
+  color: var(--float-text);
+  border: 1px solid var(--accent);
+  box-shadow: var(--shadow-sm);
+}
+.lnk-drag-hud[hidden] { display: none; }
 
 /* 拖选两端手柄（2026-11-13 bug3；D2 修订 2026-11-21）：原生选区式端点
    调整——拖左/右手柄改选区起/终点（可收可放，拖过头自动翻转）。容器随
@@ -865,6 +938,11 @@ body.preview-immersive .chapter-prompt {
   -webkit-backdrop-filter: blur(14px) saturate(1.15);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
   transition: opacity 150ms var(--ease-out-expo);
+  animation: ink-bar-in 220ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+@keyframes ink-bar-in {
+  from { opacity: 0; transform: translate(-50%, 10px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
 }
 .ink-toolbar[hidden] { display: none; }
 /* R5-37：窄屏/分屏下（<500px）紧凑化 10 钮标注栏，不裁出视口也不使用 overflow 切掉 .ink-pop */
@@ -1095,6 +1173,20 @@ body.ink-pinch-unified .ink-text-layer {
 }
 #docGrid .doc-card:not(.pile-card):active {
   transform: scale(0.98);
+}
+/* 书架视角：平板触屏/手写笔下 :hover 易粘滞在首张或上次点过的分类书堆上致自动「悬浮」，
+   整体屏蔽 .pile-card:hover 的抬升与投影加深，改由 :active 提供按压反馈 */
+#docGrid .pile-card:hover .pile-stack {
+  transform: none;
+}
+#docGrid .pile-card:hover .pile-book.top {
+  box-shadow: 0 2px 7px rgba(0, 0, 0, 0.22), 0 5px 16px rgba(0, 0, 0, 0.15);
+}
+#docGrid .pile-card:active .pile-stack {
+  transform: scale(0.97);
+}
+#docGrid .pile-card:active .pile-book.top {
+  box-shadow: 0 4px 11px rgba(0, 0, 0, 0.3), 0 9px 24px rgba(0, 0, 0, 0.22);
 }
 
 /* ---------- 图书简介卡（doc-info.js，设计书 DOC-INFO-DESIGN） ----------
@@ -1354,22 +1446,48 @@ dialog.dlg-leave::backdrop { animation: dlg-backdrop-out 120ms var(--ease-in-exp
   #previewCanvas.page-in { animation: none; }
 }
 
-/* 标注模式页面层状态宣告（UI 优化 D2，2026-10-08）：切入标注时页面边缘
-   泛起一次 600ms accent 呼吸光——此前模式反馈只有顶栏远端的光环，页面
-   层无状态宣告，用户第一笔下去才知道在标注模式。body.ink-active 由
-   ink.js 维护，类挂上动画自动播一次、终态透明停留，退出即随类摘除；
-   overlay 是全屏 fixed 容器（不随页面滚动），伪元素盖得住全页、
-   pointer-events:none 不挡第一笔 */
+/* 标注模式页面层状态宣告（UI 优化 D2，v0.14.2 柔和三段式重塑）：
+   切入标注时以 160ms 柔光渐入 → 峰值轻呼吸 → 700ms 柔散退去，
+   替代旧版 0% 硬框闪现；描边降至 1.5px 并柔化内辉光，配工具栏 220ms 上浮淡入 */
+:root {
+  --ink-glow-rim: color-mix(in srgb, var(--accent) 68%, transparent);
+  --ink-glow-soft: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+@supports not (color: color-mix(in srgb, red 50%, transparent)) {
+  :root {
+    --ink-glow-rim: rgba(140, 165, 212, 0.68);
+    --ink-glow-soft: rgba(140, 165, 212, 0.24);
+  }
+  [data-theme='paper'] {
+    --ink-glow-rim: rgba(154, 46, 46, 0.62);
+    --ink-glow-soft: rgba(154, 46, 46, 0.20);
+  }
+  [data-theme='dusk'] {
+    --ink-glow-rim: rgba(224, 165, 78, 0.65);
+    --ink-glow-soft: rgba(224, 165, 78, 0.22);
+  }
+}
 body.ink-active #previewOverlay::after {
   content: '';
   position: absolute; inset: 0;
+  border-radius: inherit;
   pointer-events: none;
   z-index: 40;
-  animation: ink-breathe 600ms var(--ease-out-expo) forwards;
+  animation: ink-breathe 860ms cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
 }
 @keyframes ink-breathe {
-  0% { box-shadow: inset 0 0 0 3px var(--accent), inset 0 0 64px var(--accent-soft); opacity: 1; }
-  100% { box-shadow: inset 0 0 0 3px transparent, inset 0 0 64px transparent; opacity: 0; }
+  0% {
+    box-shadow: inset 0 0 0 1px var(--ink-glow-rim), inset 0 0 16px var(--ink-glow-soft);
+    opacity: 0;
+  }
+  20% {
+    box-shadow: inset 0 0 0 1.5px var(--ink-glow-rim), inset 0 0 42px var(--ink-glow-soft);
+    opacity: 0.9;
+  }
+  100% {
+    box-shadow: inset 0 0 0 1px transparent, inset 0 0 56px transparent;
+    opacity: 0;
+  }
 }
 
 /* 降级（§5.6）：减弱动效下菜单与展开项只做淡入淡出，去缩放与步进。
@@ -1528,7 +1646,7 @@ body.ink-active #previewOverlay::after {
   backdrop-filter: blur(14px) saturate(1.15);
   -webkit-backdrop-filter: blur(14px) saturate(1.15);
   overflow: visible;
-  transition: transform 220ms var(--ease-out-expo), opacity 180ms var(--ease-out-expo);
+  transition: transform 280ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 280ms cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 .preview-foot {
   position: absolute;
@@ -1538,29 +1656,35 @@ body.ink-active #previewOverlay::after {
   backdrop-filter: blur(14px) saturate(1.15);
   -webkit-backdrop-filter: blur(14px) saturate(1.15);
   overflow: hidden;
-  transition: transform 220ms var(--ease-out-expo), opacity 180ms var(--ease-out-expo);
+  transition: transform 280ms cubic-bezier(0.22, 0.61, 0.36, 1) 30ms, opacity 280ms cubic-bezier(0.22, 0.61, 0.36, 1) 30ms;
 }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .preview-head,
   .preview-foot { background: var(--panel); }
 }
 body.preview-immersive .preview-head {
-  transform: translateY(-100%);
+  transform: translateY(-40%);
   opacity: 0;
   pointer-events: none;
-  transition: transform 180ms var(--ease-in-expo), opacity 140ms var(--ease-in-expo);
+  transition: transform 240ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 240ms cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 body.preview-immersive .preview-foot,
 body.ink-active .preview-foot,
 body.link-selecting .preview-foot {
-  transform: translateY(100%);
+  transform: translateY(40%);
   opacity: 0;
   pointer-events: none;
-  transition: transform 180ms var(--ease-in-expo), opacity 140ms var(--ease-in-expo);
+  transition: transform 240ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 240ms cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 /* 沉浸阅读区极小内距（竖屏与窄屏零内距满幅铺满）；
-   非沉浸态为顶/底覆盖栏留出安全内距，确保退出沉浸后页面完整落在顶底栏之间不被遮挡 */
-#previewBody { padding: 4px 8px; }
+   非沉浸态为顶/底覆盖栏留出安全内距，与顶底栏同步平滑过渡避免正文瞬跳 */
+#previewBody {
+  padding: 4px 8px;
+  transition: padding-top 280ms cubic-bezier(0.22, 0.61, 0.36, 1), padding-bottom 280ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+body.preview-immersive #previewBody {
+  transition: padding-top 240ms cubic-bezier(0.22, 0.61, 0.36, 1), padding-bottom 240ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
 @media (orientation: portrait), (max-width: 899.98px) {
   #previewBody { padding: 0; }
   #previewBody > #previewCanvas {
@@ -2086,7 +2210,7 @@ body.preview-immersive .dial-return {
 
 /* 3. 全站表面投影、顶部 1px 微高光与状态色统一（彻底消除素笺黑影脏感） */
 .doc-card:not(.pile-card) { box-shadow: var(--shadow-sm); }
-.doc-card:not(.pile-card):hover { box-shadow: var(--shadow-md); }
+.doc-card:not(.pile-card):hover { box-shadow: var(--shadow-sm); }
 .pile-card,
 .pile-card:hover,
 .spine-mode .doc-card,
@@ -2756,8 +2880,15 @@ body.scratch-open #btnInkFab {
   .ink-fab:active,
   .board-card:active,
   #docGrid .doc-card:not(.pile-card):active,
+  #docGrid .pile-card:active .pile-stack,
+  .brand:active,
   .link-view-dialog .dialog-foot button:active { transform: none; }
+  .brand-mark { transition: none; }
   .board-card { animation: none; transition: none; }
+  .ink-toolbar,
+  .lnk-press-ring,
+  .lnk-press-ring.armed { animation: none; }
+  #previewBody { transition: none; }
   .board-toolbar,
   .board-fab,
   .scratch-tab,

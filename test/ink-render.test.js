@@ -78,7 +78,15 @@ test('createInkRenderer.paintStrokes：普通笔直绘与荧光笔离屏 multipl
 })
 
 test('方案 3A：保角微去抖、真压感曲线生效、短点零削尖与长笔自然出锋、二次贝塞尔轮廓与微浸润柔边', () => {
-  // 1. 保角微去抖：平缓锯齿被抚平，直角折笔（90°）与首尾端点严格保留
+  // 1. 保角微去抖：短小字笔画（< 8×笔宽）跳过平滑保小结构；长笔画平缓锯齿被抚平、直角折笔严格保留
+  const tinyStroke = [
+    { x: 0, y: 0, p: 0.5 },
+    { x: 4, y: 1.2, p: 0.5 },
+    { x: 8, y: -0.6, p: 0.5 },
+    { x: 12, y: 0, p: 0.5 }
+  ]
+  assert.deepEqual(denoiseStrokePoints(tinyStroke, 2.8), tinyStroke, '小字短笔画应跳过三点平滑保结构')
+
   const jittery = [
     { x: 0, y: 0, p: 0.5 },
     { x: 10, y: 0.8, p: 0.5 },
@@ -88,7 +96,7 @@ test('方案 3A：保角微去抖、真压感曲线生效、短点零削尖与�
   const denoised = denoiseStrokePoints(jittery, 2.5)
   assert.deepEqual(denoised[0], jittery[0])
   assert.deepEqual(denoised[3], jittery[3])
-  assert.ok(Math.abs(denoised[1].y) < Math.abs(jittery[1].y), '高频锯齿幅度应明显收敛')
+  assert.ok(Math.abs(denoised[1].y) < Math.abs(jittery[1].y), '长笔画高频锯齿幅度应明显收敛')
 
   const corner = [
     { x: 0, y: 0, p: 0.5 },
@@ -98,9 +106,9 @@ test('方案 3A：保角微去抖、真压感曲线生效、短点零削尖与�
   const cornerOut = denoiseStrokePoints(corner, 2.5)
   assert.ok(Math.hypot(cornerOut[1].x - 20, cornerOut[1].y - 0) < 0.8, '直角横折拐点应保持挺拔不被圆滑吞掉')
 
-  // 2. 自适应起收笔出锋：短点（汉字「点」/句点）零削尖保饱满，长笔画快挑增强收笔出锋
-  const shortDot = [{ x: 10, y: 10, p: 0.5 }, { x: 11, y: 10.5, p: 0.5 }, { x: 12, y: 11, p: 0.5 }]
-  assert.deepEqual(computeStrokeTaper(shortDot, 2.5), { startTaper: 0, endTaper: 0 })
+  // 2. 按尺度自适应起收笔出锋：小字短笔画（< 6×笔宽）零削尖保饱满，长笔画快挑增强收笔出锋
+  const shortStroke = [{ x: 10, y: 10, p: 0.5 }, { x: 15, y: 11, p: 0.5 }, { x: 20, y: 12, p: 0.5 }]
+  assert.deepEqual(computeStrokeTaper(shortStroke, 2.8), { startTaper: 0, endTaper: 0 }, '小字短笔画必须零削尖')
 
   const slowStroke = Array.from({ length: 12 }, (_, i) => ({ x: i * 4, y: 0, p: 0.5 }))
   const fastFlick = [...slowStroke.slice(0, 9), { x: 42, y: 0, p: 0.5 }, { x: 54, y: 0, p: 0.5 }, { x: 70, y: 0, p: 0.5 }]
@@ -109,7 +117,7 @@ test('方案 3A：保角微去抖、真压感曲线生效、短点零削尖与�
   assert.ok(tSlow.startTaper > 0 && tSlow.endTaper > 0)
   assert.ok(tFlick.endTaper > tSlow.endTaper, '快速挑笔收尾应获得更修长的出锋')
 
-  // 3. 真压感曲线映射 + [x, y, p] 真实透传给 perfect-freehand（轻按细、重按粗）
+  // 3. 真压感曲线映射（含轻压下限 + Atrament 低通）+ [x, y, p] 真实透传给 perfect-freehand（轻按细、重按粗）
   const lightPen = {
     tool: 'pen', color: '#212529', width: 4, pressure: 1,
     pts: Array.from({ length: 10 }, (_, i) => [i * 5, 10, 0.1]).flat()
@@ -119,7 +127,7 @@ test('方案 3A：保角微去抖、真压感曲线生效、短点零削尖与�
     pts: Array.from({ length: 10 }, (_, i) => [i * 5, 10, 0.95]).flat()
   }
   const eased = easePenPressure(decodePts(lightPen), true)
-  assert.ok(eased[1].p > 0.1 && eased[1].p < 0.5)
+  assert.ok(eased[1].p > 0.24 && eased[1].p < 0.5, '轻压应有下限托底避免细成发丝')
 
   const seenPts = []
   const spyRenderer = createInkRenderer((pts, opts) => {
@@ -131,7 +139,6 @@ test('方案 3A：保角微去抖、真压感曲线生效、短点零削尖与�
   assert.equal(Array.isArray(seenPts[0][0]), true, '须以 [x, y, pressure] 元组喂入 getStroke 激活真压感')
   // 计算多边形法向跨度（重按笔迹厚度显著大于轻按）
   const spanY = (poly) => {
-    // Path2D 环境下直接调用 getStroke 取原始顶点核验宽度
     const raw = Array.isArray(poly) ? poly : getStroke(seenPts.shift(), strokeOpts(lightPen))
     const ys = raw.map(p => p[1])
     return Math.max(...ys) - Math.min(...ys)
@@ -146,7 +153,7 @@ test('方案 3A：保角微去抖、真压感曲线生效、短点零削尖与�
     assert.ok(hH > hL * 1.35, '真压感重按笔迹须显著粗于轻按')
   }
 
-  // 4. 中点二次贝塞尔轮廓（traceSmoothPoly）+ 双层微浸润柔边（0.95 主墨核 + 0.22 恒定物理像素柔边）与双轴 (kx, ky)
+  // 4. 中点二次贝塞尔轮廓（traceSmoothPoly）+ 饱和墨核（alpha 1.0）+ 粗笔柔边/极细小字跳过柔边与双轴 (kx, ky)
   const quadOps = []
   traceSmoothPoly({
     moveTo: (...a) => quadOps.push(['M', ...a]),
@@ -170,9 +177,15 @@ test('方案 3A：保角微去抖、真压感曲线生效、短点零削尖与�
   assert.deepEqual(drawLog[0], ['setTransform', 2.5, 0, 0, 2.75, -0, -0], '应应用精确双轴 (kx, ky) 变换')
   const fillCall = drawLog.find(c => c[0] === 'fill')
   const strokeCall = drawLog.find(c => c[0] === 'stroke')
-  assert.ok(fillCall && Math.abs(fillCall[1] - 0.95) < 1e-6, '钢笔主墨核透明度应为 0.95')
-  assert.ok(strokeCall && Math.abs(strokeCall[1] - 0.22) < 1e-6, '钢笔外缘应叠加 0.22 透明度微浸润柔边')
+  assert.ok(fillCall && Math.abs(fillCall[1] - 1.0) < 1e-6, '钢笔主墨核透明度应为 1.0 以保证小字锐利对比度')
+  assert.ok(strokeCall && Math.abs(strokeCall[1] - 0.22) < 1e-6, '较粗笔画外缘应叠加 0.22 透明度微浸润柔边')
   assert.ok(Math.abs(strokeCall[2] - (0.82 / 2.5)) < 1e-6, '柔边线宽应按物理像素反算保持恒定细腻度')
+
+  // 极细小字（width * k <= 5 设备像素）跳过柔边外圈，避免发灰糊边
+  drawLog.length = 0
+  const finePen = { tool: 'pen', color: '#212529', width: 1.8, pressure: 0, pts: [10, 10, 20, 10, 30, 10] }
+  paintStrokes(richCtx, 2.5, { x: 0, y: 0, w: 300, h: 300 }, [finePen], true, () => null)
+  assert.equal(drawLog.some(c => c[0] === 'stroke'), false, '极细小字渲染宽 ≤ 5px 时应跳过外圈柔边保持锐利')
 })
 
 test('strokeOpts：钢笔不得自带 easing（半径比值上套 sin 会使成稿比实时预览粗约 41%）', () => {

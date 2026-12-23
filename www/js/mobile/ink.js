@@ -35,20 +35,22 @@ import { pinchFrame, clampFrame, settleScroll, computeRegion, needShift, gesture
 // 宽的「笔尖级」精确档；调研锚点 GoodNotes 6 Precision Eraser / Notability
 // 滑杆——用户普遍嫌最小档太大，见 ANNOTATION-DESIGN §13 增补））
 const TOOLS = {
-  pen: { colors: ['#212529', '#e03131', '#1971c2', '#2f9e44', '#868e96'], widths: [1.5, 2.5, 4.0] },
+  pen: { colors: ['#212529', '#e03131', '#1971c2', '#2f9e44', '#868e96'], widths: [1.8, 2.8, 4.2] },
   hl: { colors: ['#fff00a', '#ff6b6b', '#51cf66', '#4dabf7', '#b197fc'], widths: [8, 12, 18] },
   eraser: { colors: [], sizes: [4, 8, 14, 22] }
 }
+const LEGACY_PEN_WIDTH_MAP = { 1.5: 1.8, 2.5: 2.8, 4: 4.2 }
 const TOOL_STATE_KEY = 'solace.ink.tools'
 // 工具/颜色/粗细记忆：各工具一套，跨会话保留（localStorage，不进 library.json）
-const toolMemo = { tool: 'pen', pen: { color: '#e03131', width: 2.5 }, hl: { color: '#fff00a', width: 12 }, eraser: { r: 14 } }
+const toolMemo = { tool: 'pen', pen: { color: '#e03131', width: 2.8 }, hl: { color: '#fff00a', width: 12 }, eraser: { r: 14 } }
 {
   try {
     const raw = JSON.parse(localStorage.getItem(TOOL_STATE_KEY) || '{}')
     if (TOOLS[raw.tool]) toolMemo.tool = raw.tool
     for (const t of ['pen', 'hl']) {
       const m = raw[t]
-      if (m && TOOLS[t].colors.includes(m.color) && TOOLS[t].widths.includes(m.width)) toolMemo[t] = { color: m.color, width: m.width }
+      const w = m && t === 'pen' ? (LEGACY_PEN_WIDTH_MAP[m.width] ?? m.width) : m?.width
+      if (m && TOOLS[t].colors.includes(m.color) && TOOLS[t].widths.includes(w)) toolMemo[t] = { color: m.color, width: w }
     }
     const em = raw.eraser
     if (em && TOOLS.eraser.sizes.includes(em.r)) toolMemo.eraser = { r: em.r }

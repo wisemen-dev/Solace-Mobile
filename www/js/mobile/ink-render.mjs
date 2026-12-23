@@ -31,11 +31,41 @@ export function encodeStroke ({ tool, color, width, pts }) {
   return { tool, color, width, pressure: uniform ? 0 : 1, pts: flat }
 }
 
-// 保角微去抖：首尾端点绝对保留，大折角（> ~69°，如横折、竖钩）自动减弱平滑保住笔锋，
-// 平缓弧线滤除手部/触控高频锯齿微颤，且单点偏移不超过 0.42×笔宽
-export function denoiseStrokePoints (pts, width = 2.5) {
+// 真实纸笔与小字清晰度调优参数（参考 Saber 默认钢笔零削尖、Atrament 压感低通与下限）：
+// 集中收敛于常量表，便于真机试写后微调
+export const PEN_TUNING = Object.freeze({
+  shortStrokeFactor: 6.0,    // 总长 < 6×笔宽（小字笔画/点/短横）零削尖
+  denoiseSkipFactor: 8.0,    // 总长 < 8×笔宽跳过三点平滑，保住小字折角与圈结构
+  taperStartMaxRatio: 0.06,  // 长笔画起笔收尖占总长上限（6%）
+  taperEndMaxRatio: 0.12,    // 长笔画收笔收尖占总长上限（12%）
+  pressureFloor: 0.24,       // 轻压下限（结合 thinning 0.38 保证最轻落笔仍 ≥ ~0.82× 标称笔宽）
+  pressureSmoothing: 0.30,   // 压感一阶低通系数（Atrament pressureSmoothing = 0.3）
+  thinning: 0.38,            // 适度压感变化，兼顾笔锋与小字可读性
+  smoothingShort: 0.34,      // 短笔画低平滑保字形结构
+  smoothingLong: 0.56,       // 长笔画自然顺滑
+  streamlinePenShort: 0.12,  // 短笔画紧贴笔尖减少圆角吞噬
+  streamlinePenLong: 0.22,
+  streamlineSimShort: 0.16,
+  streamlineSimLong: 0.26,
+  featherMinDevicePx: 5.0    // 渲染设备像素宽 > 5px（2.5x 屏上 > 2 CSS px）才叠加外缘柔边，细字保持锐利黑度
+})
+
+function strokeArcLength (pts) {
+  if (!Array.isArray(pts) || pts.length < 2) return 0
+  let total = 0
+  for (let i = 1; i < pts.length; i++) {
+    total += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+  }
+  return total
+}
+
+// 保角微去抖：短笔画（< 8×笔宽，常见小字笔画）直接跳过平滑保住小折角与闭合圈；
+// 较长笔画首尾端点绝对保留，大折角零平滑，平缓弧线滤除高频锯齿微颤
+export function denoiseStrokePoints (pts, width = 2.8) {
   if (!Array.isArray(pts) || pts.length <= 2) return pts
-  const maxShift = Math.max(0.15, (Number(width) || 2.5) * 0.42)
+  const wRef = Math.max(0.2, Number(width) || 2.8)
+  if (strokeArcLength(pts) < wRef * PEN_TUNING.denoiseSkipFactor) return pts
+  const maxShift = Math.max(0.15, wRef * 0.42)
   const out = new Array(pts.length)
   out[0] = pts[0]
   out[pts.length - 1] = pts[pts.length - 1]
@@ -74,28 +104,31 @@ export function denoiseStrokePoints (pts, width = 2.5) {
   return out
 }
 
-// 真压感非线性曲线 + 三点时域柔化：轻落笔纤细不断墨，重按饱满无突兀竹节纹
+// 真压感映射 + Atrament 式一阶低通滤波（pressureSmoothing = 0.3）：
+// 设压感下限防止小字轻落笔细成发丝，低通滤除硬件压感抖动避免忽粗忽细
 export function easePenPressure (pts, hasTruePressure) {
   if (!hasTruePressure || !Array.isArray(pts) || !pts.length) return pts
-  const mapped = pts.map((pt) => {
+  const floor = PEN_TUNING.pressureFloor
+  const span = 1 - floor
+  const smooth = PEN_TUNING.pressureSmoothing
+  const out = new Array(pts.length)
+  let prev = null
+  for (let i = 0; i < pts.length; i++) {
+    const pt = pts[i]
     const raw = Math.min(1, Math.max(0.02, Number.isFinite(pt.p) ? pt.p : 0.5))
-    return 0.12 + 0.88 * Math.pow(raw, 0.78)
-  })
-  if (pts.length <= 2) {
-    return pts.map((pt, i) => ({ x: pt.x, y: pt.y, p: mapped[i] }))
+    const mapped = floor + span * Math.pow(raw, 0.85)
+    const p = prev === null ? mapped : (mapped - (mapped - prev) * smooth)
+    prev = p
+    out[i] = { x: pt.x, y: pt.y, p }
   }
-  return pts.map((pt, i) => {
-    const p = (i === 0 || i === pts.length - 1)
-      ? mapped[i]
-      : (0.22 * mapped[i - 1] + 0.56 * mapped[i] + 0.22 * mapped[i + 1])
-    return { x: pt.x, y: pt.y, p }
-  })
+  return out
 }
 
-// 依据笔画弧长与收尾速度自适应计算起收笔出锋：
-// 短点（L < 1.85×笔宽，如汉字「点」与标点）零削尖保圆润饱满；长笔画与快挑自然收锋
-export function computeStrokeTaper (pts, width = 2.5) {
-  const w = Math.max(0.2, Number(width) || 2.5)
+// 按笔画尺度自适应计算起收笔出锋（参考 Saber 钢笔策略）：
+// 小字/短笔画（总长 < 6×笔宽）完全不收尖，避免点、短横、小撇被削成细针；
+// 较长笔画保留克制的出锋（起笔 ≤6%、收笔 ≤12% 总长）
+export function computeStrokeTaper (pts, width = 2.8) {
+  const w = Math.max(0.2, Number(width) || 2.8)
   if (!Array.isArray(pts) || pts.length <= 2) return { startTaper: 0, endTaper: 0 }
   let total = 0
   const segs = []
@@ -104,16 +137,16 @@ export function computeStrokeTaper (pts, width = 2.5) {
     total += d
     segs.push(d)
   }
-  if (total < w * 1.85) return { startTaper: 0, endTaper: 0 }
+  if (total < w * PEN_TUNING.shortStrokeFactor) return { startTaper: 0, endTaper: 0 }
   const avg = total / segs.length
   const tailN = Math.min(3, segs.length)
   let tailSum = 0
   for (let i = segs.length - tailN; i < segs.length; i++) tailSum += segs[i]
   const tailAvg = tailSum / tailN
-  const flickBoost = avg > 1e-4 ? Math.min(1.8, Math.max(0.85, tailAvg / avg)) : 1
+  const flickBoost = avg > 1e-4 ? Math.min(1.5, Math.max(0.85, tailAvg / avg)) : 1
   return {
-    startTaper: Math.min(w * 1.35, total * 0.12),
-    endTaper: Math.min(w * 3.1 * flickBoost, total * 0.30)
+    startTaper: Math.min(w * 0.9, total * PEN_TUNING.taperStartMaxRatio),
+    endTaper: Math.min(w * 2.0 * flickBoost, total * PEN_TUNING.taperEndMaxRatio)
   }
 }
 
@@ -129,12 +162,20 @@ export function strokeOpts (s, pts = null) {
       last: true
     }
   }
-  const { startTaper, endTaper } = pts ? computeStrokeTaper(pts, s.width) : { startTaper: 0, endTaper: 0 }
+  const w = Math.max(0.2, Number(s.width) || 2.8)
+  const len = pts ? strokeArcLength(pts) : w * 12
+  // 笔画尺度因子 0（小字短笔）→ 1（常规长笔）：短笔画降低 smoothing/streamline 保小字细节
+  const scaleT = Math.max(0, Math.min(1, (len / w - 4) / 10))
+  const smoothing = PEN_TUNING.smoothingShort + (PEN_TUNING.smoothingLong - PEN_TUNING.smoothingShort) * scaleT
+  const slShort = s.pressure ? PEN_TUNING.streamlinePenShort : PEN_TUNING.streamlineSimShort
+  const slLong = s.pressure ? PEN_TUNING.streamlinePenLong : PEN_TUNING.streamlineSimLong
+  const streamline = slShort + (slLong - slShort) * scaleT
+  const { startTaper, endTaper } = pts ? computeStrokeTaper(pts, w) : { startTaper: 0, endTaper: 0 }
   return {
     size: s.width,
-    thinning: 0.46,
-    smoothing: 0.66,
-    streamline: s.pressure ? 0.24 : 0.28,
+    thinning: PEN_TUNING.thinning,
+    smoothing,
+    streamline,
     simulatePressure: !s.pressure,
     // 不传 easing：perfect-freehand 的 easing 作用于「半径/笔宽」比值（常态 0.5），
     // 套 sin 曲线会让成稿直径膨胀约 41%，与实时预览（ink-live 线性）不一致；
@@ -243,25 +284,27 @@ export function createInkRenderer (getStroke) {
       else ctx.fill(outline)
       return
     }
-    // 真实纸笔双层墨韵：饱满主墨核（0.95）+ 恒定约 0.8 物理像素微浸润柔边（0.22），
-    // 在任意缩放倍率下保持细腻柔和的纸面笔触边缘，零 shadowBlur GPU 负担
+    // 饱满主墨核（alpha 1.0 保小字对比度）+ 仅在粗笔画（渲染宽 > 5 设备像素）时叠加微浸润柔边，
+    // 极细小字跳过柔边外圈防止发灰糊边，零 shadowBlur GPU 负担
     const prevAlpha = Number.isFinite(ctx.globalAlpha) ? ctx.globalAlpha : 1
     ctx.fillStyle = s.color
-    ctx.globalAlpha = prevAlpha * 0.95
+    ctx.globalAlpha = prevAlpha
     if (Array.isArray(outline)) fillPoly(ctx, outline)
     else ctx.fill(outline)
 
     if (typeof ctx.stroke === 'function') {
       const k = Number.isFinite(pixelScale) && pixelScale > 0 ? pixelScale : 1
-      const featherW = Math.min(s.width * 0.32, 0.82 / Math.max(0.25, k))
-      if (featherW > 1e-4) {
-        ctx.strokeStyle = s.color
-        ctx.lineWidth = featherW
-        ctx.lineJoin = 'round'
-        ctx.lineCap = 'round'
-        ctx.globalAlpha = prevAlpha * 0.22
-        if (Array.isArray(outline)) strokePoly(ctx, outline)
-        else ctx.stroke(outline)
+      if (s.width * k > PEN_TUNING.featherMinDevicePx) {
+        const featherW = Math.min(s.width * 0.28, 0.82 / Math.max(0.25, k))
+        if (featherW > 1e-4) {
+          ctx.strokeStyle = s.color
+          ctx.lineWidth = featherW
+          ctx.lineJoin = 'round'
+          ctx.lineCap = 'round'
+          ctx.globalAlpha = prevAlpha * 0.22
+          if (Array.isArray(outline)) strokePoly(ctx, outline)
+          else ctx.stroke(outline)
+        }
       }
     }
     ctx.globalAlpha = prevAlpha

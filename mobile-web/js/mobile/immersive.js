@@ -40,6 +40,22 @@ function previewOpen () {
   return !!(overlay && !overlay.hidden)
 }
 
+let followRaf = 0
+let followUntil = 0
+function startFollowGlide () {
+  if (typeof requestAnimationFrame !== 'function' || typeof performance === 'undefined') return
+  followUntil = performance.now() + 310
+  if (followRaf) return
+  const tick = (ts) => {
+    followRaf = 0
+    // 测试桩的同步 rAF 不传数字时间戳，直接退出免多派发事件
+    if (typeof ts !== 'number' || !previewOpen()) return
+    window.dispatchEvent(new CustomEvent('solace-preview-follow'))
+    if (ts < followUntil) followRaf = requestAnimationFrame(tick)
+  }
+  followRaf = requestAnimationFrame(tick)
+}
+
 function setImmersive (on) {
   if (on === immersive) return
   immersive = on
@@ -47,9 +63,10 @@ function setImmersive (on) {
   else body.classList.remove('preview-immersive')
   if (previewOpen()) {
     // 非沉浸态为顶/底覆盖栏留出安全内距，沉浸态切回满幅：立即通知墨迹/摘录层
-    // 跟随画布，并通知 mobile.js 按新可视区域重新适应页面比例
+    // 跟随画布（并在 280ms 内距平滑过渡期间逐帧对齐），并通知 mobile.js 重新适应页面比例
     window.dispatchEvent(new CustomEvent('solace-preview-follow'))
     window.dispatchEvent(new CustomEvent('solace-immersive-change', { detail: { immersive: on } }))
+    startFollowGlide()
   }
 }
 

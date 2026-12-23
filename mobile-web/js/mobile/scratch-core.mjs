@@ -2,14 +2,25 @@
 
 export const SNAP_RATIOS = Object.freeze([0.4, 0.6, 0.9])
 export const DEFAULT_RATIO = 0.6
+export const MIN_OPEN_RATIO = 0.22
+export const MAX_OPEN_RATIO = 0.94
+export const MAGNET_SNAP_EPS = 0.03
 export const OPEN_DRAG_THRESHOLD_PX = 24
-export const OPEN_RELEASE_RATIO = 0.30
-export const CLOSE_RELEASE_RATIO = 0.15
+export const CLOSE_RELEASE_RATIO = 0.12
 export const TWO_FINGER_OPEN_DY_PX = 48
 export const TWO_FINGER_MAX_SPREAD_PX = 42
 
-export function shouldOpenFromPull (dragDy, ratio) {
-  return dragDy >= OPEN_DRAG_THRESHOLD_PX && ratio >= OPEN_RELEASE_RATIO
+export function clampScratchRatio (ratio) {
+  const r = Number(ratio)
+  if (!Number.isFinite(r)) return DEFAULT_RATIO
+  return Math.max(MIN_OPEN_RATIO, Math.min(MAX_OPEN_RATIO, r))
+}
+
+// 下拉把手展开判定：拉出 ≥24px（或快速下甩 ≥12px）即视为有意展开，不再强求拉到 30% 才展开
+export function shouldOpenFromPull (dragDy, _ratio = 0, velocityY = 0) {
+  if (!Number.isFinite(dragDy)) return false
+  if (dragDy >= OPEN_DRAG_THRESHOLD_PX) return true
+  return Number.isFinite(velocityY) && velocityY >= 0.45 && dragDy >= 12
 }
 
 // 沉浸/普通阅读态下的双指下滑直呼判定：纵向位移达标、明显向下且非捏合缩放
@@ -20,22 +31,20 @@ export function shouldOpenFromTwoFingerSwipe (dy, dx, spreadDelta = 0) {
     Math.abs(spreadDelta) <= TWO_FINGER_MAX_SPREAD_PX
 }
 
-// 停靠吸附与上推收起判定；velocityY > 0 表示向下甩，< 0 表示向上推
+// 仅在贴近 40%/60%/90% 常用档 ±3% 内轻微磁吸，其余位置保持用户自由拖拽高度
+export function magneticSnapRatio (ratio) {
+  const clamped = clampScratchRatio(ratio)
+  for (const r of SNAP_RATIOS) {
+    if (Math.abs(clamped - r) <= MAGNET_SNAP_EPS) return r
+  }
+  return Math.round(clamped * 1000) / 1000
+}
+
+// 自由高度停靠与上推收起判定；velocityY < 0 表示向上推
 export function snapScratchRatio (ratio, velocityY = 0) {
   if (!Number.isFinite(ratio) || ratio < CLOSE_RELEASE_RATIO) return 0
-  if (velocityY < -0.6 && ratio < 0.45) return 0
-  const bias = Math.max(-0.18, Math.min(0.18, velocityY * 0.12))
-  const target = ratio + bias
-  let best = SNAP_RATIOS[0]
-  let bestDist = Infinity
-  for (const r of SNAP_RATIOS) {
-    const d = Math.abs(target - r)
-    if (d < bestDist) {
-      bestDist = d
-      best = r
-    }
-  }
-  return best
+  if (velocityY < -0.6 && ratio < 0.32) return 0
+  return magneticSnapRatio(ratio)
 }
 
 // 草稿纸逻辑坐标尺寸：固定宽度 1000 单位，高度按 90% 档满屏比例定，
