@@ -799,6 +799,16 @@ function initScratch () {
   }
 
   /* ---- 生命周期与跨模块仲裁 ---- */
+  window.__scratchOpen = () => {
+    if (!previewOpen() || open) return false
+    // 从圆环盘唤出小画板时，主动让出目录/笔记侧栏，避免被侧栏挡住
+    const toc = document.getElementById('tocPanel')
+    if (toc && !toc.hidden) toc.hidden = true
+    const notes = document.getElementById('notesPanel')
+    if (notes && !notes.hidden) document.getElementById('btnNotes')?.click()
+    openScratch()
+    return true
+  }
   window.__scratchClose = () => {
     if (!open) return false
     closeScratch()

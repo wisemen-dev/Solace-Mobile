@@ -1263,6 +1263,8 @@ body.ink-pinch-unified .ink-text-layer {
    默认 stretch 会把无固定高的本容器拉伸到行高 44（与目录胶囊/关闭钮
    等高）——容器内若不居中，36px 触发器顶对齐偏上 4px，三控件中心线
    不齐（用户实测）。让触发器在容器内垂直居中即与两侧 44px 控件同心 */
+/* 平板阅读顶栏精简：隐藏 ☰ 工具簇按钮（保留内置 #btnInk/#btnLink/#btnNotes DOM 供长按圆环交互盘复用） */
+#toolsCluster { display: none !important; }
 .tools-cluster { position: relative; display: inline-flex; align-items: center; }
 
 /* 触发器：36px 圆钮三条杠；::after 外扩命中区到 44px */
@@ -2862,6 +2864,184 @@ body.scratch-open #btnInkFab {
   pointer-events: none !important;
 }
 
+/* ---------- 阅读页长按圆环交互盘（radial-menu.js） ----------
+   紧凑型（184px 外径）深色磨砂四扇区微雕圆盘：顶边柔光描边 + 渐变环轨 + 外缘强调色
+   发光弧 + 中心微凸取消圆；边缘位置由 radial-core.mjs 自动内移防裁切 */
+:root {
+  --sat: env(safe-area-inset-top);
+  --sab: env(safe-area-inset-bottom);
+  --sal: env(safe-area-inset-left);
+  --sar: env(safe-area-inset-right);
+  --radial-accent: #8ca5d4;
+  --radial-sector-fill: rgba(140, 165, 212, 0.24);
+  --radial-glow: rgba(140, 165, 212, 0.55);
+}
+[data-theme='paper'] {
+  --radial-accent: #d96b5f;
+  --radial-sector-fill: rgba(217, 107, 95, 0.24);
+  --radial-glow: rgba(217, 107, 95, 0.50);
+}
+[data-theme='dusk'] {
+  --radial-accent: #e0a54e;
+  --radial-sector-fill: rgba(224, 165, 78, 0.25);
+  --radial-glow: rgba(224, 165, 78, 0.52);
+}
+.radial-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  pointer-events: none;
+}
+.radial-overlay[hidden] { display: none; }
+.radial-wheel {
+  position: fixed;
+  width: 184px;
+  height: 184px;
+  margin-left: -92px;
+  margin-top: -92px;
+  border-radius: 50%;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  backdrop-filter: blur(18px) saturate(1.2);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  box-shadow:
+    0 16px 38px rgba(0, 0, 0, 0.44),
+    0 4px 12px rgba(0, 0, 0, 0.24),
+    0 0 0 1px rgba(255, 255, 255, 0.08);
+  opacity: 0;
+  transform: scale(0.8);
+  transition: transform 160ms cubic-bezier(0.2, 0.9, 0.3, 1.06), opacity 140ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  will-change: transform, opacity;
+}
+.radial-wheel.is-open {
+  opacity: 1;
+  transform: scale(1);
+}
+.radial-wheel.is-closing {
+  opacity: 0;
+  transform: scale(0.86);
+  transition: transform 120ms ease-out, opacity 110ms ease-out;
+}
+.radial-wheel.is-committed {
+  opacity: 0;
+  transform: scale(1.06);
+  transition: transform 130ms ease-out, opacity 120ms ease-out;
+}
+.radial-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.radial-halo {
+  fill: url(#radialHaloGrad);
+  stroke: rgba(255, 255, 255, 0.07);
+  stroke-width: 1;
+}
+.radial-track { fill: url(#radialTrackGrad); }
+.radial-track-rim {
+  fill: none;
+  stroke: url(#radialRimGrad);
+  stroke-width: 1;
+}
+.radial-divider {
+  stroke: rgba(255, 255, 255, 0.09);
+  stroke-width: 0.9;
+}
+.radial-sector {
+  fill: transparent;
+  transition: fill 115ms ease;
+}
+.radial-sector.is-active {
+  fill: var(--radial-sector-fill);
+}
+.radial-arc {
+  fill: none;
+  stroke: var(--radial-accent);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.radial-arc.is-active {
+  opacity: 0.95;
+  filter: drop-shadow(0 0 4px var(--radial-glow));
+}
+.radial-hub-outer {
+  fill: url(#radialHubGrad);
+  stroke: url(#radialRimGrad);
+  stroke-width: 1.1;
+}
+.radial-hub-inner {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.06);
+  stroke-width: 0.85;
+}
+.radial-icon {
+  position: absolute;
+  width: 28px;
+  height: 28px;
+  margin-left: -14px;
+  margin-top: -14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(232, 234, 238, 0.76);
+  transition: transform 130ms cubic-bezier(0.22, 0.61, 0.36, 1), color 115ms ease, filter 115ms ease;
+}
+.radial-icon.is-active {
+  color: #ffffff;
+  transform: scale(1.15);
+  filter: drop-shadow(0 0 7px var(--radial-glow));
+}
+.radial-hub {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 58px;
+  height: 58px;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.radial-hub-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1.2px solid rgba(255, 255, 255, 0.34);
+  transition: opacity 115ms ease, transform 115ms ease;
+}
+.radial-wheel.has-active .radial-hub-dot {
+  opacity: 0;
+  transform: scale(0.45);
+}
+.radial-hub-label {
+  position: absolute;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: rgba(246, 247, 249, 0.96);
+  opacity: 0;
+  transform: scale(0.86);
+  transition: opacity 115ms ease, transform 115ms ease;
+}
+.radial-hub-label::after {
+  content: '';
+  display: block;
+  width: 10px;
+  height: 2px;
+  margin: 3px auto 0;
+  border-radius: 999px;
+  background: var(--radial-accent);
+}
+.radial-wheel.has-active .radial-hub-label {
+  opacity: 1;
+  transform: scale(1);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .btn-primary:active,
   .btn-ghost:active,
@@ -2893,8 +3073,15 @@ body.scratch-open #btnInkFab {
   .board-fab,
   .scratch-tab,
   .scratch-panel,
+  .radial-wheel,
+  .radial-icon,
+  .radial-sector,
+  .radial-arc,
+  .radial-hub-dot,
+  .radial-hub-label,
   .settings-row input[type='checkbox'],
   .settings-row input[type='checkbox']::before { transition: none; }
+  .radial-icon.is-active { transform: none; }
 }
 
 /* ---------- Android 15 edge-to-edge / 手势条安全区 ----------

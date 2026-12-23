@@ -836,11 +836,11 @@ function rowAnchorForOffset (off) {
 
 function onLayerTap (e) {
   if (!lastLayout) return
-  // 点按判定（§6.2，同 mobile.js 风格）：已由长按/拖选/手柄/滚动消费的事件
-  // 绝不可回落为整句点选；选词态点按上限严小于 LONG_PRESS_MS，彻底消除重叠窗口
+  // 点按判定（§6.2，同 mobile.js 风格）：已由长按/拖选/手柄/滚动或圆环盘消费的事件
+  // 绝不可回落为整句点选或打开摘录查看器；选词态点按上限严小于 LONG_PRESS_MS
   const d = layerDown
   layerDown = null
-  if (e.__consumedByLink) return
+  if (e.__consumedByLink || e.__consumedByRadial) return
   if (!d || e.pointerId !== d.id) return
   const maxTapMs = window.linkSelecting ? Math.min(220, LONG_PRESS_MS - 20) : 300
   if (Date.now() - d.t >= maxTapMs || Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 12) return
@@ -946,7 +946,8 @@ function overlayBounds () {
   const ovR = ov.getBoundingClientRect()
   if (!(ovR.width > 0 && ovR.height > 0)) return null
   const head = ov.querySelector?.('.preview-head')
-  const topSafe = (head && head.offsetHeight ? head.offsetHeight : 54) + 8
+  const isImm = document.body.classList.contains('preview-immersive')
+  const topSafe = isImm ? 16 : ((head && head.offsetHeight ? head.offsetHeight : 54) + 8)
   let bottomSafe = 72
   if (tray && !tray.hidden && typeof tray.getBoundingClientRect === 'function') {
     const tr = tray.getBoundingClientRect()

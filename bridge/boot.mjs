@@ -414,7 +414,11 @@ App.addListener('backButton', () => {
   }
   const overlay = document.getElementById('previewOverlay')
   if (overlay && !overlay.hidden) {
-    // 预览层打开时优先按预览内层级逐层收起（R5-24）：小画板（z-index 最高）> 表盘 > 工具簇 > 摘录选词 > 标注模式 > 目录/笔记面板 > 关闭预览
+    // 预览层打开时优先按预览内层级逐层收起（R5-24）：圆环交互盘 > 小画板（z-index 最高）> 表盘 > 工具簇 > 摘录选词 > 标注模式 > 目录/笔记面板 > 关闭预览
+    if (window.__radialClose?.()) {
+      lastBackAt = 0
+      return
+    }
     if (window.__scratchClose?.()) {
       lastBackAt = 0
       return

@@ -1534,7 +1534,9 @@ function immersiveHarness () {
     },
     // 与 3s timer 到点回调同体（vm 桩的 setTimeout 不自动执行）
     enterNow() { if (previewOpen() && !working()) setImmersive(true) },
-    setWorking(v) { window.inkActive = v; onStatesChanged() },
+    setBarWorking(v) { document.getElementById('tocPanel').hidden = !v; onStatesChanged() },
+    setInkWorking(v) { window.inkActive = v; onStatesChanged() },
+    setLinkWorking(v) { window.linkSelecting = v; onStatesChanged() },
     isOn: () => immersive,
     barWidth: () => bar && bar.style.width,
     tap(fx, fy) {
@@ -1562,18 +1564,33 @@ test('沉浸状态机：到点进入、进度线随页码、关预览清态', ()
   assert.equal(h.api.barWidth(), '0%')
 })
 
-test('工作状态互斥：出现即唤出、在场进不了沉浸、退出后可再进', () => {
+test('工作状态互斥：需顶栏态出现即唤出；沉浸创作态（标注/摘录）在沉浸下保持全屏且不自动切入', () => {
   const h = immersiveHarness()
   h.api.open()
   h.api.enterNow()
   assert.equal(h.api.isOn(), true)
-  h.api.setWorking(true) // inkActive 出现（MutationObserver 路径的等价驱动）
-  assert.equal(h.api.isOn(), false, '工作状态出现必须立即唤出')
+  // 沉浸态下通过圆环进入手写标注或摘录链接：保持全屏沉浸不弹顶栏
+  h.api.setInkWorking(true)
+  assert.equal(h.api.isOn(), true, '沉浸态下进手写标注应维持全屏沉浸不弹顶栏')
+  h.api.setInkWorking(false)
+  h.api.setLinkWorking(true)
+  assert.equal(h.api.isOn(), true, '沉浸态下进摘录链接应维持全屏沉浸不弹顶栏')
+  h.api.setLinkWorking(false)
+
+  // 需要顶栏配合的工作态（如目录/笔记侧栏）：立即唤出并阻止到点进入沉浸
+  h.api.setBarWorking(true)
+  assert.equal(h.api.isOn(), false, '目录/笔记侧栏等工作状态出现必须立即唤出顶/底栏')
   h.api.enterNow()
-  assert.equal(h.api.isOn(), false, '工作状态在场到点不得进入')
-  h.api.setWorking(false)
+  assert.equal(h.api.isOn(), false, '工作状态在场到点不得进入沉浸')
+  h.api.setBarWorking(false)
+
+  // 非沉浸态下进入标注/摘录：同样阻断 3s 自动进沉浸，全部退出后可再进
+  h.api.setInkWorking(true)
   h.api.enterNow()
-  assert.equal(h.api.isOn(), true, '全部退出后可再进')
+  assert.equal(h.api.isOn(), false, '非沉浸态下标注进行中不得自动切入沉浸')
+  h.api.setInkWorking(false)
+  h.api.enterNow()
+  assert.equal(h.api.isOn(), true, '全部退出后可再进沉浸')
 })
 
 test('中心区点按切换：中心切换、边缘（翻页热区）不响应', () => {
@@ -4819,10 +4836,31 @@ test('六项打磨回归：主题改点软件名、书架去粘滞 hover、沉�
 
   // ② 摘录长按缩短至 250ms，含预备光环、字数浮标、边缘自动滚动，且绝不回落触发 onLayerTap 整句点选
   assert.match(linkSrc, /const LONG_PRESS_MS = 250/, '摘录长按触发时长应缩短为 250ms')
-  assert.match(linkSrc, /if \(e\.__consumedByLink\) return/, 'onLayerTap 必须跳过已被长按/拖选消费的事件')
+  assert.match(linkSrc, /if \(e\.__consumedByLink\b[^)]*\) return/, 'onLayerTap 必须跳过已被长按/拖选消费的事件')
   assert.match(linkSrc, /Math\.min\(220,\s*LONG_PRESS_MS - 20\)/, '选词态点按判定上限必须严格小于 LONG_PRESS_MS')
   assert.match(linkSrc, /lnk-press-ring/, '摘录长按应包含预备光环反馈')
   assert.match(linkSrc, /lnk-drag-hud/, '摘录拖选应包含字数浮标反馈')
   assert.match(linkSrc, /maybeEdgeScroll/, '摘录拖选应包含边缘自动滚动')
   assert.match(cssSrc, /@keyframes\s+lnk-ring-pop\b/, '长按激活态光环应使用独立外扩脉冲动画，不被 forwards 锁死')
+})
+
+test('阅读页长按圆环交互盘：顶栏隐藏 ☰ 工具簇、返回键优先收盘、翻页/摘录/沉浸均尊重 __consumedByRadial', () => {
+  const cssSrc = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
+  const mobileSrc = readFileSync(new URL('../mobile-web/js/mobile/mobile.js', import.meta.url), 'utf8')
+  const linkSrc = readFileSync(new URL('../mobile-web/js/mobile/link.js', import.meta.url), 'utf8')
+  const immSrc = readFileSync(new URL('../mobile-web/js/mobile/immersive.js', import.meta.url), 'utf8')
+  const bootSrc = readFileSync(new URL('../bridge/boot.mjs', import.meta.url), 'utf8')
+  const radialSrc = readFileSync(new URL('../mobile-web/js/mobile/radial-menu.js', import.meta.url), 'utf8')
+
+  assert.match(cssSrc, /#toolsCluster\s*\{\s*display:\s*none\s*!important;\s*\}/, '顶栏 ☰ 工具簇按钮应通过 CSS 隐藏并保留内置按钮 DOM')
+  assert.match(cssSrc, /\.radial-wheel\s*\{[\s\S]*?width:\s*184px;/, '圆环交互盘样式应配置 184px 紧凑外径')
+  assert.match(mobileSrc, /import\s+['"]\.\/radial-menu\.js['"]/, 'mobile.js 必须挂载 radial-menu.js')
+  assert.match(mobileSrc, /e\.__consumedByRadial/, 'mobile.js 翻页抬手必须让位给圆环盘消费的事件')
+  assert.match(linkSrc, /e\.__consumedByRadial/, 'link.js onLayerTap 必须让位给圆环盘消费的事件')
+  assert.match(immSrc, /e\.__consumedByRadial/, 'immersive.js 中区短点必须让位给圆环盘消费的事件')
+  assert.match(radialSrc, /e\.preventDefault\(\)/, '圆环展开后必须通过非被动 touchmove.preventDefault() 锁止原生滚动')
+
+  const iRadial = bootSrc.indexOf('window.__radialClose?.()')
+  const iScratch = bootSrc.indexOf('window.__scratchClose?.()')
+  assert.ok(iRadial > 0 && iScratch > 0 && iRadial < iScratch, 'boot.mjs 返回键优先级：__radialClose 须排在 __scratchClose 之前')
 })

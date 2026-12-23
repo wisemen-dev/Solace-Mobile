@@ -17,23 +17,31 @@ let lastPage = 0
 let bar = null
 let litTimer = 0
 
-// 工作状态：创作模式 / 工具簇展开 / 表盘 / 面板 / 对话框任一在场即非
-// armed——沉浸既不进入也不保持
-function nonScratchWorking () {
+// 需要顶/底栏配合的工作态：输入框聚焦、工具簇展开、常驻表盘、对话框、目录/笔记侧栏。
+// 进入这些状态时会唤出顶/底栏（退出沉浸），全部退出后恢复 3s 自动沉浸计时
+function barWakeWorking () {
   // 页码输入框聚焦（键盘开着）是工作态：否则 3s 后底栏收成 0 高，
   // 用户打字时看不到输入框。textarea/contenteditable 一并收口
   const ae = document.activeElement
   if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return true
-  return !!(window.inkActive || window.linkSelecting ||
-    body.classList.contains('tools-open') ||
+  return !!(body.classList.contains('tools-open') ||
     (body.classList.contains('dial-open') && !body.classList.contains('dial-quick')) ||
     document.querySelector('dialog[open]') ||
     (document.getElementById('tocPanel') && !document.getElementById('tocPanel').hidden) ||
     (document.getElementById('notesPanel') && !document.getElementById('notesPanel').hidden))
 }
 
+// 兼容全屏沉浸的悬浮创作态（手写标注 / 摘录链接 / 下拉草稿 / 圆环交互盘）：
+// 已在沉浸态时进入不强弹顶栏、不触发缩页重排，仅浮出底部画笔栏/选词托盘或草稿抽屉；
+// 非沉浸态下进入仍暂停 3s 自动进沉浸，避免操作中途顶栏突然收起
+function immersiveSafeWorking () {
+  return !!(window.inkActive || window.linkSelecting ||
+    body.classList.contains('scratch-open') ||
+    body.classList.contains('radial-open'))
+}
+
 function working () {
-  return body.classList.contains('scratch-open') || nonScratchWorking()
+  return immersiveSafeWorking() || barWakeWorking()
 }
 
 function previewOpen () {
@@ -165,7 +173,7 @@ host?.addEventListener('pointerup', (e) => {
   if (wasMulti || !down || e.pointerId !== down.id) return
   const d = down
   down = null
-  if (Date.now() - d.t >= 300 || Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 12) return
+  if (e.__consumedByRadial || Date.now() - d.t >= 300 || Math.hypot(e.clientX - d.x, e.clientY - d.y) >= 12) return
   // 点已存摘录是查看器语义（link.js 的 onLayerTap），不要再切沉浸；
   // 否则一次点按同时开 viewer + 进沉浸，关 viewer 后顶/底栏仍隐藏
   if (e.target && e.target.closest && e.target.closest('.lnk, .lnk-band-lnk, .lnk-handle')) return
@@ -192,13 +200,13 @@ window.addEventListener('blur', () => {
   multiTouch = false
 })
 
-// 工作状态出现/消退：body class（ink-active/link-selecting/tools-open）与
-// 面板 hidden 的变化驱动——出现即唤出，全部退出且未沉浸时恢复计时
+// 工作状态出现/消退：body class（ink-active/link-selecting/tools-open/scratch-open/radial-open）
+// 与面板 hidden 的变化驱动——仅 barWakeWorking 强弹顶/底栏，悬浮创作态保持当前沉浸态，
+// 全部退出且未沉浸时恢复 3s 计时
 function onStatesChanged () {
   if (working()) {
     clearTimeout(timer)
-    // 小画板浮在阅读页之上：沉浸态下唤出小画板时不强行弹出底层顶/底栏，收起后无缝续读
-    if (nonScratchWorking()) setImmersive(false)
+    if (barWakeWorking()) setImmersive(false)
   } else if (!immersive) {
     schedule()
   }

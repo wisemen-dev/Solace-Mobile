@@ -4023,6 +4023,10 @@
     }
     const overlay = document.getElementById("previewOverlay");
     if (overlay && !overlay.hidden) {
+      if (window.__radialClose?.()) {
+        lastBackAt = 0;
+        return;
+      }
       if (window.__scratchClose?.()) {
         lastBackAt = 0;
         return;

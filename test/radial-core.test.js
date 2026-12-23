@@ -1,0 +1,105 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  RADIAL_OUTER_RADIUS,
+  RADIAL_INNER_RADIUS,
+  RADIAL_EDGE_MARGIN,
+  RADIAL_ARM_SLOP_PX,
+  clampRadialCenter,
+  angleToSector,
+  resolveRadialSector
+} from '../mobile-web/js/mobile/radial-core.mjs'
+
+test('clampRadialCenter：屏幕中央保持原位，四边与四角严格钳制在安全视口内', () => {
+  const vw = 1120
+  const vh = 708
+  const minX = RADIAL_EDGE_MARGIN + RADIAL_OUTER_RADIUS
+  const maxX = vw - RADIAL_EDGE_MARGIN - RADIAL_OUTER_RADIUS
+  const minY = RADIAL_EDGE_MARGIN + RADIAL_OUTER_RADIUS
+  const maxY = vh - RADIAL_EDGE_MARGIN - RADIAL_OUTER_RADIUS
+
+  const center = clampRadialCenter(560, 354, vw, vh)
+  assert.equal(center.cx, 560)
+  assert.equal(center.cy, 354)
+  assert.equal(center.shifted, false)
+
+  // 左上角贴边
+  const tl = clampRadialCenter(12, 16, vw, vh)
+  assert.equal(tl.cx, minX)
+  assert.equal(tl.cy, minY)
+  assert.equal(tl.shifted, true)
+  assert.ok(tl.cx - RADIAL_OUTER_RADIUS >= RADIAL_EDGE_MARGIN)
+  assert.ok(tl.cy - RADIAL_OUTER_RADIUS >= RADIAL_EDGE_MARGIN)
+
+  // 右下角贴边 + Android 安全区
+  const br = clampRadialCenter(1110, 700, vw, vh, { right: 20, bottom: 24 })
+  assert.equal(br.cx, maxX - 20)
+  assert.equal(br.cy, maxY - 24)
+  assert.equal(br.shifted, true)
+
+  // 极端窄屏分屏（不足以放下完整直径 + 边距）退化为视口居中
+  const narrow = clampRadialCenter(20, 30, 180, 180)
+  assert.equal(narrow.cx, 90)
+  assert.equal(narrow.cy, 90)
+})
+
+test('angleToSector：四象限映射准确且在 45° 边界带 ±6° 滞回防抖', () => {
+  assert.equal(angleToSector(0, -80), 'top')
+  assert.equal(angleToSector(80, 0), 'right')
+  assert.equal(angleToSector(0, 80), 'bottom')
+  assert.equal(angleToSector(-80, 0), 'left')
+
+  // 从 top(-90°) 越过 -45° 到 -41°（差 4° < 6° 滞回带）：保持 top 不抖动
+  const rad41 = -41 * Math.PI / 180
+  assert.equal(angleToSector(Math.cos(rad41) * 80, Math.sin(rad41) * 80, 'top'), 'top')
+
+  // 继续滑到 -36°（差 9° > 6° 滞回带）：切换为 right
+  const rad36 = -36 * Math.PI / 180
+  assert.equal(angleToSector(Math.cos(rad36) * 80, Math.sin(rad36) * 80, 'top'), 'right')
+
+  // left(±180°) 跨过 -135° / +135° 回绕无符号跳变
+  const radNeg132 = -132 * Math.PI / 180
+  assert.equal(angleToSector(Math.cos(radNeg132) * 80, Math.sin(radNeg132) * 80, 'left'), 'left')
+  const radNeg125 = -125 * Math.PI / 180
+  assert.equal(angleToSector(Math.cos(radNeg125) * 80, Math.sin(radNeg125) * 80, 'left'), 'top')
+})
+
+test('resolveRadialSector：贴边未滑不误触、滑向可见图标命中、滑回中心死区取消', () => {
+  // 贴最左缘长按：落点 P=(18, 350)，圆心内移至 C=(134, 350)
+  const px = 18
+  const py = 350
+  const { cx, cy } = clampRadialCenter(px, py, 1120, 708)
+
+  // 1. 刚唤出原地微抖 6px（<14px）：尽管 P 相对 C 在左扇区内，但未过起滑门槛必须保持 null
+  const r0 = resolveRadialSector({ x: px + 6, y: py, px, py, cx, cy, armed: false })
+  assert.equal(r0.armed, false)
+  assert.equal(r0.sector, null)
+
+  // 2. 向右滑到屏幕上可见的左侧图标位置 (59, 350)（位移 41px >= 14px）：命中 left
+  const rLeftIcon = resolveRadialSector({ x: 59, y: 350, px, py, cx, cy, armed: false })
+  assert.equal(rLeftIcon.armed, true)
+  assert.equal(rLeftIcon.sector, 'left')
+
+  // 3. 滑进中心取消圆 (cx, cy)（r < 42px）：取消高亮
+  const rCancel = resolveRadialSector({ x: cx - 10, y: cy + 8, px, py, cx, cy, armed: true, prevSector: 'left' })
+  assert.equal(rCancel.armed, true)
+  assert.equal(rCancel.sector, null)
+  assert.ok(rCancel.distFromCenter < RADIAL_INNER_RADIUS)
+
+  // 4. 滑到上图标上方并超出外圈 (cx, cy - 170)：仍稳定锁定 top
+  const rOuter = resolveRadialSector({ x: cx, y: cy - 170, px, py, cx, cy, armed: true })
+  assert.equal(rOuter.sector, 'top')
+
+  // 5. 屏幕中央长按滑满 ARM_SLOP 但仍在中心圆内：armed=true 但 sector=null
+  const rMidHub = resolveRadialSector({
+    x: 500 + RADIAL_ARM_SLOP_PX + 2,
+    y: 350,
+    px: 500,
+    py: 350,
+    cx: 500,
+    cy: 350,
+    armed: false
+  })
+  assert.equal(rMidHub.armed, true)
+  assert.equal(rMidHub.sector, null)
+})
