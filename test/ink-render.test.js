@@ -4,8 +4,12 @@ import assert from 'node:assert/strict'
 import { getStroke } from 'perfect-freehand'
 import {
   decodePts, encodeStroke, denoiseStrokePoints, easePenPressure,
-  computeStrokeTaper, traceSmoothPoly, strokeOpts, strokeBox, createInkRenderer
+  computeStrokeTaper, traceSmoothPoly, strokeOpts, strokeBox, createInkRenderer,
+  STABILIZER_DEFAULT, resolveStabilizerTuning, PEN_TUNING
 } from '../mobile-web/js/mobile/ink-render.mjs'
+import { splitStroke } from '../mobile-web/js/mobile/ink-erase.mjs'
+import { validateStroke } from '../bridge/stroke-schema.mjs'
+import { beginStrokeState, appendStrokeSample, paintLivePen } from '../mobile-web/js/mobile/stroke-input.mjs'
 
 test('encodeStroke / decodePts：均匀压感省空间与真实压感往返一致', () => {
   const uniform = encodeStroke({
@@ -114,7 +118,8 @@ test('方案 3A：保角微去抖、真压感曲线生效、短点零削尖与�
   const fastFlick = [...slowStroke.slice(0, 9), { x: 42, y: 0, p: 0.5 }, { x: 54, y: 0, p: 0.5 }, { x: 70, y: 0, p: 0.5 }]
   const tSlow = computeStrokeTaper(slowStroke, 2.5)
   const tFlick = computeStrokeTaper(fastFlick, 2.5)
-  assert.ok(tSlow.startTaper > 0 && tSlow.endTaper > 0)
+  assert.equal(tSlow.startTaper, 0, 'M3：起笔零出锋，消除抬笔缩头跳变')
+  assert.ok(tSlow.endTaper > 0)
   assert.ok(tFlick.endTaper > tSlow.endTaper, '快速挑笔收尾应获得更修长的出锋')
 
   // 3. 真压感曲线映射（含轻压下限 + Atrament 低通）+ [x, y, p] 真实透传给 perfect-freehand（轻按细、重按粗）
@@ -196,4 +201,129 @@ test('strokeOpts：钢笔不得自带 easing（半径比值上套 sin 会使成�
   const ys = out.map(p => p[1])
   const w = Math.max(...ys) - Math.min(...ys)
   assert.ok(w <= 4 * 1.05, `中压直线笔宽应≈笔宽 4，实际 ${w}`)
+})
+
+test('M3 从实际画布指令检查无预测短笔：实时墨迹到达真实笔尖，与成稿四边相差 ≤ 0.3 CSS px', () => {
+  for (const stabilizer of [0, 35, 100]) {
+    const d = beginStrokeState({ pt: { x: 20, y: 40, p: 0.6 }, baseWidth: 2.8, stabilizer })
+    for (const x of [22, 24, 26, 28, 30, 32]) appendStrokeSample(d, { x, y: 40, p: 0.6 })
+    assert.equal(d.predPts.length, 0)
+
+    const bounds = [Infinity, Infinity, -Infinity, -Infinity]
+    const expand = (x, y, r) => {
+      bounds[0] = Math.min(bounds[0], x - r)
+      bounds[1] = Math.min(bounds[1], y - r)
+      bounds[2] = Math.max(bounds[2], x + r)
+      bounds[3] = Math.max(bounds[3], y + r)
+    }
+    let path = []
+    let arc
+    const ctx = {
+      beginPath () { path = [] },
+      moveTo (x, y) { path.push([x, y]) },
+      lineTo (x, y) { path.push([x, y]) },
+      quadraticCurveTo (cx, cy, x, y) { path.push([cx, cy], [x, y]) },
+      arc (x, y, r) { arc = [x, y, r] },
+      fill () { expand(...arc) },
+      stroke () { for (const [x, y] of path) expand(x, y, this.lineWidth / 2) }
+    }
+    const backup = { width: 0, height: 0, getContext: () => ({ setTransform () {}, clearRect () {}, drawImage () {} }) }
+    paintLivePen(ctx, d, 0, { width: 100, height: 100 }, () => backup, 1, 1)
+    assert.deepEqual(path.at(-1), [32, 40], '实时画布必须画到真实笔尖，不能停在中点')
+
+    const encoded = encodeStroke(d)
+    const pts = easePenPressure(decodePts(encoded), true, encoded.pressureCurve)
+    const poly = getStroke(pts.map(p => [p.x, p.y, p.p]), strokeOpts(encoded, pts))
+    const xs = poly.map(([x]) => x), ys = poly.map(([, y]) => y)
+    const outline = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+    for (let edge = 0; edge < bounds.length; edge++) {
+      assert.ok(Math.abs(bounds[edge] - outline[edge]) <= 0.3,
+        `稳定器 ${stabilizer}，包围盒边 ${edge}：实时 ${bounds[edge]}，成稿 ${outline[edge]}`)
+    }
+  }
+})
+
+test('M6 稳定器与连续笔宽存档兼容：35% 默认等于基准手感、0%~100% 单调增强、旧笔迹不变且侧车 JSON 与旧笔迹兼容', () => {
+  // 1. 默认 35% 严格等于当前 PEN_TUNING 基准
+  const defPen = resolveStabilizerTuning(STABILIZER_DEFAULT, true, 1)
+  assert.ok(Math.abs(defPen.smoothing - PEN_TUNING.smoothingLong) < 1e-12)
+  assert.ok(Math.abs(defPen.streamline - PEN_TUNING.streamlinePenLong) < 1e-12)
+
+  // 2. 0% -> 35% -> 100% 单调递增
+  const lowPen = resolveStabilizerTuning(0, true, 1)
+  const highPen = resolveStabilizerTuning(100, true, 1)
+  assert.ok(lowPen.streamline < defPen.streamline && defPen.streamline < highPen.streamline)
+  assert.equal(lowPen.smoothing, defPen.smoothing)
+  assert.equal(highPen.smoothing, defPen.smoothing)
+  const shortPen = resolveStabilizerTuning(100, true, 0)
+  assert.ok(shortPen.streamline < highPen.streamline, '强稳定保留短笔折角')
+
+  // 3. 旧笔迹对象无稳定器绑定：即使之后画了 100% 稳定的新笔，旧笔迹的 strokeOpts 仍保持默认 35% 不变
+  const legacyStroke = { tool: 'pen', color: '#212529', width: 2.3, pressure: 1, pts: [0, 0, 0.5, 40, 0, 0.5] }
+  const optBefore = strokeOpts(legacyStroke)
+
+  // 4. 新笔（笔宽 2.3 连续滑杆值 + 95% 强稳定）落盘后仍为纯净 5 字段并严格通过 validateStroke
+  const dNew = beginStrokeState({
+    ptr: 1,
+    pt: { x: 0, y: 0, p: 0.6 },
+    tool: 'pen',
+    color: '#e03131',
+    baseWidth: 2.3,
+    cssPerUnit: 1,
+    pointerType: 'pen',
+    stabilizer: 95
+  })
+  appendStrokeSample(dNew, { x: 12, y: 4, p: 0.7 })
+  appendStrokeSample(dNew, { x: 24, y: -2, p: 0.5 })
+  const newEncoded = encodeStroke(dNew)
+  const reloaded = JSON.parse(JSON.stringify(newEncoded))
+  assert.equal(reloaded.stabilizer, 95, '非默认稳定器必须随笔迹重开')
+  assert.equal(strokeOpts(reloaded).streamline, strokeOpts(newEncoded).streamline)
+  const lowStroke = JSON.parse(JSON.stringify(encodeStroke({ ...dNew, stabilizer: 0 })))
+  assert.equal(lowStroke.stabilizer, 0)
+  assert.ok(strokeOpts(lowStroke).streamline < optBefore.streamline)
+  assert.throws(() => validateStroke({ ...reloaded, stabilizer: 101 }), /非法稳定器/)
+  assert.throws(() => validateStroke({ ...reloaded, stabilizerScale: -1 }), /非法稳定器尺度/)
+  const split = splitStroke({ ...reloaded, pressure: 0, pts: [0, 0, 4, 0, 8, 0, 12, 0, 16, 0] }, 8, 0, 1)
+  assert.equal(split.length, 2)
+  assert.ok(split.every(s => s.stabilizer === 95 && s.stabilizerScale === reloaded.stabilizerScale),
+    '擦除切段仍应使用原笔稳定器及尺度')
+  assert.doesNotThrow(() => validateStroke(newEncoded))
+  assert.ok(strokeOpts(newEncoded).streamline > optBefore.streamline, '新笔成稿同步应用高稳定器参数')
+  const optAfter = strokeOpts(legacyStroke)
+  assert.equal(optAfter.streamline, optBefore.streamline, '历史旧笔迹 streamline 不受新稳定器影响')
+  assert.equal(optAfter.smoothing, optBefore.smoothing, '历史旧笔迹 smoothing 不受新稳定器影响')
+})
+
+test('低压钢笔：细字短钩保留圆尾，强压长笔和旧笔迹仍保留收锋', () => {
+  const finePen = { tool: 'pen', width: 1.2, pressure: 1 }
+  const hook = [[0, 0], [0, 3], [0.4, 6], [1.0, 7.8], [2.5, 8.3], [3.8, 7.4]]
+    .map(([x, y]) => ({ x, y, p: 0.04 }))
+  const long = Array.from({ length: 16 }, (_, i) => ({ x: i * 4, y: 0, p: 0.5 }))
+  assert.ok(strokeOpts(finePen, hook).end.taper > 0, '既有笔迹继续使用历史收锋')
+  assert.equal(strokeOpts({ ...finePen, pressureCurve: 1 }, hook).end.taper, 0, '细字短钩保留真实末端')
+  assert.equal(strokeOpts({ ...finePen, pressureCurve: 1 }, long).end.taper, strokeOpts(finePen, long).end.taper)
+})
+
+test('低压力钢笔：重开与橡皮切段保留曲线，旧笔迹仍按原曲线渲染', () => {
+  const raw = [0, 0.031, 0.075, 0.112, 0.152]
+  const d = beginStrokeState({ pt: { x: 0, y: 0, p: raw[0] }, baseWidth: 1.2, pointerType: 'pen' })
+  for (let i = 1; i < raw.length; i++) appendStrokeSample(d, { x: i * 4, y: 0, p: raw[i] })
+  const saved = JSON.parse(JSON.stringify(encodeStroke(d)))
+  assert.equal(saved.pressureCurve, 1)
+  assert.deepEqual(decodePts(saved).map(p => p.p), raw, '原始压感可重放')
+  assert.doesNotThrow(() => validateStroke(saved))
+  assert.throws(() => validateStroke({ ...saved, pressureCurve: -1 }), /非法压感曲线/)
+  assert.throws(() => validateStroke({ ...saved, pressure: 0 }), /非法压感曲线/)
+  const { pressureCurve, ...legacy } = saved
+  let feed
+  const renderer = createInkRenderer(points => { feed = points; return [[0, 0], [1, 1], [1, 0]] })
+  const ctx = { beginPath () {}, moveTo () {}, lineTo () {}, closePath () {}, fill () {} }
+  renderer.paintStroke(ctx, saved, 1)
+  assert.deepEqual(feed.map(p => p[2]), d.pts.map(p => p.f), '重开后成稿与实时使用完全相同的压感链')
+  renderer.paintStroke(ctx, legacy, 1)
+  assert.ok(saved.pressureCurve && feed.at(-1)[2] < d.pts.at(-1).f, '旧存档保留原曲线')
+  const split = splitStroke(saved, 8, 0, 1)
+  assert.equal(split.length, 2)
+  assert.ok(split.every(segment => segment.pressureCurve === 1))
 })

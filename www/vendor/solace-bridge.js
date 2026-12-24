@@ -2784,6 +2784,15 @@
     if (typeof s2.color !== "string" || !s2.color) throw new Error("\u975E\u6CD5\u7B14\u8FF9\u989C\u8272");
     if (!(Number.isFinite(s2.width) && s2.width > 0)) throw new Error("\u975E\u6CD5\u7B14\u8FF9\u5BBD\u5EA6");
     if (s2.pressure !== 0 && s2.pressure !== 1) throw new Error("\u975E\u6CD5\u538B\u611F\u6807\u8BB0");
+    if (s2.pressureCurve !== void 0 && (s2.tool !== "pen" || s2.pressure !== 1 || !Number.isSafeInteger(s2.pressureCurve) || s2.pressureCurve < 1)) {
+      throw new Error("\u975E\u6CD5\u538B\u611F\u66F2\u7EBF");
+    }
+    if (s2.stabilizer !== void 0 && (!Number.isInteger(s2.stabilizer) || s2.stabilizer < 0 || s2.stabilizer > 100)) {
+      throw new Error("\u975E\u6CD5\u7A33\u5B9A\u5668\u5F3A\u5EA6");
+    }
+    if (s2.stabilizerScale !== void 0 && (!Number.isFinite(s2.stabilizerScale) || s2.stabilizerScale < 0 || s2.stabilizerScale > 1)) {
+      throw new Error("\u975E\u6CD5\u7A33\u5B9A\u5668\u5C3A\u5EA6");
+    }
     if (!Array.isArray(s2.pts)) throw new Error("\u975E\u6CD5\u70B9\u96C6");
   }
 

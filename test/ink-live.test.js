@@ -6,10 +6,10 @@ import { getStrokePoints, getStrokeOutlinePoints } from 'perfect-freehand'
 import {
   STREAMLINE, streamlineFor, newModel, feed, liveWidth,
   PEN_PRESSURE, penPressureStep, trackPenPressure,
-  sampleMinDist, strokeWidthForScale, eraserRadiusForScale, WIDTH_SCALE_MIN,
+  sampleMinDist, SAMPLE_MIN_CSS_PX_FLOOR, strokeWidthForScale, eraserRadiusForScale, WIDTH_SCALE_MIN,
   boxFor, boxContains, clipBox, growBox, BOX_SLACK_MIN
 } from '../mobile-web/js/mobile/ink-live.mjs'
-import { easePenPressure, PEN_TUNING } from '../mobile-web/js/mobile/ink-render.mjs'
+import { easePenPressure, strokeOpts, PEN_TUNING } from '../mobile-web/js/mobile/ink-render.mjs'
 
 // 匀速直线（页面单位）；pressure(i) 给真压感，缺省均匀 0.5（手指）
 const line = (step, n = 60, pressure) =>
@@ -126,7 +126,7 @@ test('线宽模型与 perfect-freehand 逐点一致：有效采样与线宽（�
     for (const [name, raw, size] of paths) {
       const { pts, keptIdx, keptPos, dists } = run(raw, size, streamline)
       const sp = getStrokePoints(raw, { size, streamline, last: false })
-      const poly = getStrokeOutlinePoints(sp, { size, thinning: PEN_PRESSURE.thinning, smoothing: 0, simulatePressure: true })
+      const poly = getStrokeOutlinePoints(sp, { size, thinning: PEN_PRESSURE.fingerThinning, smoothing: 0, simulatePressure: true })
       const tag = `${name} streamline ${streamline}`
       // 起笔跳过与「插值点重合不采」：有效采样逐个相同（插值位置逐位相等），段长相同
       assert.deepEqual(keptPos, sp.map(s => s.point), `${tag}: 有效采样`)
@@ -147,7 +147,7 @@ test('线宽模型与 perfect-freehand 逐点一致：有效采样与线宽（�
 test('尖角之后线宽仍然一致（库在 >90° 尖角处重启压感链，活动折线不复现：误差 <1%）', () => {
   const { pts, keptIdx } = run(uTurn(), 2.5, 0.15)
   const sp = getStrokePoints(uTurn(), { size: 2.5, streamline: 0.15, last: false })
-  const poly = getStrokeOutlinePoints(sp, { size: 2.5, thinning: PEN_PRESSURE.thinning, smoothing: 0, simulatePressure: true })
+  const poly = getStrokeOutlinePoints(sp, { size: 2.5, thinning: PEN_PRESSURE.fingerThinning, smoothing: 0, simulatePressure: true })
   const rows = outlineWidths(sp, poly)
   assert.equal(rows.filter(o => o.cap).length, 1)
   const d = { tool: 'pen', width: 2.5, simPressure: true }
@@ -239,18 +239,65 @@ test('真压感的笔：落笔过程的压感链与成稿 easePenPressure 逐点
   }
 })
 
+test('低压曲线：放大 0.031–0.152，保留轻压下限、高压余量与整段单调性', () => {
+  const width = (raw, curve) => liveWidth({ tool: 'pen', width: 1, pressureCurve: curve }, { p: raw })
+  const legacySpan = width(0.152) - width(0.031)
+  const tunedSpan = width(0.152, 1) - width(0.031, 1)
+  assert.ok(tunedSpan >= 0.25 && tunedSpan >= 3 * legacySpan, `实测压区线宽跨度只有 ${tunedSpan}`)
+  near(width(0.031, 1), width(0.031), '轻落笔保持基准')
+  near(width(0, 1), width(0), '零压保留最小有效墨迹')
+  assert.ok(width(0.152, 1) < width(0.4, 1) && width(0.4, 1) < width(0.62, 1))
+  near(width(0.62, 1), width(0.62), '平滑接回常规压力')
+  near(width(1, 1), width(1), '全压范围保持')
+  for (let i = 1; i <= 1000; i++) {
+    const a = width((i - 1) / 1000, 1)
+    const b = width(i / 1000, 1)
+    assert.ok(b >= a && b - a < 0.004, `压感不应倒退或跳变，采样 ${i}`)
+  }
+})
+
+test('低压曲线：轻压起收与中段微抖保留稳定线宽，压力持续上升能及时变粗', () => {
+  const d = { tool: 'pen', width: 1.2, pressureCurve: 1 }
+  const pressures = [0, 0.026, 0.031, 0.036, 0.033, 0.03, 0.028]
+  const widths = pressures.map(p => {
+    const pt = { p }
+    trackPenPressure(d, pt)
+    return liveWidth(d, pt) / d.width
+  })
+  assert.ok(Math.min(...widths) > 0.82 && Math.max(...widths) < 0.85, '轻触和细笔有可见线宽')
+  const samples = [0.079, 0.081, 0.078, 0.082, 0.08, 0.079]
+  d.lp = null
+  const steady = samples.map(p => { const pt = { p }; trackPenPressure(d, pt); return liveWidth(d, pt) })
+  assert.ok(Math.max(...steady) - Math.min(...steady) < 0.015 * d.width, '中段硬件微抖不会产生突兀粗细')
+  const base = liveWidth(d, { f: d.lp })
+  for (let i = 0; i < 3; i++) trackPenPressure(d, { p: 0.152 })
+  assert.ok(liveWidth(d, { f: d.lp }) - base > 0.14 * d.width, '持续加压后快速显出笔锋')
+})
+
 test('人造压感：快笔更细', () => {
   const last = raw => { const { pts } = run(raw, 2.5, 0.15); return liveWidth({ tool: 'pen', width: 2.5, simPressure: true }, pts[pts.length - 1]) }
   assert.ok(last(line(5)) < last(line(0.2)))
   assert.ok(last(line(1)) < last(line(0.2)))
 })
 
-test('采样抽稀门限按屏幕像素换算：放大后页面单位变粗，门限随之变小', () => {
+test('采样抽稀门限按屏幕像素与笔宽自适应换算：笔越细、放大倍率越高门限越小，且有 0.25 CSS px 下限（M4）', () => {
   assert.ok(Math.abs(sampleMinDist(1.77) - 0.5 / 1.77) < 1e-9)
   assert.ok(Math.abs(sampleMinDist(5.33) - 0.5 / 5.33) < 1e-9)
   assert.ok(sampleMinDist(5.33) < sampleMinDist(1.77))
   assert.equal(sampleMinDist(0), 1)
   assert.equal(sampleMinDist(NaN), 1)
+
+  // M4：细笔（1.8 < 2.8）门限小于中笔（2.8），放大（cssPerUnit > 1）进一步收紧屏幕像素门限但有 0.25 下限
+  assert.equal(SAMPLE_MIN_CSS_PX_FLOOR, 0.25)
+  assert.ok(sampleMinDist(1, 1.8) < sampleMinDist(1, 2.8), '细笔抽稀门限必须小于粗笔')
+  assert.ok(sampleMinDist(2.5, 2.8) * 2.5 < 0.5, '放大后屏幕像素抽稀门限应进一步收紧')
+  assert.ok(Math.abs(sampleMinDist(4, 1.2) * 4 - 0.25) < 1e-9, '极细笔+高倍放大严格遵守 0.25 CSS px 下限')
+
+  // M4：手指/鼠标人造压感幅度减半，落笔与成稿共用 fingerThinning
+  assert.equal(PEN_TUNING.fingerThinning, PEN_PRESSURE.fingerThinning)
+  assert.ok(Math.abs(PEN_PRESSURE.fingerThinning - PEN_PRESSURE.thinning * 0.5) < 1e-9)
+  assert.equal(strokeOpts({ tool: 'pen', width: 2.8, pressure: 0 }).thinning, PEN_TUNING.fingerThinning)
+  assert.equal(strokeOpts({ tool: 'pen', width: 2.8, pressure: 1 }).thinning, PEN_TUNING.thinning)
 })
 
 test('活动画布盒子：需求盒对齐整像素、包含判定、余量按笔画自身算并裁到页内', () => {

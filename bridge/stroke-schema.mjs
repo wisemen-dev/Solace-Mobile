@@ -6,5 +6,16 @@ export function validateStroke (s) {
   if (typeof s.color !== 'string' || !s.color) throw new Error('非法笔迹颜色')
   if (!(Number.isFinite(s.width) && s.width > 0)) throw new Error('非法笔迹宽度')
   if (s.pressure !== 0 && s.pressure !== 1) throw new Error('非法压感标记')
+  if (s.pressureCurve !== undefined && (
+    s.tool !== 'pen' || s.pressure !== 1 || !Number.isSafeInteger(s.pressureCurve) || s.pressureCurve < 1
+  )) {
+    throw new Error('非法压感曲线')
+  }
+  if (s.stabilizer !== undefined && (!Number.isInteger(s.stabilizer) || s.stabilizer < 0 || s.stabilizer > 100)) {
+    throw new Error('非法稳定器强度')
+  }
+  if (s.stabilizerScale !== undefined && (!Number.isFinite(s.stabilizerScale) || s.stabilizerScale < 0 || s.stabilizerScale > 1)) {
+    throw new Error('非法稳定器尺度')
+  }
   if (!Array.isArray(s.pts)) throw new Error('非法点集')
 }

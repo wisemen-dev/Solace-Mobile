@@ -1043,7 +1043,7 @@ body.preview-immersive .chapter-prompt {
 /* 色板/粗细弹层：浮在工具栏上方。命中区同样外扩到 44px，间距取「命中区
    减视觉尺寸」让相邻命中区相接而不重叠（重叠区的点击会归到后者）。
    ::after 相对内边距盒定位，边框宽度要算进去：色钮 26px 含 2px 边框 →
-   内边距盒 22，外扩 11；粗细钮 30px 含 1px 边框 → 竖向外扩 8、横向 7 */
+   内边距盒 22，外扩 11；粗细钮直接使用 44px 高的点击区域。 */
 .ink-pop {
   position: absolute;
   bottom: calc(100% + 8px);
@@ -1072,8 +1072,8 @@ body.preview-immersive .chapter-prompt {
 .ink-color.on { border-color: #fff; }
 .ink-width {
   position: relative;
-  width: 40px;
-  height: 30px;
+  width: 44px;
+  height: 44px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1082,12 +1082,111 @@ body.preview-immersive .chapter-prompt {
   border-radius: 8px;
   cursor: pointer;
 }
-.ink-width::after { content: ''; position: absolute; inset: -8px -7px; border-radius: 12px; }
-#inkWidths { gap: 12px; }
 .ink-width.on { border-color: #fff; background: rgba(255, 255, 255, 0.12); }
 .ink-width i { display: block; width: 22px; background: var(--on-dark); border-radius: 3px; }
 /* 橡皮尺寸档：圆点（vs 笔粗细的横条），宽高由内联样式按档给出 */
 .ink-width .ink-erase-dot { border-radius: 50%; }
+
+/* M5/M6 书写参数复合弹层（预设快捷档 + 连续滑杆 + 稳定器 + 手指书写策略，不增加顶层按钮） */
+.ink-pop.ink-pop-panel {
+  flex-direction: column;
+  align-items: stretch;
+  box-sizing: border-box;
+  bottom: calc(100% + 10px);
+  gap: 8px;
+  padding: 8px 10px;
+  width: max-content;
+  max-width: var(--ink-pop-max-width, calc(100vw - 16px));
+  max-height: var(--ink-pop-max-height, calc(100dvh - 16px));
+  transform: translateX(calc(-50% + var(--ink-pop-shift, 0px)));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ink-pop.ink-pop-panel.ink-pop-below {
+  bottom: auto;
+  top: calc(100% + var(--ink-pop-below-gap, 10px));
+}
+.ink-pop-panel > * { flex-shrink: 0; }
+.ink-width-presets {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+.ink-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 3px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+.ink-setting-lbl {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.78);
+  white-space: nowrap;
+  user-select: none;
+}
+.ink-setting-val {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.88);
+  min-width: 34px;
+  text-align: right;
+}
+.ink-slider-wrap {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+}
+.ink-width-live {
+  width: 24px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ink-width-live i {
+  display: block;
+  width: 20px;
+  border-radius: 999px;
+  background: #fff;
+}
+.ink-range {
+  flex: 1;
+  width: 96px;
+  min-width: 0;
+  height: 44px;
+  margin: 0;
+  accent-color: #fff;
+  cursor: pointer;
+}
+.ink-seg-group {
+  display: inline-flex;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+.ink-seg-btn {
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 11.5px;
+  line-height: 1;
+  padding: 6px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 150ms var(--ease-out-soft), color 150ms var(--ease-out-soft);
+}
+.ink-seg-btn.on {
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+  font-weight: 600;
+}
 
 /* 橡皮光圈：细描边圆环随指针移动，实时显示当前擦拭范围（拍板 2026-10-07）。
    双色描边（深环+浅晕）保证在深色墨迹与白纸上都可见 */
@@ -3098,6 +3197,7 @@ body.scratch-open #btnInkFab {
   .radial-arc,
   .radial-hub-dot,
   .radial-hub-label,
+  .ink-seg-btn,
   .settings-row input[type='checkbox'],
   .settings-row input[type='checkbox']::before { transition: none; }
   .radial-icon.is-active { transform: none; }

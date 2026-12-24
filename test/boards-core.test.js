@@ -56,8 +56,10 @@ test('create / read / write / rename / remove 全链路与索引同步', async (
   assert.equal(list[0].id, ID2, '按 updatedAt 倒序排列')
 
   // write 更新内容与时间顺序
-  b1.pages.push({ strokes: [sampleStroke('#e03131')] })
+  const pressureStroke = { ...sampleStroke('#e03131'), pressure: 1, pressureCurve: 1, pts: [10, 20, 0.031, 30, 40, 0.152] }
+  b1.pages.push({ strokes: [pressureStroke] })
   await boards.write(ID1, b1)
+  assert.deepEqual((await boards.read(ID1)).pages[1].strokes, [pressureStroke])
   list = await boards.list()
   assert.equal(list[0].id, ID1)
   assert.equal(list[0].pageCount, 2)

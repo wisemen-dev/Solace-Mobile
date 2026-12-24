@@ -20,7 +20,7 @@ const payload = (over = {}) => ({
     '3': {
       w: 595.28, h: 841.89,
       strokes: [
-        { tool: 'pen', color: '#e03131', width: 2.5, pressure: 1, pts: [120.5, 88, 0.5, 121.1, 92.3, 0.5] },
+        { tool: 'pen', color: '#e03131', width: 2.5, pressure: 1, pressureCurve: 1, pts: [120.5, 88, 0.031, 121.1, 92.3, 0.152] },
         { tool: 'hl', color: '#fff00a', width: 12, pressure: 0, pts: [10, 20, 30, 40] }
       ]
     }

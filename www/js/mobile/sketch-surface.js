@@ -2,10 +2,14 @@
 // 三层画布（背景纹样层 + 静态已提交笔迹层 + 活动增量折线层）+ 橡皮光圈。
 // 复用 ink-live.mjs（采样/线宽模型）、ink-erase.mjs（局部擦除）与 ink-render.mjs（轮廓与荧光合成）。
 import { getStroke } from '../../vendor/perfect-freehand.js'
+import { eraserRadiusForScale } from './ink-live.mjs'
 import {
-  streamlineFor, newModel, feed, trackPenPressure, liveWidth, sampleMinDist,
-  strokeWidthForScale, eraserRadiusForScale
-} from './ink-live.mjs'
+  eventToPagePoint, coalescedSamples, beginStrokeState,
+  collectMoveSamples, evictTouchPointers,
+  getLiveCanvasContext, restorePredictionPatch, appendReleasePoint,
+  paintLivePen, paintLiveHighlighter,
+  recordPenSeen, canPointerWrite, consumeAutoPenHint
+} from './stroke-input.mjs'
 import { splitStroke } from './ink-erase.mjs'
 import { encodeStroke, createInkRenderer } from './ink-render.mjs'
 import { drawBackground, normalizeBg } from './sketch-bg.mjs'
@@ -52,6 +56,7 @@ export function createSketchSurface ({
   host.appendChild(stage)
 
   let hlOff = null
+  let predCv = null
   const getHlOff = (w, h) => {
     if (!hlOff) hlOff = document.createElement('canvas')
     if (hlOff.width !== w) hlOff.width = w
@@ -72,10 +77,13 @@ export function createSketchSurface ({
   let erasing = null
   let rafPending = false
   let penDown = false
+  let fixedPenHintShown = false
+  let touchPan = null
   let swipeNav = null
   const pointers = new Map()
   let destroyed = false
   const eventTarget = allowZoom ? host : stage
+  const getStorage = () => (typeof localStorage !== 'undefined' ? localStorage : null)
 
   function emitView () {
     if (!allowZoom || !onViewChange) return
@@ -131,6 +139,7 @@ export function createSketchSurface ({
       }
       redrawBg()
       redrawStatic()
+      restoreLiveAfterResize()
     }
     emitView()
   }
@@ -204,12 +213,21 @@ export function createSketchSurface ({
     stage.style.top = next.top + 'px'
     stage.style.width = next.cssW + 'px'
     stage.style.height = next.cssH + 'px'
+    const resetLive = liveCv.width !== next.W || liveCv.height !== next.H
     for (const cv of [bgCv, staticCv, liveCv]) {
       if (cv.width !== next.W) cv.width = next.W
       if (cv.height !== next.H) cv.height = next.H
     }
     redrawBg()
     redrawStatic()
+    if (resetLive) restoreLiveAfterResize()
+  }
+
+  function restoreLiveAfterResize () {
+    if (!drawing) return
+    drawing.drawn = 0
+    drawing.predPatch = null
+    scheduleLive()
   }
 
   function resetView () {
@@ -289,8 +307,9 @@ export function createSketchSurface ({
 
   function clearLive () {
     rafPending = false
+    if (predCv) { predCv.width = 0; predCv.height = 0 }
     if (!liveCv.width || !liveCv.height) return
-    const ctx = liveCv.getContext('2d')
+    const ctx = getLiveCanvasContext(liveCv)
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, liveCv.width, liveCv.height)
   }
@@ -299,59 +318,26 @@ export function createSketchSurface ({
     rafPending = false
     const d = drawing
     if (!d || !d.pts.length || !liveCv.width || !liveCv.height) return
-    const ctx = liveCv.getContext('2d')
-    if (d.model?.dirty) {
-      d.model.dirty = false
-      d.drawn = 0
+    const ctx = getLiveCanvasContext(liveCv)
+    if (d.predPatch) restorePredictionPatch(ctx, d)
+    const isHl = d.tool === 'hl'
+    const from = isHl || d.geometryDirty || d.model?.dirty ? 0 : d.drawn
+    d.geometryDirty = false
+    if (d.model) d.model.dirty = false
+    if (from === 0) {
       ctx.setTransform(1, 0, 0, 1, 0, 0)
       ctx.clearRect(0, 0, liveCv.width, liveCv.height)
     }
     ctx.save()
-    ctx.setTransform(metrics.k, 0, 0, metrics.ky || metrics.k, 0, 0)
-    ctx.globalAlpha = d.tool === 'hl' ? 0.35 : 0.95
-    ctx.fillStyle = d.color
-    ctx.strokeStyle = d.color
-    ctx.lineCap = 'round'
-    ctx.lineJoin = 'round'
-    const hasQuad = typeof ctx.quadraticCurveTo === 'function'
-
-    if (d.pts.length === 1) {
-      const p0 = d.pts[0]
-      ctx.beginPath()
-      ctx.arc(p0.x, p0.y, liveWidth(d, p0) / 2, 0, Math.PI * 2)
-      ctx.fill()
-      d.lastMidX = p0.x
-      d.lastMidY = p0.y
-      d.drawn = 1
-      ctx.restore()
-      return
-    }
-
-    let i = Math.max(1, d.drawn)
-    if (d.drawn === 0) {
-      const p0 = d.pts[0]
-      ctx.beginPath()
-      ctx.arc(p0.x, p0.y, liveWidth(d, p0) / 2, 0, Math.PI * 2)
-      ctx.fill()
-      d.lastMidX = p0.x
-      d.lastMidY = p0.y
-    }
-    for (; i < d.pts.length; i++) {
-      const a = d.pts[i - 1], b = d.pts[i]
-      const mx = (a.x + b.x) * 0.5
-      const my = (a.y + b.y) * 0.5
-      ctx.lineWidth = (liveWidth(d, a) + liveWidth(d, b)) * 0.5
-      ctx.beginPath()
-      if (hasQuad) {
-        ctx.moveTo(d.lastMidX ?? a.x, d.lastMidY ?? a.y)
-        ctx.quadraticCurveTo(a.x, a.y, mx, my)
-      } else {
-        ctx.moveTo(a.x, a.y)
-        ctx.lineTo(b.x, b.y)
-      }
-      ctx.stroke()
-      d.lastMidX = mx
-      d.lastMidY = my
+    const ky = metrics.ky || metrics.k
+    ctx.setTransform(metrics.k, 0, 0, ky, 0, 0)
+    ctx.globalAlpha = isHl ? 0.35 : 1
+    ctx.fillStyle = ctx.strokeStyle = d.color
+    ctx.lineCap = ctx.lineJoin = 'round'
+    if (isHl) {
+      paintLiveHighlighter(ctx, d, typeof ctx.quadraticCurveTo === 'function')
+    } else {
+      paintLivePen(ctx, d, from, liveCv, () => (predCv ||= document.createElement('canvas')), metrics.k, ky)
     }
     d.drawn = d.pts.length
     ctx.restore()
@@ -363,13 +349,8 @@ export function createSketchSurface ({
     requestAnimationFrame(drawLive)
   }
 
-  function toPageXY (e, rect = stage.getBoundingClientRect()) {
-    const x = Math.max(0, Math.min(pageSize.w, ((e.clientX - rect.left) / Math.max(1, rect.width)) * pageSize.w))
-    const y = Math.max(0, Math.min(pageSize.h, ((e.clientY - rect.top) / Math.max(1, rect.height)) * pageSize.h))
-    const p = e.pointerType === 'pen' && Number.isFinite(e.pressure) && e.pressure > 0
-      ? Math.max(0.05, Math.min(1, e.pressure))
-      : 0.5
-    return { x, y, p }
+  function toPageXY (e, rect = stage.getBoundingClientRect(), toolName = 'pen') {
+    return eventToPagePoint(e, rect, pageSize.w, pageSize.h, toolName, true)
   }
 
   function emitHistory () {
@@ -473,7 +454,8 @@ export function createSketchSurface ({
   // 手写笔落下时清场（与 ink.js 对齐）：掌先落屏、笔后落时，作废已登记的触控指针
   // 及其未提交笔画/半途擦除/双指缩放，立即由笔接管，不必等手掌抬起
   function dropTouches (penId) {
-    for (const [id, p] of [...pointers]) if (p.touch) pointers.delete(id)
+    evictTouchPointers(pointers)
+    touchPan = null
     if (pinchNav) {
       cancelPinchRaf()
       pinchNav = null
@@ -493,7 +475,9 @@ export function createSketchSurface ({
   function onDown (e) {
     if (destroyed) return
     if (e.button && e.button !== 0) return
+    const storage = getStorage()
     if (e.pointerType === 'pen') {
+      recordPenSeen(storage)
       dropTouches(e.pointerId)
       penDown = true
     } else if (e.pointerType === 'touch' && penDown) return
@@ -501,6 +485,7 @@ export function createSketchSurface ({
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, touch: e.pointerType === 'touch' })
 
     if (pointers.size > 1) {
+      touchPan = null
       // 多指分支一律捕获：否则该指移出画布（如工具栏/把手）抬起时 pointerup 无处派发，pointers 永久残留
       try { eventTarget.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
       if (drawing || erasing) {
@@ -549,6 +534,28 @@ export function createSketchSurface ({
       return
     }
 
+    if (e.pointerType === 'touch' && !canPointerWrite('touch', storage, Date.now(), allowZoom)) {
+      e.preventDefault()
+      try { eventTarget.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
+      if (allowZoom) {
+        if (consumeAutoPenHint(storage)) window.toast?.('已自动切换为仅笔书写，手指可拖动画纸', 2600)
+        const hr = host.getBoundingClientRect()
+        touchPan = {
+          ptr: e.pointerId,
+          x0: e.clientX,
+          y0: e.clientY,
+          panX0: view.panX,
+          panY0: view.panY,
+          hostW: Math.max(1, host.clientWidth || hr.width || 300),
+          hostH: Math.max(1, host.clientHeight || hr.height || 400)
+        }
+      } else if (!fixedPenHintShown) {
+        fixedPenHintShown = true
+        window.toast?.('草稿当前仅支持笔写，可在粗细设置中允许手指书写', 3200)
+      }
+      return
+    }
+
     const rect = stage.getBoundingClientRect()
     if (allowZoom) {
       const pad = 4
@@ -566,7 +573,7 @@ export function createSketchSurface ({
     if (!t) return
     e.preventDefault()
     try { eventTarget.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
-    const pt = toPageXY(e, rect)
+    const pt = toPageXY(e, rect, t.tool)
 
     if (t.tool === 'eraser') {
       erasing = { ptr: e.pointerId, before: strokes.slice(), changed: false }
@@ -576,27 +583,23 @@ export function createSketchSurface ({
       return
     }
 
-    const width = strokeWidthForScale(t.tool, t.width || 2.5, metrics.cssPerUnit)
-    const isPen = e.pointerType === 'pen'
-    const sim = t.tool === 'pen' && !isPen
-    const pts = [pt]
-    const sl = streamlineFor({ tool: t.tool, pressure: isPen ? 1 : 0 })
-    const model = sim ? newModel(pts, width, sl) : null
-    drawing = {
+    drawing = beginStrokeState({
       ptr: e.pointerId,
+      pt,
       tool: t.tool,
       color: t.color,
-      width,
-      simPressure: sim,
-      vp: pt.p,
-      model,
-      pts,
-      drawn: 0,
-      minDist: sampleMinDist(metrics.cssPerUnit)
-    }
-    trackPenPressure(drawing, pt)
+      baseWidth: t.width || 2.5,
+      cssPerUnit: metrics.cssPerUnit,
+      pointerType: e.pointerType,
+      storage
+    })
     onDrawStateChange?.(true, { clientX: e.clientX, clientY: e.clientY })
-    scheduleLive()
+    if (e.pointerType === 'pen' && t.tool === 'pen') drawLive()
+    else scheduleLive()
+  }
+
+  function onRawPenMove (e) {
+    if (e.pointerType === 'pen' && drawing?.tool === 'pen' && drawing.ptr === e.pointerId) onMove(e)
   }
 
   function onMove (e) {
@@ -625,31 +628,36 @@ export function createSketchSurface ({
       }
       return
     }
+    if (touchPan && e.pointerId === touchPan.ptr) {
+      e.preventDefault()
+      const clamped = clampSketchPan({
+        panX: touchPan.panX0 + (e.clientX - touchPan.x0),
+        panY: touchPan.panY0 + (e.clientY - touchPan.y0),
+        zoom: view.zoom,
+        baseW: fit.baseW,
+        baseH: fit.baseH,
+        hostW: touchPan.hostW,
+        hostH: touchPan.hostH
+      })
+      view = { zoom: view.zoom, panX: clamped.panX, panY: clamped.panY }
+      const relScale = view.zoom / Math.max(0.01, settledZoom)
+      stage.style.transform = `translate3d(${view.panX.toFixed(2)}px, ${view.panY.toFixed(2)}px, 0) scale(${relScale.toFixed(5)})`
+      emitView()
+      return
+    }
     const t = getTool()
     if (erasing && e.pointerId === erasing.ptr) {
       e.preventDefault()
       moveCursor(e, t)
       onDrawMove?.({ clientX: e.clientX, clientY: e.clientY })
       const rect = stage.getBoundingClientRect()
-      const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : null
-      const list = events && events.length ? events : [e]
-      for (const ev of list) eraseAt(toPageXY(ev, rect), t)
+      for (const ev of coalescedSamples(e, false)) eraseAt(toPageXY(ev, rect, 'eraser'), t)
       return
     }
     if (!drawing || e.pointerId !== drawing.ptr) return
     e.preventDefault()
     onDrawMove?.({ clientX: e.clientX, clientY: e.clientY })
-    const rect = stage.getBoundingClientRect()
-    const events = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : null
-    const list = events && events.length ? events : [e]
-    for (const ev of list) {
-      const pt = toPageXY(ev, rect)
-      const prev = drawing.pts[drawing.pts.length - 1]
-      if (prev && Math.hypot(pt.x - prev.x, pt.y - prev.y) < drawing.minDist) continue
-      drawing.pts.push(pt)
-      if (drawing.model) feed(drawing.model, drawing.pts)
-      trackPenPressure(drawing, pt)
-    }
+    collectMoveSamples(drawing, e, stage.getBoundingClientRect(), pageSize.w, pageSize.h, true)
     scheduleLive()
   }
 
@@ -694,6 +702,11 @@ export function createSketchSurface ({
       return
     }
     pointers.delete(e.pointerId)
+    if (touchPan && e.pointerId === touchPan.ptr) {
+      touchPan = null
+      if (pointers.size === 0) suppressDrawUntilAllUp = false
+      return
+    }
 
     if (swipeNav && swipeNav.ids.includes(e.pointerId)) {
       const dx = swipeNav.lastX - swipeNav.x0
@@ -722,6 +735,7 @@ export function createSketchSurface ({
     }
 
     if (drawing && e.pointerId === drawing.ptr) {
+      appendReleasePoint(drawing, e, stage.getBoundingClientRect(), pageSize.w, pageSize.h, true)
       commitStroke()
     }
     if (pointers.size === 0) suppressDrawUntilAllUp = false
@@ -734,6 +748,7 @@ export function createSketchSurface ({
   const onBlurClean = () => {
     pointers.clear()
     penDown = false
+    touchPan = null
     swipeNav = null
     if (pinchNav) {
       cancelPinchRaf()
@@ -748,6 +763,7 @@ export function createSketchSurface ({
 
   eventTarget.addEventListener('pointerdown', onDown)
   eventTarget.addEventListener('pointermove', onMove)
+  eventTarget.addEventListener('pointerrawupdate', onRawPenMove)
   eventTarget.addEventListener('pointerup', onUp)
   eventTarget.addEventListener('pointercancel', onUp)
   eventTarget.addEventListener('lostpointercapture', onUp)
@@ -844,6 +860,7 @@ export function createSketchSurface ({
       pointers.clear()
       eventTarget.removeEventListener('pointerdown', onDown)
       eventTarget.removeEventListener('pointermove', onMove)
+      eventTarget.removeEventListener('pointerrawupdate', onRawPenMove)
       eventTarget.removeEventListener('pointerup', onUp)
       eventTarget.removeEventListener('pointercancel', onUp)
       eventTarget.removeEventListener('lostpointercapture', onUp)
@@ -852,10 +869,10 @@ export function createSketchSurface ({
       window.removeEventListener('pointercancel', onWindowClean)
       window.removeEventListener('blur', onBlurClean)
       document.removeEventListener?.('visibilitychange', onHiddenClean)
-      for (const cv of [bgCv, staticCv, liveCv, hlOff]) {
+      for (const cv of [bgCv, staticCv, liveCv, hlOff, predCv]) {
         if (cv) { cv.width = 0; cv.height = 0 }
       }
-      hlOff = null
+      hlOff = predCv = null
       stage.remove()
     }
   }

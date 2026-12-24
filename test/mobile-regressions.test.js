@@ -11,6 +11,7 @@ import { splitStroke } from '../mobile-web/js/mobile/ink-erase.mjs'
 import { makeLru } from '../mobile-web/js/mobile/lru-cache.mjs'
 import { groupRectsToBands } from '../mobile-web/js/mobile/bands.mjs'
 import * as inkLive from '../mobile-web/js/mobile/ink-live.mjs'
+import * as strokeInput from '../mobile-web/js/mobile/stroke-input.mjs'
 import * as inkRender from '../mobile-web/js/mobile/ink-render.mjs'
 import * as inkZoom from '../mobile-web/js/mobile/ink-zoom.mjs'
 import * as chapPrompt from '../mobile-web/js/mobile/chapter-prompt.mjs'
@@ -132,7 +133,7 @@ function uiHarness (name, expose, solace, sourceOverride) {
   const timers = new Map()
   const context = {
     window, document, console, generateRecordMd, parseRecordMd, splitStroke, makeLru, groupRectsToBands,
-    makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, offsetToItem, ...radialCore, ...inkLive, ...inkRender, ...inkZoom, ...chapPrompt,
+    makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, offsetToItem, ...radialCore, ...inkLive, ...strokeInput, ...inkRender, ...inkZoom, ...chapPrompt,
     pdfjsLib: {
       TextLayer: class {
         constructor ({ textContentSource }) {
@@ -469,6 +470,33 @@ async function navHarness (opts = {}) {
   }
   return { api: h.api, zooms, host, context: h.context, frame, timers: h.timers }
 }
+
+test('PDF 捏合落定时立即用笔，布局到达后按新页面坐标提交短笔', async () => {
+  const { api, frame } = await navHarness({ blank: true })
+  api.down(finger(1, 30, 50))
+  api.down(finger(2, 70, 50))
+  api.move(finger(1, 10, 50))
+  api.move(finger(2, 110, 50))
+  frame()
+  api.move(finger(1, -10, 60))
+  api.move(finger(2, 190, 60))
+  frame()
+  api.up(finger(1, -10, 60))
+  api.up(finger(2, 190, 60))
+  assert.equal(api.settling(), true)
+  const pen = (type, x, t) => ({
+    type, pointerType: 'pen', pointerId: 7, button: 0, clientX: x, clientY: 60,
+    timeStamp: t, pressure: 0.06, preventDefault () {}
+  })
+  api.down(pen('pointerdown', 50, 100))
+  api.move(pen('pointerrawupdate', 52, 108))
+  api.up(pen('pointerup', 54, 116))
+  assert.equal(api.strokes().length, 0, '旧页布局不能提交新笔')
+  api.fire('solace-ink-layout', { ...layout, w: 150, h: 150, cssW: 150, cssH: 150 })
+  assert.equal(api.strokes().length, 1, '落定期间的实体笔手势完整提交')
+  assert.equal(api.strokes()[0].pts.length, 9)
+  assert.equal(api.settling(), false)
+})
 
 test('双指纯平移：直接改滚动（横竖都能走），不进变换模式、不触发重渲染', async () => {
   const { api, zooms, host, frame } = await navHarness()
@@ -2594,7 +2622,8 @@ test('scratch-pad.js：把手显隐、轻点展开/退出标注收起、清空�
     MutationObserver: class { constructor (cb) { obsCb = cb } observe () {} },
     createSketchSurface: mockSurfaceFactory,
     ...sketchBg,
-    ...scratchCore
+    ...scratchCore,
+    ...strokeInput
   })
 
   // 确保所需按钮在 querySelector 可达
@@ -2712,7 +2741,7 @@ test('sketch-surface.js：allowZoom 下支持双指捏合缩放与拖拽、打�
     window: win, document: doc, console,
     requestAnimationFrame: fn => fn(),
     getStroke: () => [[0, 0], [1, 0], [1, 1]],
-    ...inkLive, splitStroke, ...inkRender, ...sketchBg, ...sketchZoom
+    ...inkLive, ...strokeInput, splitStroke, ...inkRender, ...sketchBg, ...sketchZoom
   })
   const surface = createSurface({
     host,
@@ -2813,7 +2842,7 @@ test('sketch-surface.js：横竖屏切换时纸张重新居中适应，且绘制
     window: win, document: doc, console,
     requestAnimationFrame: fn => fn(),
     getStroke: () => [[0, 0], [1, 0], [1, 1]],
-    ...inkLive, splitStroke, ...inkRender, ...sketchBg, ...sketchZoom
+    ...inkLive, ...strokeInput, splitStroke, ...inkRender, ...sketchBg, ...sketchZoom
   })
   const surface = createSurface({
     host,
@@ -2943,7 +2972,7 @@ test('board-editor.js：书写远离底栏时不闪动；邻近底栏连写期�
         resize () {}, resetView () {}, destroy () {}, renderThumbnail: () => 'data:image/jpeg;base64,AA=='
       }
     },
-    ...sketchBg, ...sketchZoom, ...boardTitle
+    ...sketchBg, ...sketchZoom, ...boardTitle, ...strokeInput
   })
 
   await mod.openBoardEditor(ID)
@@ -3084,7 +3113,7 @@ test('board-editor.js：openBoardEditor 防重入、写失败重排重试、关�
         resize () {}, resetView () {}, destroy () { destroySurfaceCalls++ }, renderThumbnail: () => 'data:image/jpeg;base64,AA=='
       }
     },
-    ...sketchBg, ...sketchZoom, ...boardTitle
+    ...sketchBg, ...sketchZoom, ...boardTitle, ...strokeInput
   })
 
   // 1. 并发连点 openBoardEditor：防重入只打开一次
@@ -3281,7 +3310,7 @@ test('scratch-pad.js：首次读盘整体保护 bg/size/strokes，存为画板�
         renderThumbnail: () => 'data:image/jpeg;base64,AA=='
       }
     },
-    ...sketchBg, ...scratchCore
+    ...sketchBg, ...scratchCore, ...strokeInput
   })
 
   const tab = byId.get('scratchTab')
@@ -3414,7 +3443,7 @@ test('scratch-pad.js：沉浸阅读态（非画笔态）下双指下滑直接呼
     CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
     MutationObserver: class { observe () {} },
     createSketchSurface: () => ({ setPage () {}, getPage: () => [], setBg () {}, setSize () {}, resize () {}, canUndo: () => false, canRedo: () => false }),
-    ...sketchBg, ...scratchCore
+    ...sketchBg, ...scratchCore, ...strokeInput
   })
 
   const tab = byId.get('scratchTab')
@@ -3907,7 +3936,7 @@ test('审查修复：小画板读盘前禁写、退出预览释放显存、返�
         destroy () { destroyCount++ }
       }
     },
-    ...sketchBg, ...scratchCore
+    ...sketchBg, ...scratchCore, ...strokeInput
   })
 
   // 打开草稿（首次 readScratch EIO 失败），落一笔再收起：不得覆盖或清空磁盘原草稿
@@ -4154,7 +4183,7 @@ function scratchVm (solaceOverrides = {}) {
         destroy () { h.destroyed++ }
       }
     },
-    ...sketchBg, ...scratchCore
+    ...sketchBg, ...scratchCore, ...strokeInput
   })
   h.tab = byId.get('scratchTab')
   h.panel = byId.get('scratchPanel')
@@ -4632,7 +4661,7 @@ test('下拉草稿阅读中收起保存成功不得销毁书写面，仅在退�
         destroy () { destroyCount++ }
       }
     },
-    ...sketchBg, ...scratchCore
+    ...sketchBg, ...scratchCore, ...strokeInput
   })
 
   // 打开草稿、落一笔，然后在阅读中收起抽屉（未关预览）
@@ -4751,7 +4780,7 @@ test('sketch-surface.js：掌先落屏、笔后落时，笔落下即清场接管
     window: win,
     document: { hidden: false, createElement: makeNode, addEventListener () {}, removeEventListener () {} },
     console, performance: { now: () => 1000 }, requestAnimationFrame: fn => fn(),
-    getStroke: () => [[0, 0], [1, 0], [1, 1]], splitStroke, ...inkLive, ...inkRender, ...sketchBg, ...sketchZoom
+    getStroke: () => [[0, 0], [1, 0], [1, 1]], splitStroke, ...inkLive, ...strokeInput, ...inkRender, ...sketchBg, ...sketchZoom
   })
   const surface = createSketchSurface({
     host, size: { w: 600, h: 800 },
@@ -4884,23 +4913,27 @@ test('ink：真压感的笔逐点记成稿压感链，活动折线按成稿公�
   const ctx = new Proxy({}, { get: () => () => {}, set: (_, k, v) => { if (k === 'lineWidth') widths.push(v); return true } })
   api.live().getContext = () => ctx
   const pen = (x, p) => ({ pointerId: 1, pointerType: 'pen', button: 0, clientX: x, clientY: 10, pressure: p, preventDefault () {} })
-  api.down(pen(10, 0.9))
-  api.move(pen(30, 0.1))
-  api.move(pen(50, 0.5))
+  api.down(pen(10, 0))
+  api.move(pen(30, 0.075))
+  api.move(pen(50, 0.152))
   // 采样入列即记下压感链：与成稿 easePenPressure 逐点相同
   const chain = []
   let prev = null
-  for (const p of [0.9, 0.1, 0.5]) { prev = inkLive.penPressureStep(prev, p); chain.push(prev) }
+  for (const p of [0, 0.075, 0.152]) { prev = inkLive.penPressureStep(prev, p, inkLive.LIGHT_PRESSURE_CURVE); chain.push(prev) }
   assert.deepEqual([...api.stroke().pts].map(pt => pt.f), chain)
-  assert.deepEqual(inkRender.easePenPressure([...api.stroke().pts], true).map(pt => pt.p), chain)
+  assert.deepEqual(inkRender.easePenPressure([...api.stroke().pts], true, inkLive.LIGHT_PRESSURE_CURVE).map(pt => pt.p), chain)
   // 每段折线的线宽 = 两端采样在成稿公式下的线宽的平均
   const w = api.stroke().width
   const lw = f => inkLive.liveWidth({ tool: 'pen', width: w, simPressure: false }, { f })
-  assert.deepEqual(widths, [(lw(chain[0]) + lw(chain[1])) * 0.5, (lw(chain[1]) + lw(chain[2])) * 0.5])
-  api.up(pen(50, 0.5))
+  const w01 = (lw(chain[0]) + lw(chain[1])) * 0.5
+  const w12 = (lw(chain[1]) + lw(chain[2])) * 0.5
+  assert.deepEqual(widths, [w01, lw(chain[1]), w01, w12, lw(chain[2])])
+  api.up({ ...pen(50.2, 0), type: 'pointerup' })
   // 链只活在落笔过程：落盘只有采样的 x / y / p
-  assert.deepEqual([...api.strokes()[0].pts], [10, 10, 0.9, 30, 10, 0.1, 50, 10, 0.5])
+  assert.deepEqual([...api.strokes()[0].pts].map(n => +n.toFixed(6)),
+    [10, 10, 0, 30, 10, 0.075, 50, 10, 0.152, 50.2, 10, 0.152])
   assert.equal(api.strokes()[0].lp, undefined)
+  assert.equal(api.strokes()[0].pressureCurve, inkLive.LIGHT_PRESSURE_CURVE)
 })
 
 test('sketch-surface：真压感的笔同样逐点记压感链，活动折线线宽与成稿公式一致（第七轮审查 P2）', () => {
@@ -4937,7 +4970,7 @@ test('sketch-surface：真压感的笔同样逐点记压感链，活动折线线
     window: { devicePixelRatio: 1, addEventListener () {}, removeEventListener () {} },
     document: { hidden: false, createElement: makeNode, addEventListener () {}, removeEventListener () {} },
     console, performance: { now: () => 1000 }, requestAnimationFrame: fn => fn(),
-    getStroke: () => [[0, 0], [1, 0], [1, 1]], splitStroke, ...inkLive, ...inkRender, ...sketchBg, ...sketchZoom
+    getStroke: () => [[0, 0], [1, 0], [1, 1]], splitStroke, ...inkLive, ...strokeInput, ...inkRender, ...sketchBg, ...sketchZoom
   })
   const surface = createSketchSurface({
     host, size: { w: 600, h: 800 },
@@ -4950,20 +4983,24 @@ test('sketch-surface：真压感的笔同样逐点记压感链，活动折线线
     preventDefault () {}, stopPropagation () {}
   })
   const fire = (type, x, y, pressure) => host.dispatchEvent(ev(type, x, y, pressure))
-  fire('pointerdown', 200, 200, 0.9)
-  fire('pointermove', 260, 220, 0.1)
-  fire('pointermove', 300, 230, 0.5)
-  fire('pointerup', 300, 230, 0.5)
+  fire('pointerdown', 200, 200, 0)
+  fire('pointermove', 260, 220, 0.075)
+  fire('pointermove', 300, 230, 0.152)
+  fire('pointerup', 300, 230, 0)
   const saved = surface.getPage()[0]
   const r6 = v => Math.round(v * 1e6) / 1e6 // 矩形换算有浮点尾差
-  assert.deepEqual([...saved.pts].map(r6), [200, 200, 0.9, 260, 220, 0.1, 300, 230, 0.5]) // 落盘只有 x / y / p
+  assert.deepEqual([...saved.pts].map(r6), [200, 200, 0, 260, 220, 0.075, 300, 230, 0.152])
+  assert.equal(saved.pressureCurve, inkLive.LIGHT_PRESSURE_CURVE)
   assert.equal(saved.pressure, 1)
   // 每段折线的线宽 = 两端采样在成稿公式下的线宽的平均（笔宽按缩放折算，取落盘的那一个）
-  const f0 = inkLive.penPressureStep(null, 0.9)
-  const f1 = inkLive.penPressureStep(f0, 0.1)
-  const f2 = inkLive.penPressureStep(f1, 0.5)
+  const f0 = inkLive.penPressureStep(null, 0, inkLive.LIGHT_PRESSURE_CURVE)
+  const f1 = inkLive.penPressureStep(f0, 0.075, inkLive.LIGHT_PRESSURE_CURVE)
+  const f2 = inkLive.penPressureStep(f1, 0.152, inkLive.LIGHT_PRESSURE_CURVE)
   const lw = f => inkLive.liveWidth({ tool: saved.tool, width: saved.width, simPressure: false }, { f })
-  assert.deepEqual(widths, [(lw(f0) + lw(f1)) * 0.5, (lw(f1) + lw(f2)) * 0.5])
+  assert.deepEqual(widths, [
+    (lw(f0) + lw(f1)) * 0.5, lw(f1),
+    (lw(f1) + lw(f2)) * 0.5, lw(f2)
+  ])
   surface.destroy()
 })
 
@@ -5276,4 +5313,57 @@ test('动效规范哨兵：缓动只写令牌、无过冲曲线；圆环盘与�
   }
   assert.ok(checked >= 12, `扫描到的带过渡/动画规则只有 ${checked} 条，选择器范围可能写窄了`)
   assert.deepEqual(gaps, [], '这些规则在减弱动效下仍会播')
+})
+
+test('M5 仅笔书写模式：自动检测手写笔后手指自动转为单指平滑滚动，支持模式切换与笔随时落屏接管', async () => {
+  const store = new Map()
+  const { api, context } = inkHarness({
+    readAnnotations: async () => ({ version: 1, pages: {} }),
+    writeAnnotations: async () => true
+  })
+  context.localStorage.getItem = k => store.has(k) ? store.get(k) : null
+  context.localStorage.setItem = (k, v) => store.set(k, String(v))
+  context.localStorage.removeItem = k => store.delete(k)
+
+  api.setup(layout)
+  await settle()
+  const host = api.host()
+  host.scrollLeft = 40
+  host.scrollTop = 100
+
+  // 1. 首次未检测到笔（auto 模式）：手指允许正常起笔书写
+  const touch = (x, y, id = 5) => ({ pointerId: id, pointerType: 'touch', button: 0, clientX: x, clientY: y, pressure: 0.5, preventDefault () {} })
+  const pen = (x, y, id = 1) => ({ pointerId: id, pointerType: 'pen', button: 0, clientX: x, clientY: y, pressure: 0.6, preventDefault () {} })
+  api.down(touch(20, 20))
+  api.move(touch(40, 30))
+  api.up(touch(40, 30))
+  assert.equal(api.strokes().length, 1, '未见过手写笔前 auto 模式允许手指书写')
+
+  // 2. 手写笔落屏写一笔：自动登记 penSeenAt
+  api.down(pen(10, 10))
+  api.move(pen(30, 15))
+  api.up(pen(30, 15))
+  assert.equal(api.strokes().length, 2)
+
+  // 3. 此时手指再次单指落屏滑动：不再产生笔迹，而是平滑驱动 #previewBody 滚动
+  api.down(touch(60, 80))
+  api.move(touch(50, 50)) // dx = -10, dy = -30 => scrollLeft = 50, scrollTop = 130
+  assert.equal(api.stroke(), null, '检测到笔后手指单指滑动不得产生新笔画')
+  assert.equal(host.scrollLeft, 50)
+  assert.equal(host.scrollTop, 130)
+
+  // 4. 手指仍在滚动中，手写笔随时落屏：立即中断手指滚屏并接管书写
+  api.down(pen(15, 25))
+  assert.equal(api.stroke()?.ptr, 1, '手写笔落下立即打断单指滚屏并起笔')
+  api.move(pen(35, 35))
+  api.up(pen(35, 35))
+  api.up(touch(50, 50))
+  assert.equal(api.strokes().length, 3)
+
+  // 5. 显式切为「始终允许」后，手指恢复可写
+  strokeInput.setTouchWriteMode('allow', context.localStorage)
+  api.down(touch(12, 40))
+  api.move(touch(28, 45))
+  api.up(touch(28, 45))
+  assert.equal(api.strokes().length, 4, '切换为 allow 后手指恢复可写')
 })

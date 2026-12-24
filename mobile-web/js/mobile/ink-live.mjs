@@ -1,7 +1,6 @@
 // 活动笔画的纯函数（INK-V2 §4），node 可单测。
 //
-// 落笔过程用原始采样画增量折线——不做任何平滑，线头恒贴最新采样（零滞后）；
-// 收笔后的最终轮廓才由 perfect-freehand 生成。这里定义活动折线的线宽规则
+// 活动笔迹增量描边，最终轮廓由 perfect-freehand 生成。这里定义两者共用的线宽规则
 // （liveWidth）与「有效采样 + 人造压感」状态机（newModel/feed，与库同款）。
 //
 // 线宽两端一致（第七轮审查修复）：逐点的压感与「压感 → 线宽」的换算，成稿与
@@ -26,17 +25,34 @@ export const STREAMLINE = Object.freeze({ pen: 0.1, other: 0.15 })
 export const PEN_PRESSURE = Object.freeze({
   floor: 0.24, // 轻压下限：最轻落笔（0.02）的线宽仍有标称的约 0.82 倍，不细成发丝
   smoothing: 0.30, // 压感一阶低通系数（Atrament pressureSmoothing = 0.3）
-  thinning: 0.38 // perfect-freehand 的 thinning：压感从 0 到 1，线宽从 0.62× 到 1.38×
+  thinning: 0.38, // 真手写笔 thinning：压感从 0 到 1，线宽从 0.62× 到 1.38×
+  fingerThinning: 0.19 // M4 手指/鼠标人造压感幅度减半：线宽 0.81×~1.19×，快写小字更平缓清晰
 })
 
-// 成稿压感链上的一环：raw 是采样自带的压感，prev 是上一环（链首传 null）。
-// 采样自带的压感先钳到 [0.02, 1]，过「下限 + 0.85 次幂」拉开中段，再低通
-// 滤掉硬件压感抖动。成稿（easePenPressure）与落笔过程（trackPenPressure）
-// 逐点调用，同一串采样得到同一条链
-export function penPressureStep (prev, raw) {
+// 真人书写样本的压区为 0.031–0.152。三处斜率让轻落笔、常用压力与强压力连续过渡。
+export const LIGHT_PRESSURE_CURVE = 1
+const LIGHT_CONTACT = { raw: 0.031, value: 0.031, slope: 1 }
+const FIRM_CONTACT = { raw: 0.152, value: 0.46, slope: 0.44 }
+const NORMAL_PRESSURE = { raw: 0.62, value: 0.62, slope: 1 }
+
+function remapLightPressure (raw) {
+  if (raw <= LIGHT_CONTACT.raw || raw >= NORMAL_PRESSURE.raw) return raw
+  const isLight = raw <= FIRM_CONTACT.raw
+  const start = isLight ? LIGHT_CONTACT : FIRM_CONTACT
+  const end = isLight ? FIRM_CONTACT : NORMAL_PRESSURE
+  const span = end.raw - start.raw
+  const t = (raw - start.raw) / span
+  // Hermite 插值使节点两侧的线宽变化率也一致。
+  return start.value + (end.value - start.value) * t * t * (3 - 2 * t) +
+    span * t * (1 - t) * (start.slope * (1 - t) - end.slope * t)
+}
+
+// 链首传 null。先按笔迹的曲线校准原始压力，再抬高轻压下限并执行一阶低通。
+export function penPressureStep (prev, raw, pressureCurve) {
   const { floor, smoothing } = PEN_PRESSURE
   const clamped = Math.min(1, Math.max(0.02, Number.isFinite(raw) ? raw : 0.5))
-  const mapped = floor + (1 - floor) * Math.pow(clamped, 0.85)
+  const input = pressureCurve === LIGHT_PRESSURE_CURVE ? remapLightPressure(clamped) : clamped
+  const mapped = floor + (1 - floor) * Math.pow(input, 0.85)
   return prev === null ? mapped : mapped - (mapped - prev) * smoothing
 }
 
@@ -45,7 +61,7 @@ export function penPressureStep (prev, raw) {
 // 落盘走 encodeStroke，只取采样的 x / y / p。人造压感的笔与荧光笔不用链
 export function trackPenPressure (s, pt) {
   if (s.tool !== 'pen' || s.simPressure) return
-  pt.f = s.lp = penPressureStep(s.lp ?? null, pt.p)
+  pt.f = s.lp = penPressureStep(s.lp ?? null, pt.p, s.pressureCurve)
 }
 
 // 按笔迹自身的标记判定输入类型（渲染可由数据重放）：有真压感的笔迹来自
@@ -135,18 +151,26 @@ export function feed (m, pts) {
 // 荧光笔恒为笔宽
 export function liveWidth (s, pt) {
   if (s.tool === 'hl') return s.width
-  const { thinning } = PEN_PRESSURE
-  const p = s.simPressure ? (pt.sp ?? s.vp ?? 0.5) : (pt.f ?? penPressureStep(null, pt.p))
+  const thinning = s.simPressure ? PEN_PRESSURE.fingerThinning : PEN_PRESSURE.thinning
+  const p = s.simPressure ? (pt.sp ?? s.vp ?? 0.5) : (pt.f ?? penPressureStep(null, pt.p, s.pressureCurve))
   return s.width * (1 - thinning + 2 * thinning * p)
 }
 
 /* ---- 采样 ---- */
 
-// 采样抽稀门限：相邻采样在屏幕上不足 0.5 CSS px 的不采。按屏幕像素而非
-// 固定页面单位——放大后一个页面单位变粗，固定门限会让慢速笔画出现折线
+// M4 自适应采样抽稀门限（页面单位）：
+// - 未传 baseWidth 时维持经典 0.5 CSS px / cssPerUnit
+// - 传入钢笔 baseWidth 时，笔越细、放大倍率越高则屏幕像素门限越小（下限 0.25 CSS px），
+//   保住 3~4mm 小字的急折角与微闭合圈结构
 export const SAMPLE_MIN_CSS_PX = 0.5
-export function sampleMinDist (cssPerUnit) {
-  return cssPerUnit > 0 ? SAMPLE_MIN_CSS_PX / cssPerUnit : 1
+export const SAMPLE_MIN_CSS_PX_FLOOR = 0.25
+export function sampleMinDist (cssPerUnit, baseWidth) {
+  if (!(cssPerUnit > 0)) return 1
+  if (!(baseWidth > 0)) return SAMPLE_MIN_CSS_PX / cssPerUnit
+  const widthFactor = Math.min(1, Math.max(0.5, baseWidth / 2.8))
+  const zoomFactor = cssPerUnit > 1 ? (1 / Math.min(1.5, Math.sqrt(cssPerUnit))) : 1
+  const cssPx = Math.max(SAMPLE_MIN_CSS_PX_FLOOR, Math.min(SAMPLE_MIN_CSS_PX, SAMPLE_MIN_CSS_PX * widthFactor * zoomFactor))
+  return cssPx / cssPerUnit
 }
 
 /* ---- 缩放折算（落笔粗细与橡皮半径） ---- */

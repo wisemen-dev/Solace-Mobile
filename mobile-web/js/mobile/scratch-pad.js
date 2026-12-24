@@ -2,6 +2,7 @@
 // 支持双指下滑直呼（阅读态）及顶栏/顶部安全区微光把手 #scratchTab 轻点/下拉/快甩，
 // 抽屉高度 22%~94% 自由拖拽（40%/60%/90% 三档轻磁吸，上推收起）、一键清空（5s 可撤销）与保存为独立画板。
 import { createSketchSurface } from './sketch-surface.js'
+import { mountTouchModeControl, clampToolWidth, isValidToolWidth, toolbarWidthBarPx, mountStrokeSliders, placeWritingPanel } from './stroke-input.mjs'
 import {
   BG_PATTERNS, BG_PATTERN_LABELS, BG_PAPER_IDS, BG_PAPERS,
   normalizeBg, paperPalette, adaptPenColorForPaper
@@ -64,7 +65,7 @@ try {
   if (raw.tool === 'pen' || raw.tool === 'eraser') toolMemo.tool = raw.tool
   if (raw.pen && typeof raw.pen.color === 'string') {
     const w = LEGACY_PEN_WIDTH_MAP[raw.pen.width] ?? raw.pen.width
-    if (PEN_WIDTHS.includes(w)) toolMemo.pen = { color: raw.pen.color, width: w }
+    if (isValidToolWidth('pen', w)) toolMemo.pen = { color: raw.pen.color, width: clampToolWidth('pen', w) }
   }
   if (raw.eraser && ERASER_SIZES.includes(raw.eraser.r)) toolMemo.eraser = { r: raw.eraser.r }
 } catch { /* 忽略 */ }
@@ -219,7 +220,7 @@ function initScratch () {
     } else {
       wl.className = 'ink-wl'
       wl.style.width = ''
-      wl.style.height = ([2, 3.5, 5][PEN_WIDTHS.indexOf(toolMemo.pen.width)] || 3) + 'px'
+      wl.style.height = toolbarWidthBarPx('pen', toolMemo.pen.width) + 'px'
     }
 
     const hasStrokes = !!(surface && surface.getPage().length)
@@ -249,12 +250,17 @@ function initScratch () {
   function buildWidthPop () {
     const ws = panel.querySelector('#scratchWidths')
     ws.innerHTML = ''
+    ws.classList.add('ink-pop-panel')
+    const presetRow = document.createElement('div')
+    presetRow.className = 'ink-width-presets'
     const isEraser = toolMemo.tool === 'eraser'
     const list = isEraser ? ERASER_SIZES : PEN_WIDTHS
     const cur = isEraser ? toolMemo.eraser.r : toolMemo.pen.width
+    const presetBtns = []
     list.forEach((w, i) => {
       const b = document.createElement('button')
-      b.className = 'ink-width' + (w === cur ? ' on' : '')
+      b.className = 'ink-width' + (Math.abs(w - cur) < 0.05 ? ' on' : '')
+      b.dataset.width = String(w)
       b.innerHTML = isEraser
         ? `<i class="ink-erase-dot" style="width:${[6, 10, 15, 21][i] || 12}px;height:${[6, 10, 15, 21][i] || 12}px"></i>`
         : `<i style="height:${[4, 6, 9][i] || 5}px"></i>`
@@ -265,8 +271,26 @@ function initScratch () {
         closePops()
         syncToolbarUI()
       })
-      ws.appendChild(b)
+      presetBtns.push(b)
+      presetRow.appendChild(b)
     })
+    ws.appendChild(presetRow)
+    const storage = typeof localStorage !== 'undefined' ? localStorage : null
+    if (!isEraser) {
+      mountStrokeSliders(ws, document, {
+        tool: 'pen',
+        color: toolMemo.pen.color,
+        width: toolMemo.pen.width,
+        presetButtons: presetBtns,
+        storage,
+        onWidthInput (nextW) {
+          toolMemo.pen.width = nextW
+          saveToolState()
+          syncToolbarUI()
+        }
+      })
+    }
+    mountTouchModeControl(ws, document, storage)
   }
 
   function buildBgPop () {
@@ -345,7 +369,11 @@ function initScratch () {
       const el = panel.querySelector('#scratchWidths')
       const willOpen = el.hidden
       closePops()
-      if (willOpen) { buildWidthPop(); el.hidden = false }
+      if (willOpen) {
+        buildWidthPop()
+        el.hidden = false
+        placeWritingPanel(el, window)
+      }
     })
     panel.querySelector('#btnScratchBg').addEventListener('click', () => {
       const el = panel.querySelector('#scratchBgPop')
@@ -710,6 +738,7 @@ function initScratch () {
   function wireGripGestures () {
     const grip = panel.querySelector('.scratch-grip')
     grip.addEventListener('pointerdown', (e) => {
+      closePops()
       if (!open) return
       e.preventDefault()
       e.stopPropagation()
@@ -871,6 +900,7 @@ function initScratch () {
   }
   const handleViewportChange = () => {
     if (!open) return
+    closePops()
     syncViewportLayout()
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => syncViewportLayout())

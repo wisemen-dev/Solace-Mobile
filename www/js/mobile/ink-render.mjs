@@ -9,7 +9,7 @@
 //    只叠在渲染宽 >5 设备像素的粗笔画上），无 shadowBlur 掉帧。
 // 线宽（压感链与「压感 → 线宽」的换算）不在本文件定义：与落笔过程共用
 // ink-live.mjs 的 PEN_PRESSURE / penPressureStep，抬笔时线宽不跳变。
-import { streamlineFor, penPressureStep, PEN_PRESSURE } from './ink-live.mjs'
+import { streamlineFor, penPressureStep, PEN_PRESSURE, LIGHT_PRESSURE_CURVE } from './ink-live.mjs'
 
 export function decodePts (s) {
   const step = s.pressure ? 3 : 2
@@ -24,14 +24,22 @@ export function decodePts (s) {
 }
 
 // 压感省空间：点的压力全为 0.5（手指/鼠标）时扁平存 [x,y]，否则存 [x,y,p]
-export function encodeStroke ({ tool, color, width, pts }) {
+export function encodeStroke ({ tool, color, width, pts, stabilizer, pressureCurve }) {
   const uniform = pts.every(pt => pt.p === 0.5)
   const flat = []
   for (const pt of pts) {
     flat.push(pt.x, pt.y)
     if (!uniform) flat.push(pt.p)
   }
-  return { tool, color, width, pressure: uniform ? 0 : 1, pts: flat }
+  const out = { tool, color, width, pressure: uniform ? 0 : 1, pts: flat }
+  if (tool === 'pen' && !uniform && pressureCurve !== undefined) out.pressureCurve = pressureCurve
+  const level = clampStabilizer(stabilizer)
+  if (tool === 'pen' && level !== STABILIZER_DEFAULT) {
+    out.stabilizer = level
+    // 保存原笔的尺度，让橡皮切出的短段沿用原来的稳定程度。
+    out.stabilizerScale = strokeScaleT(strokeArcLength(pts), width)
+  }
+  return out
 }
 
 // 真实纸笔与小字清晰度调优参数（参考 Saber 默认钢笔零削尖、Atrament 压感低通与下限）：
@@ -39,13 +47,15 @@ export function encodeStroke ({ tool, color, width, pts }) {
 // 落笔过程与成稿共用的线宽规则，定义在 ink-live.mjs 的 PEN_PRESSURE（活动折线
 // 的 liveWidth 与这里的 easePenPressure、strokeOpts 引用同一组值）
 export const PEN_TUNING = Object.freeze({
+  lightCurveUntaperedFactor: 18, // 细字实体回放中，短钩保留圆尾以覆盖释压后的末点
   shortStrokeFactor: 6.0,    // 总长 < 6×笔宽（小字笔画/点/短横）零削尖
   denoiseSkipFactor: 8.0,    // 总长 < 8×笔宽跳过三点平滑，保住小字折角与圈结构
-  taperStartMaxRatio: 0.06,  // 长笔画起笔收尖占总长上限（6%）
-  taperEndMaxRatio: 0.12,    // 长笔画收笔收尖占总长上限（12%）
+  taperStartMaxRatio: 0,     // M3：起笔不出锋（圆头与实时首点墨斑一致，消除抬笔缩头跳变）
+  taperEndMaxRatio: 0.075,   // M3：长笔画收笔微出锋占总长上限（7.5%，更克制自然）
   pressureFloor: PEN_PRESSURE.floor,       // 轻压下限（结合 thinning 保证最轻落笔仍 ≥ ~0.82× 标称笔宽）
   pressureSmoothing: PEN_PRESSURE.smoothing, // 压感一阶低通系数（Atrament pressureSmoothing = 0.3）
-  thinning: PEN_PRESSURE.thinning,         // 适度压感变化，兼顾笔锋与小字可读性
+  thinning: PEN_PRESSURE.thinning,         // 真压感适度粗细变化，兼顾笔锋与小字可读性
+  fingerThinning: PEN_PRESSURE.fingerThinning, // M4 手指/鼠标人造压感减半（落笔与成稿共用）
   smoothingShort: 0.34,      // 短笔画低平滑保字形结构
   smoothingLong: 0.56,       // 长笔画自然顺滑
   streamlinePenShort: 0.12,  // 短笔画紧贴笔尖减少圆角吞噬
@@ -54,6 +64,33 @@ export const PEN_TUNING = Object.freeze({
   streamlineSimLong: 0.26,
   featherMinDevicePx: 5.0    // 渲染设备像素宽 > 5px（2.5x 屏上 > 2 CSS px）才叠加外缘柔边，细字保持锐利黑度
 })
+
+// 没有稳定器字段的笔迹沿用历史参数。
+export const STABILIZER_DEFAULT = 35
+
+export function clampStabilizer (val) {
+  if (val == null) return STABILIZER_DEFAULT
+  const n = Number(val)
+  if (!Number.isFinite(n)) return STABILIZER_DEFAULT
+  return Math.max(0, Math.min(100, Math.round(n)))
+}
+
+export function strokeScaleT (length, width) {
+  return Math.max(0, Math.min(1, (length / width - 4) / 10))
+}
+
+// 稳定器只控制中心线插值。smoothing 是轮廓采样参数，仍按笔画尺度选择。
+export function resolveStabilizerTuning (level, hasTruePressure, scaleT = 1) {
+  const lv = clampStabilizer(level)
+  const smoothing = PEN_TUNING.smoothingShort + (PEN_TUNING.smoothingLong - PEN_TUNING.smoothingShort) * scaleT
+  const slShort = hasTruePressure ? PEN_TUNING.streamlinePenShort : PEN_TUNING.streamlineSimShort
+  const slLong = hasTruePressure ? PEN_TUNING.streamlinePenLong : PEN_TUNING.streamlineSimLong
+  const base = slShort + (slLong - slShort) * scaleT
+  const streamline = lv <= STABILIZER_DEFAULT
+    ? 0.02 + (base - 0.02) * lv / STABILIZER_DEFAULT
+    : base + (0.08 + 0.08 * scaleT) * (lv - STABILIZER_DEFAULT) / (100 - STABILIZER_DEFAULT)
+  return { smoothing, streamline }
+}
 
 function strokeArcLength (pts) {
   if (!Array.isArray(pts) || pts.length < 2) return 0
@@ -111,13 +148,13 @@ export function denoiseStrokePoints (pts, width = 2.8) {
 
 // 真压感的成稿压感链：逐点过 penPressureStep（与落笔过程 trackPenPressure 同一条链）。
 // 设压感下限防止小字轻落笔细成发丝，低通滤除硬件压感抖动避免忽粗忽细
-export function easePenPressure (pts, hasTruePressure) {
+export function easePenPressure (pts, hasTruePressure, pressureCurve) {
   if (!hasTruePressure || !Array.isArray(pts) || !pts.length) return pts
   const out = new Array(pts.length)
   let prev = null
   for (let i = 0; i < pts.length; i++) {
     const pt = pts[i]
-    prev = penPressureStep(prev, pt.p)
+    prev = penPressureStep(prev, pt.p, pressureCurve)
     out[i] = { x: pt.x, y: pt.y, p: prev }
   }
   return out
@@ -126,7 +163,7 @@ export function easePenPressure (pts, hasTruePressure) {
 // 按笔画尺度自适应计算起收笔出锋（参考 Saber 钢笔策略）：
 // 小字/短笔画（总长 < 6×笔宽）完全不收尖，避免点、短横、小撇被削成细针；
 // 较长笔画保留克制的出锋（起笔 ≤6%、收笔 ≤12% 总长）
-export function computeStrokeTaper (pts, width = 2.8) {
+export function computeStrokeTaper (pts, width = 2.8, pressureCurve) {
   const w = Math.max(0.2, Number(width) || 2.8)
   if (!Array.isArray(pts) || pts.length <= 2) return { startTaper: 0, endTaper: 0 }
   let total = 0
@@ -136,7 +173,10 @@ export function computeStrokeTaper (pts, width = 2.8) {
     total += d
     segs.push(d)
   }
-  if (total < w * PEN_TUNING.shortStrokeFactor) return { startTaper: 0, endTaper: 0 }
+  const untaperedFactor = pressureCurve === LIGHT_PRESSURE_CURVE
+    ? PEN_TUNING.lightCurveUntaperedFactor
+    : PEN_TUNING.shortStrokeFactor
+  if (total < w * untaperedFactor) return { startTaper: 0, endTaper: 0 }
   const avg = total / segs.length
   const tailN = Math.min(3, segs.length)
   let tailSum = 0
@@ -144,8 +184,10 @@ export function computeStrokeTaper (pts, width = 2.8) {
   const tailAvg = tailSum / tailN
   const flickBoost = avg > 1e-4 ? Math.min(1.5, Math.max(0.85, tailAvg / avg)) : 1
   return {
-    startTaper: Math.min(w * 0.9, total * PEN_TUNING.taperStartMaxRatio),
-    endTaper: Math.min(w * 2.0 * flickBoost, total * PEN_TUNING.taperEndMaxRatio)
+    startTaper: PEN_TUNING.taperStartMaxRatio > 0
+      ? Math.min(w * 0.9, total * PEN_TUNING.taperStartMaxRatio)
+      : 0,
+    endTaper: Math.min(w * 1.35 * flickBoost, total * PEN_TUNING.taperEndMaxRatio)
   }
 }
 
@@ -164,15 +206,14 @@ export function strokeOpts (s, pts = null) {
   const w = Math.max(0.2, Number(s.width) || 2.8)
   const len = pts ? strokeArcLength(pts) : w * 12
   // 笔画尺度因子 0（小字短笔）→ 1（常规长笔）：短笔画降低 smoothing/streamline 保小字细节
-  const scaleT = Math.max(0, Math.min(1, (len / w - 4) / 10))
-  const smoothing = PEN_TUNING.smoothingShort + (PEN_TUNING.smoothingLong - PEN_TUNING.smoothingShort) * scaleT
-  const slShort = s.pressure ? PEN_TUNING.streamlinePenShort : PEN_TUNING.streamlineSimShort
-  const slLong = s.pressure ? PEN_TUNING.streamlinePenLong : PEN_TUNING.streamlineSimLong
-  const streamline = slShort + (slLong - slShort) * scaleT
-  const { startTaper, endTaper } = pts ? computeStrokeTaper(pts, w) : { startTaper: 0, endTaper: 0 }
+  const scaleT = Number.isFinite(s.stabilizerScale)
+    ? Math.max(0, Math.min(1, s.stabilizerScale))
+    : strokeScaleT(len, w)
+  const { smoothing, streamline } = resolveStabilizerTuning(s.stabilizer, !!s.pressure, scaleT)
+  const { startTaper, endTaper } = pts ? computeStrokeTaper(pts, w, s.pressureCurve) : { startTaper: 0, endTaper: 0 }
   return {
     size: s.width,
-    thinning: PEN_TUNING.thinning,
+    thinning: s.pressure ? PEN_TUNING.thinning : PEN_TUNING.fingerThinning,
     smoothing,
     streamline,
     simulatePressure: !s.pressure,
@@ -258,7 +299,7 @@ export function createInkRenderer (getStroke) {
     let pts = decodePts(s)
     if (pts.length && s.tool !== 'hl') {
       pts = denoiseStrokePoints(pts, s.width)
-      pts = easePenPressure(pts, !!s.pressure)
+      pts = easePenPressure(pts, !!s.pressure, s.pressureCurve)
     }
     const rawPoly = pts.length ? getStroke(pts.map(p => [p.x, p.y, p.p]), strokeOpts(s, pts)) : []
     let outline = null
