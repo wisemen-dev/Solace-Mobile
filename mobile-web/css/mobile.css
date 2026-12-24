@@ -260,6 +260,11 @@ button,
    收敛对象是**重复**：同一支深色浮层在 5 处各自手写、同一支动作蓝 2 处、
    危险红 3 处写法不一——这类散落最容易在后续调色时改漏一处。 */
 :root {
+  /* 软出场缓动（v0.15.0 起，动效规范见 PORTING）：比 style.css 的 --ease-out-expo
+     柔和、不过冲，用于大面积滑移与柔和进场——阅读顶/底栏、正文内距、标注工具条
+     入场、长按光环、主题印记旋转、圆环盘的选中反馈。顶底栏与内距是状态型滑移，
+     进出对称、同用此令牌；层与盘的收场仍走 --ease-in-expo */
+  --ease-out-soft: cubic-bezier(0.22, 0.61, 0.36, 1);
   /* 阅读顶/底覆盖栏与按钮轻表面（跟随主题） */
   --bar-glass: color-mix(in srgb, var(--panel) 84%, transparent);
   --btn-surface: color-mix(in srgb, var(--card) 78%, transparent);
@@ -401,7 +406,7 @@ body,
   transform: scale(0.97);
 }
 .brand-mark {
-  transition: transform 320ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  transition: transform 320ms var(--ease-out-soft);
 }
 .brand.theme-spin .brand-mark {
   transform: rotate(172deg);
@@ -681,11 +686,11 @@ body.link-selecting .ink-text-layer { pointer-events: auto; user-select: none; -
   z-index: 12;
   transform: translate(-50%, -50%) scale(0.6);
   opacity: 0.78;
-  animation: lnk-ring-grow 160ms cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  animation: lnk-ring-grow 160ms var(--ease-out-soft) forwards;
 }
 .lnk-press-ring.armed {
   box-shadow: 0 0 18px var(--accent-soft);
-  animation: lnk-ring-pop 260ms cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  animation: lnk-ring-pop 260ms var(--ease-out-soft) forwards;
 }
 .lnk-press-ring[hidden] { display: none; }
 @keyframes lnk-ring-grow {
@@ -938,7 +943,7 @@ body.preview-immersive .chapter-prompt {
   -webkit-backdrop-filter: blur(14px) saturate(1.15);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
   transition: opacity 150ms var(--ease-out-expo);
-  animation: ink-bar-in 220ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  animation: ink-bar-in 220ms var(--ease-out-soft);
 }
 @keyframes ink-bar-in {
   from { opacity: 0; transform: translate(-50%, 10px); }
@@ -1170,6 +1175,11 @@ body.ink-pinch-unified .ink-text-layer {
 #docGrid:not(.spine-mode) .doc-card:not(.pile-card):hover {
   transform: none;
   box-shadow: var(--shadow-sm);
+}
+/* 书脊视图同理：桌面端「悬停抽书」的上浮与深投影在触屏上会粘滞在上一本点过的书上 */
+.spine-mode .doc-card:hover .doc-cover {
+  transform: none;
+  box-shadow: none;
 }
 #docGrid .doc-card:not(.pile-card):active {
   transform: scale(0.98);
@@ -1475,7 +1485,7 @@ body.ink-active #previewOverlay::after {
   border-radius: inherit;
   pointer-events: none;
   z-index: 40;
-  animation: ink-breathe 860ms cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  animation: ink-breathe 860ms var(--ease-out-soft) forwards;
 }
 @keyframes ink-breathe {
   0% {
@@ -1648,7 +1658,7 @@ body.ink-active #previewOverlay::after {
   backdrop-filter: blur(14px) saturate(1.15);
   -webkit-backdrop-filter: blur(14px) saturate(1.15);
   overflow: visible;
-  transition: transform 280ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 280ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  transition: transform 280ms var(--ease-out-soft), opacity 280ms var(--ease-out-soft);
 }
 .preview-foot {
   position: absolute;
@@ -1658,7 +1668,7 @@ body.ink-active #previewOverlay::after {
   backdrop-filter: blur(14px) saturate(1.15);
   -webkit-backdrop-filter: blur(14px) saturate(1.15);
   overflow: hidden;
-  transition: transform 280ms cubic-bezier(0.22, 0.61, 0.36, 1) 30ms, opacity 280ms cubic-bezier(0.22, 0.61, 0.36, 1) 30ms;
+  transition: transform 280ms var(--ease-out-soft) 30ms, opacity 280ms var(--ease-out-soft) 30ms;
 }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .preview-head,
@@ -1668,7 +1678,7 @@ body.preview-immersive .preview-head {
   transform: translateY(-40%);
   opacity: 0;
   pointer-events: none;
-  transition: transform 240ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 240ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  transition: transform 240ms var(--ease-out-soft), opacity 240ms var(--ease-out-soft);
 }
 body.preview-immersive .preview-foot,
 body.ink-active .preview-foot,
@@ -1676,16 +1686,16 @@ body.link-selecting .preview-foot {
   transform: translateY(40%);
   opacity: 0;
   pointer-events: none;
-  transition: transform 240ms cubic-bezier(0.22, 0.61, 0.36, 1), opacity 240ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  transition: transform 240ms var(--ease-out-soft), opacity 240ms var(--ease-out-soft);
 }
 /* 沉浸阅读区极小内距（竖屏与窄屏零内距满幅铺满）；
    非沉浸态为顶/底覆盖栏留出安全内距，与顶底栏同步平滑过渡避免正文瞬跳 */
 #previewBody {
   padding: 4px 8px;
-  transition: padding-top 280ms cubic-bezier(0.22, 0.61, 0.36, 1), padding-bottom 280ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  transition: padding-top 280ms var(--ease-out-soft), padding-bottom 280ms var(--ease-out-soft);
 }
 body.preview-immersive #previewBody {
-  transition: padding-top 240ms cubic-bezier(0.22, 0.61, 0.36, 1), padding-bottom 240ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  transition: padding-top 240ms var(--ease-out-soft), padding-bottom 240ms var(--ease-out-soft);
 }
 @media (orientation: portrait), (max-width: 899.98px) {
   #previewBody { padding: 0; }
@@ -1725,6 +1735,13 @@ body.preview-immersive .imm-progress.lit { opacity: 0.9; }
   .ink-fab,
   .chapter-prompt,
   .imm-progress { transition: none; }
+  /* 状态规则的优先级压过上面几条，须点名再压一次——否则沉浸/标注/选词态下
+     顶底栏的退场与正文内距照常播（第七轮审查） */
+  body.preview-immersive .preview-head,
+  body.preview-immersive .preview-foot,
+  body.ink-active .preview-foot,
+  body.link-selecting .preview-foot,
+  body.preview-immersive #previewBody { transition: none; }
 }
 
 /* ---------- 侧边翻页表冠滚轮（dial.js） ----------
@@ -2911,22 +2928,24 @@ body.scratch-open #btnInkFab {
     0 0 0 1px rgba(255, 255, 255, 0.08);
   opacity: 0;
   transform: scale(0.8);
-  transition: transform 160ms cubic-bezier(0.2, 0.9, 0.3, 1.06), opacity 140ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  /* 开盘出场不带过冲（动效规范：不用弹性 overshoot）；淡入与盘内反馈同走软出场 */
+  transition: transform 160ms var(--ease-out-expo), opacity 140ms var(--ease-out-soft);
   will-change: transform, opacity;
 }
 .radial-wheel.is-open {
   opacity: 1;
   transform: scale(1);
 }
+/* 收盘与选中后的离场：加速离场（动效规范：收场 --ease-in-expo） */
 .radial-wheel.is-closing {
   opacity: 0;
   transform: scale(0.86);
-  transition: transform 120ms ease-out, opacity 110ms ease-out;
+  transition: transform 120ms var(--ease-in-expo), opacity 110ms var(--ease-in-expo);
 }
 .radial-wheel.is-committed {
   opacity: 0;
   transform: scale(1.06);
-  transition: transform 130ms ease-out, opacity 120ms ease-out;
+  transition: transform 130ms var(--ease-in-expo), opacity 120ms var(--ease-in-expo);
 }
 .radial-svg {
   display: block;
@@ -2950,7 +2969,7 @@ body.scratch-open #btnInkFab {
 }
 .radial-sector {
   fill: transparent;
-  transition: fill 115ms ease;
+  transition: fill 115ms var(--ease-out-soft);
 }
 .radial-sector.is-active {
   fill: var(--radial-sector-fill);
@@ -2961,7 +2980,7 @@ body.scratch-open #btnInkFab {
   stroke-width: 2.4;
   stroke-linecap: round;
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity 120ms var(--ease-out-soft);
 }
 .radial-arc.is-active {
   opacity: 0.95;
@@ -2987,7 +3006,7 @@ body.scratch-open #btnInkFab {
   align-items: center;
   justify-content: center;
   color: rgba(232, 234, 238, 0.76);
-  transition: transform 130ms cubic-bezier(0.22, 0.61, 0.36, 1), color 115ms ease, filter 115ms ease;
+  transition: transform 130ms var(--ease-out-soft), color 115ms var(--ease-out-soft), filter 115ms var(--ease-out-soft);
 }
 .radial-icon.is-active {
   color: #ffffff;
@@ -3012,7 +3031,7 @@ body.scratch-open #btnInkFab {
   height: 6px;
   border-radius: 50%;
   border: 1.2px solid rgba(255, 255, 255, 0.34);
-  transition: opacity 115ms ease, transform 115ms ease;
+  transition: opacity 115ms var(--ease-out-soft), transform 115ms var(--ease-out-soft);
 }
 .radial-wheel.has-active .radial-hub-dot {
   opacity: 0;
@@ -3026,7 +3045,7 @@ body.scratch-open #btnInkFab {
   color: rgba(246, 247, 249, 0.96);
   opacity: 0;
   transform: scale(0.86);
-  transition: opacity 115ms ease, transform 115ms ease;
+  transition: opacity 115ms var(--ease-out-soft), transform 115ms var(--ease-out-soft);
 }
 .radial-hub-label::after {
   content: '';
@@ -3082,6 +3101,9 @@ body.scratch-open #btnInkFab {
   .settings-row input[type='checkbox'],
   .settings-row input[type='checkbox']::before { transition: none; }
   .radial-icon.is-active { transform: none; }
+  /* 收盘/选中离场的状态规则优先级高于 .radial-wheel，同上点名压掉 */
+  .radial-wheel.is-closing,
+  .radial-wheel.is-committed { transition: none; }
 }
 
 /* ---------- Android 15 edge-to-edge / 手势条安全区 ----------

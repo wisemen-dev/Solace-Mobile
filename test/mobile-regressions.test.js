@@ -17,6 +17,7 @@ import * as chapPrompt from '../mobile-web/js/mobile/chapter-prompt.mjs'
 import * as sketchBg from '../mobile-web/js/mobile/sketch-bg.mjs'
 import * as sketchZoom from '../mobile-web/js/mobile/sketch-zoom.mjs'
 import * as scratchCore from '../mobile-web/js/mobile/scratch-core.mjs'
+import * as radialCore from '../mobile-web/js/mobile/radial-core.mjs'
 import * as boardTitle from '../mobile-web/js/mobile/board-title.mjs'
 
 const ID = '00000000-0000-4000-8000-000000000001'
@@ -48,7 +49,7 @@ const stubStyle = () => {
   }
 }
 
-function uiHarness (name, expose, solace) {
+function uiHarness (name, expose, solace, sourceOverride) {
   const elements = new Map()
   class Element {
     constructor (id = '') {
@@ -123,14 +124,15 @@ function uiHarness (name, expose, solace) {
   window.toast = () => {}
   window.matchMedia = () => ({ matches: false, addEventListener () {} })
   const document = {
-    body: new Element(), getElementById: element, createElement: () => new Element(), addEventListener () {},
+    body: new Element(), getElementById: element, createElement: () => new Element(),
+    createElementNS: () => new Element(), addEventListener () {},
     querySelector: selector => selector.startsWith('#') ? element(selector.slice(1)) : null
   }
   let timerSeq = 0
   const timers = new Map()
   const context = {
     window, document, console, generateRecordMd, parseRecordMd, splitStroke, makeLru, groupRectsToBands,
-    makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, offsetToItem, ...inkLive, ...inkRender, ...inkZoom, ...chapPrompt,
+    makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, offsetToItem, ...radialCore, ...inkLive, ...inkRender, ...inkZoom, ...chapPrompt,
     pdfjsLib: {
       TextLayer: class {
         constructor ({ textContentSource }) {
@@ -152,7 +154,8 @@ function uiHarness (name, expose, solace) {
     },
     Event: class { constructor (type) { this.type = type } }
   }
-  const source = readFileSync(new URL(`../mobile-web/js/mobile/${name}.js`, import.meta.url), 'utf8')
+  // sourceOverride：模块的 import 不是单行时（通用剥离规则只认单行），由调用方先剥好再传入
+  const source = (sourceOverride ?? readFileSync(new URL(`../mobile-web/js/mobile/${name}.js`, import.meta.url), 'utf8'))
     .replace(/^import .+\r?\n/gm, '')
   const api = runInNewContext(`${source}\n;(${expose})`, context)
   return { api, element, context, timers }
@@ -191,7 +194,7 @@ function inkHarness (solace) {
     settling() { return settling }, settle() { return settle }, snap() { return snapCv }, layout() { return lastLayout },
     gesture() { return gestureCv }, canvas() { return pdfCanvas }, staticCv() { return staticCv },
     relayout() { applyLayout(lastLayout); redrawStatic() }, scrolled() { onScroll() }, fire(type, detail) { window.dispatchEvent(new CustomEvent(type, { detail })) },
-    flushSave, retry() {syncBookToDoc(lastLayout.docId)}, enter() { setActive(true) },
+    flushSave, retry() {syncBookToDoc(lastLayout.docId)}, enter() { setActive(true) }, exit() { setActive(false) },
     state() { return {book, dirty, pendingWrite, loadedDoc} }
   })`, solace)
 }
@@ -808,8 +811,7 @@ test('布局事件落在沉浸过渡窗口里：跟随循环不退场，墨迹�
   const { api, frame } = await navHarness()
   let rect = { left: 18, top: 18, width: 100, height: 100 }
   api.canvas().getBoundingClientRect = () => rect
-  api.body.classList.add('imm-resize') // 进/出沉浸后的 900ms 窗口
-  api.fire('solace-preview-follow', {}) // immersive.js 的过渡跟随脉冲：ink.js 起一段逐帧跟随
+  api.fire('solace-preview-follow', {}) // immersive.js 的过渡跟随脉冲：ink.js 起一段逐帧跟随（700ms 窗口）
   api.fire('solace-ink-layout', { ...layout })
   assert.equal(api.layerEl().style.top, '18px')
   rect = { left: 18, top: 0, width: 100, height: 100 } // 内距过渡中：画布上移 18
@@ -4119,7 +4121,8 @@ function scratchVm (solaceOverrides = {}) {
   win.innerWidth = 1000; win.innerHeight = 1400
   win.toast = () => {}
   const h = {
-    win, overlay, timers: [], reads: 0, writes: [], destroyed: 0, surfaceStrokes: [], surfaceCfg: null
+    win, overlay, timers: [], reads: 0, writes: [], destroyed: 0, surfaceStrokes: [], surfaceCfg: null,
+    clock: 1000 // performance.now() 的替身：手势用例按需拨动
   }
   win.solace = {
     readScratch: async () => {
@@ -4137,7 +4140,7 @@ function scratchVm (solaceOverrides = {}) {
     localStorage: { getItem: () => null, setItem () {} },
     setTimeout: (fn) => { h.timers.push(fn); return h.timers.length },
     clearTimeout () {},
-    performance: { now: () => 1000 },
+    performance: { now: () => h.clock },
     CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
     MutationObserver: class { observe () {} },
     createSketchSurface: (cfg) => {
@@ -4155,6 +4158,7 @@ function scratchVm (solaceOverrides = {}) {
   })
   h.tab = byId.get('scratchTab')
   h.panel = byId.get('scratchPanel')
+  h.grip = gripNode
   h.open = () => {
     h.tab.dispatchEvent({ type: 'pointerdown', pointerId: 1, clientX: 500, clientY: 60, preventDefault () {}, stopPropagation () {} })
     h.tab.dispatchEvent({ type: 'pointerup', pointerId: 1, clientX: 500, clientY: 60 })
@@ -4828,6 +4832,8 @@ test('六项打磨回归：主题改点软件名、书架去粘滞 hover、沉�
   // ⑥ 书架卡片禁用粘滞 :hover 抬升，改由 :active 按压反馈
   assert.match(cssSrc, /#docGrid\s+\.pile-card:hover\s+\.pile-stack\s*\{\s*transform:\s*none;\s*\}/, '书架书堆须屏蔽粘滞 :hover 抬升')
   assert.match(cssSrc, /\.doc-card:not\(\.pile-card\):hover\s*\{\s*box-shadow:\s*var\(--shadow-sm\);\s*\}/, '封面卡须清除粘滞 :hover 阴影加深')
+  // 书脊视图漏了同一类屏蔽（第七轮审查 P3）：桌面端「悬停抽书」的上浮与深投影在触屏上会粘滞
+  assert.match(cssSrc, /\.spine-mode\s+\.doc-card:hover\s+\.doc-cover\s*\{\s*transform:\s*none;\s*box-shadow:\s*none;\s*\}/, '书脊视图须屏蔽粘滞 :hover 抽书')
 
   // ④ 沉浸顶底栏柔和过渡（±40% + 280/240ms）与三段式标注光环（0% opacity:0 渐入）
   assert.match(cssSrc, /body\.preview-immersive\s+\.preview-head\s*\{[^}]*translateY\(-40%\)/, '沉浸顶栏应收敛为 -40% 柔和滑出')
@@ -4863,4 +4869,411 @@ test('阅读页长按圆环交互盘：顶栏隐藏 ☰ 工具簇、返回键优
   const iRadial = bootSrc.indexOf('window.__radialClose?.()')
   const iScratch = bootSrc.indexOf('window.__scratchClose?.()')
   assert.ok(iRadial > 0 && iScratch > 0 && iRadial < iScratch, 'boot.mjs 返回键优先级：__radialClose 须排在 __scratchClose 之前')
+})
+
+test('ink：真压感的笔逐点记成稿压感链，活动折线按成稿公式取线宽（第七轮审查 P2，抬笔不变粗）', async () => {
+  const { api } = inkHarness({
+    readAnnotations: async () => ({ version: 1, pages: {} }),
+    writeAnnotations: async () => {}
+  })
+  api.setup(layout)
+  await settle()
+  api.pick('pen')
+  // 活动画布上下文只记每次描边用的线宽
+  const widths = []
+  const ctx = new Proxy({}, { get: () => () => {}, set: (_, k, v) => { if (k === 'lineWidth') widths.push(v); return true } })
+  api.live().getContext = () => ctx
+  const pen = (x, p) => ({ pointerId: 1, pointerType: 'pen', button: 0, clientX: x, clientY: 10, pressure: p, preventDefault () {} })
+  api.down(pen(10, 0.9))
+  api.move(pen(30, 0.1))
+  api.move(pen(50, 0.5))
+  // 采样入列即记下压感链：与成稿 easePenPressure 逐点相同
+  const chain = []
+  let prev = null
+  for (const p of [0.9, 0.1, 0.5]) { prev = inkLive.penPressureStep(prev, p); chain.push(prev) }
+  assert.deepEqual([...api.stroke().pts].map(pt => pt.f), chain)
+  assert.deepEqual(inkRender.easePenPressure([...api.stroke().pts], true).map(pt => pt.p), chain)
+  // 每段折线的线宽 = 两端采样在成稿公式下的线宽的平均
+  const w = api.stroke().width
+  const lw = f => inkLive.liveWidth({ tool: 'pen', width: w, simPressure: false }, { f })
+  assert.deepEqual(widths, [(lw(chain[0]) + lw(chain[1])) * 0.5, (lw(chain[1]) + lw(chain[2])) * 0.5])
+  api.up(pen(50, 0.5))
+  // 链只活在落笔过程：落盘只有采样的 x / y / p
+  assert.deepEqual([...api.strokes()[0].pts], [10, 10, 0.9, 30, 10, 0.1, 50, 10, 0.5])
+  assert.equal(api.strokes()[0].lp, undefined)
+})
+
+test('sketch-surface：真压感的笔同样逐点记压感链，活动折线线宽与成稿公式一致（第七轮审查 P2）', () => {
+  const src = readFileSync(new URL('../mobile-web/js/mobile/sketch-surface.js', import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replace(/^export /gm, '')
+  const widths = []
+  const ctx = new Proxy({}, {
+    get: (_, k) => k === 'canvas' ? {} : () => {},
+    set: (_, k, v) => { if (k === 'lineWidth') widths.push(v); return true }
+  })
+  const makeCanvas = () => ({
+    className: '', width: 0, height: 0, style: stubStyle(),
+    getContext: () => ctx,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 600, bottom: 800, width: 600, height: 800 })
+  })
+  const makeNode = (tag) => {
+    if (tag === 'canvas') return makeCanvas()
+    const listeners = new Map()
+    return {
+      tag, className: '', style: stubStyle(), children: [],
+      clientWidth: 600, clientHeight: 800,
+      appendChild (c) { this.children.push(c); return c },
+      append (...cs) { this.children.push(...cs) },
+      remove () {},
+      addEventListener (t, fn) { const a = listeners.get(t) || []; a.push(fn); listeners.set(t, a) },
+      removeEventListener () {},
+      dispatchEvent (e) { for (const fn of listeners.get(e.type) || []) fn(e) },
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 600, bottom: 800, width: 600, height: 800 })
+    }
+  }
+  const host = makeNode('div')
+  const { createSketchSurface } = runInNewContext(src + '; ({ createSketchSurface })', {
+    window: { devicePixelRatio: 1, addEventListener () {}, removeEventListener () {} },
+    document: { hidden: false, createElement: makeNode, addEventListener () {}, removeEventListener () {} },
+    console, performance: { now: () => 1000 }, requestAnimationFrame: fn => fn(),
+    getStroke: () => [[0, 0], [1, 0], [1, 1]], splitStroke, ...inkLive, ...inkRender, ...sketchBg, ...sketchZoom
+  })
+  const surface = createSketchSurface({
+    host, size: { w: 600, h: 800 },
+    bg: { pattern: 'blank', paper: 'white', spacing: 24 },
+    getTool: () => ({ tool: 'pen', color: '#000', width: 2.5 }),
+    allowZoom: true, allowSwipePage: false // 缩放态下指针事件挂在 host 上
+  })
+  const ev = (type, x, y, pressure) => ({
+    type, pointerId: 2, pointerType: 'pen', button: 0, clientX: x, clientY: y, pressure,
+    preventDefault () {}, stopPropagation () {}
+  })
+  const fire = (type, x, y, pressure) => host.dispatchEvent(ev(type, x, y, pressure))
+  fire('pointerdown', 200, 200, 0.9)
+  fire('pointermove', 260, 220, 0.1)
+  fire('pointermove', 300, 230, 0.5)
+  fire('pointerup', 300, 230, 0.5)
+  const saved = surface.getPage()[0]
+  const r6 = v => Math.round(v * 1e6) / 1e6 // 矩形换算有浮点尾差
+  assert.deepEqual([...saved.pts].map(r6), [200, 200, 0.9, 260, 220, 0.1, 300, 230, 0.5]) // 落盘只有 x / y / p
+  assert.equal(saved.pressure, 1)
+  // 每段折线的线宽 = 两端采样在成稿公式下的线宽的平均（笔宽按缩放折算，取落盘的那一个）
+  const f0 = inkLive.penPressureStep(null, 0.9)
+  const f1 = inkLive.penPressureStep(f0, 0.1)
+  const f2 = inkLive.penPressureStep(f1, 0.5)
+  const lw = f => inkLive.liveWidth({ tool: saved.tool, width: saved.width, simPressure: false }, { f })
+  assert.deepEqual(widths, [(lw(f0) + lw(f1)) * 0.5, (lw(f1) + lw(f2)) * 0.5])
+  surface.destroy()
+})
+
+/* ===== 第七轮代码审查回归（v0.15.0，2026-12-23） ===== */
+
+test('ink：进出标注都派发 solace-preview-follow——底部内距的 280ms 过渡里墨迹层要跟着画布走', async () => {
+  const { api } = inkHarness({
+    readAnnotations: async () => ({ version: 1, pages: {} }),
+    writeAnnotations: async () => true
+  })
+  api.setup(layout)
+  let fired = 0
+  api.window().addEventListener('solace-preview-follow', () => { fired++ })
+  api.exit()
+  await settle()
+  api.enter()
+  assert.equal(fired, 2, '退出与进入各派发一次')
+})
+
+// 圆环盘模块加载时找到 #previewOverlay / #previewBody 即自动挂监听，处理函数与状态
+// 都包在 initRadialMenu() 里——用例靠真实派发指针事件驱动，只读状态经文本锚点注入的
+// 测试钩子取出。它的 import 是多行的，先手工剥掉再进同一个桩
+function radialHarness () {
+  const ANCHOR = '  const resetAll = () => {'
+  const raw0 = readFileSync(new URL('../mobile-web/js/mobile/radial-menu.js', import.meta.url), 'utf8')
+    .replace(/^import \{[\s\S]*?\} from '\.\/radial-core\.mjs'\r?\n/m, '')
+  assert.ok(raw0.includes(ANCHOR), 'radial-menu.js 的注入锚点变了，测试钩子需要跟着挪')
+  const raw = raw0.replace(ANCHOR,
+    '  window.__radialTest = { sector: () => active && active.sector, run: (id) => ITEM_BY_ID[id].run() }\n' + ANCHOR)
+  const h = uiHarness('radial-menu', '0', undefined, raw)
+  h.context.window.innerWidth = 1120
+  h.context.window.innerHeight = 708
+  h.body = h.element('previewBody')
+  h.fire = (el, type, init = {}) => {
+    const e = { type, pointerId: 1, pointerType: 'touch', clientX: 560, clientY: 354, button: 0, ...init }
+    el.dispatchEvent(e)
+    return e
+  }
+  h.press = () => { h.fire(h.body, 'pointerdown'); for (const fn of [...h.timers.values()]) fn() } // 长按 320ms 到点
+  h.test = h.context.window.__radialTest
+  return h
+}
+
+test('圆环盘被返回键收盘后，开盘那根指针的抬手仍归圆盘消费——不漏给 mobile.js 当成横滑翻页（第七轮审查 P2）', () => {
+  const h = radialHarness()
+  h.press()
+  assert.equal(h.context.window.radialOpen, true)
+  h.fire(h.context.window, 'pointermove', { clientX: 480 }) // 滑向左扇区（横移 80px）
+  assert.equal(h.test.sector(), 'left')
+  assert.equal(h.context.window.__radialClose(), true) // 手指还按着，另一只手按了返回键
+  assert.equal(h.context.window.radialOpen, false)
+  const up = h.fire(h.context.window, 'pointerup', { clientX: 480 })
+  assert.equal(up.__consumedByRadial, true, '收盘后的抬手必须仍被消费')
+  // 消费只认那根指针：下一根指针的抬手不受影响
+  h.fire(h.body, 'pointerdown', { pointerId: 2 })
+  assert.equal(h.fire(h.context.window, 'pointerup', { pointerId: 2 }).__consumedByRadial, undefined)
+  // 失焦/关预览走 resetAll 必须清空 trackedPtr：切回前台后复用同一 pointerId（如手写笔/鼠标 id=1）不得被误吞
+  h.press()
+  h.context.window.dispatchEvent({ type: 'blur' })
+  assert.equal(h.context.window.radialOpen, false)
+  assert.equal(h.fire(h.context.window, 'pointerup', { pointerId: 1 }).__consumedByRadial, undefined, 'blur 复位后同 id 的下次抬手不应被消费')
+})
+
+test('圆环盘「笔记」是直达不是切换：笔记面板已开时再选不会把它关掉（第七轮审查 P3）', () => {
+  const h = radialHarness()
+  let clicks = 0
+  h.element('btnNotes').click = () => { clicks++ }
+  h.element('notesPanel').hidden = false
+  h.test.run('bottom')
+  assert.equal(clicks, 0, '面板已开：不再点开关')
+  h.element('notesPanel').hidden = true
+  h.test.run('bottom')
+  assert.equal(clicks, 1)
+})
+
+// 把手手势：按下后依次拨到各 (纵坐标, 时钟) 再抬手
+function tabGesture (moves, { releaseAt, release = 'pointerup' } = {}) {
+  const h = scratchVm()
+  const ev = (type, y) => h.tab.dispatchEvent({ type, pointerId: 1, clientX: 500, clientY: y, preventDefault () {}, stopPropagation () {} })
+  ev('pointerdown', 60)
+  for (const [y, clock] of moves) { h.clock = clock; ev('pointermove', y) }
+  h.clock = releaseAt ?? h.clock
+  ev(release, moves.length ? moves[moves.length - 1][0] : 60)
+  return h
+}
+
+test('草稿把手：没到 24px 跟手门槛的快速下甩（12–23px）也展开；同样位移慢慢拖、甩完停顿再抬手、被取消，都不展开（第七轮审查 P3）', () => {
+  // 快甩 16px（一帧之内）：展开到最小高度 22%
+  const fast = tabGesture([[76, 1000]])
+  assert.equal(fast.panel.hidden, false, '快甩应展开')
+  assert.equal(fast.panel.style.height, `${Math.round(1400 * 0.22)}px`)
+  // 同样 16px 走了 100ms：是慢拖不是甩，不展开
+  assert.equal(tabGesture([[76, 1100]]).panel.hidden, true, '慢拖 16px 不展开')
+  // 不足 12px 的移动在点按容差内：走轻点，展开到上次的高度（60%），不是按甩展开
+  const tiny = tabGesture([[71, 1000]])
+  assert.equal(tiny.panel.hidden, false)
+  assert.equal(tiny.panel.style.height, '840px', '11px 仍是轻点')
+  // 甩得快、但抬手前停了 200ms：速度已过期
+  assert.equal(tabGesture([[76, 1000]], { releaseAt: 1200 }).panel.hidden, true, '甩完停顿再抬手不算甩')
+  // 系统取消：不展开
+  assert.equal(tabGesture([[76, 1000]], { release: 'pointercancel' }).panel.hidden, true, '取消不展开')
+  // 过了 24px 门槛的慢拖照旧展开
+  assert.equal(tabGesture([[90, 1100]]).panel.hidden, false, '拉出 30px 展开')
+  // 拉出 ≥24px（已进入跟手拖拽）但在 320ms 内推回起点附近想取消：不得误当成轻点展开
+  assert.equal(tabGesture([[95, 1020], [65, 1060]]).panel.hidden, true, '拉出后推回起点附近应取消而非当轻点展开')
+})
+
+test('草稿抽屉底缘拖条：拖动被系统取消或抓取丢失时退回拖动前的高度，不照取消事件的坐标收起（第七轮审查 P3）', () => {
+  const drag = (release, { pauseMs = 0, endY = 100 } = {}) => {
+    const h = scratchVm()
+    h.open() // 轻点展开到 60%：840px
+    assert.equal(h.panel.style.height, '840px')
+    const ev = (type, y) => h.grip.dispatchEvent({ type, pointerId: 2, clientX: 500, clientY: y, preventDefault () {}, stopPropagation () {} })
+    ev('pointerdown', 1000)
+    for (const y of [900, 500, endY]) { h.clock += 16; ev('pointermove', y) }
+    assert.equal(h.panel.style.height, `${endY}px`, '拖动中跟手')
+    h.clock += pauseMs
+    ev(release, endY)
+    return h
+  }
+  for (const type of ['pointercancel', 'lostpointercapture']) {
+    const h = drag(type)
+    assert.equal(h.panel.hidden, false, `${type}：抽屉仍开着`)
+    assert.equal(h.panel.style.height, '840px', `${type}：退回拖动前的高度`)
+  }
+  // 对照：在同一位置正常松手 = 上推收起
+  assert.equal(drag('pointerup').panel.hidden, true)
+  // 快速上推到 25%（350px < 32%）后停顿 300ms 再松手：速度已过期，应留在 25% 而非被旧负速度误收起
+  const paused = drag('pointerup', { pauseMs: 300, endY: 350 })
+  assert.equal(paused.panel.hidden, false, '上推到 25% 停顿后再松手不应被旧速度误收起')
+  assert.equal(paused.panel.style.height, '350px')
+})
+
+test('拖选中翻页/换书：作废旧页拖选时一并收起「已选 N 字」浮标、停掉边缘滚动（第七轮审查 P3）', async () => {
+  const h = uiHarness('link', `({
+    setup(d) {
+      lastLayout = d
+      layer = document.createElement('div')
+      window.linkSelecting = true
+      ensureTray(); tray.hidden = false
+    },
+    beginDrag(ptr, page, docId) {
+      dragSel = { ptr, a: 2, b: 8, page: String(page), docId }
+      window.linkDragging = true
+      showDragHudText(50, 50, '已选 6 字')
+      dragLastPtr = { x: 50, y: 50, speed: 6 }
+      edgeScrollRaf = 1
+    },
+    hud() { return !!dragHudEl && dragHudEl.hidden },
+    edge() { return { raf: edgeScrollRaf, last: dragLastPtr } },
+    flip(d) { lastLayout = d },
+    rebuild(d) { return buildLayer(d) }
+  })`, linkSolace)
+  h.api.setup({ docId: 'doc', page: 1 })
+  // ① buildLayer 对账（翻页触发重建）
+  h.api.beginDrag(1, 1, 'doc')
+  await h.api.rebuild({ docId: 'doc', page: 2, pageObj: {} }).catch(() => {})
+  assert.equal(h.api.hud(), true, '翻页重建后浮标应收起')
+  assert.deepEqual({ ...h.api.edge() }, { raf: 0, last: null }, '边缘滚动应停掉')
+  // ② 重建的异步窗口内：页码不符的 move 作废拖选时同样收尾
+  h.api.beginDrag(2, 1, 'doc')
+  h.api.flip({ docId: 'doc', page: 3, pageObj: {} })
+  h.element('previewBody').dispatchEvent({ type: 'pointermove', pointerId: 2, clientX: 50, clientY: 50 })
+  assert.equal(h.api.hud(), true, 'move 作废拖选后浮标应收起')
+  assert.deepEqual({ ...h.api.edge() }, { raf: 0, last: null })
+})
+
+test('拖选浮标的字数只有一处算法：不计空白，边缘滚动自动续选与手动拖动同口径（第七轮审查 P3）', () => {
+  const src = readFileSync(new URL('../mobile-web/js/mobile/link.js', import.meta.url), 'utf8')
+  // 去空白的算法只出现在 dragCharCount 里；边缘滚动不再按偏移差直接数字
+  assert.equal((src.match(/replace\(\/\\s\+\/g, ''\)/g) || []).length, 1)
+  assert.doesNotMatch(src, /updateDragHud\([^()\n]*Math\.abs\(dragSel\.b - dragSel\.a\)/)
+  assert.equal((src.match(/updateDragHud\((?:cur|e)\.[a-zA-Z]+, (?:cur|e)\.[a-zA-Z]+, dragCharCount\(dragSel\.a, dragSel\.b\)\)/g) || []).length, 3)
+  const h = uiHarness('link', `({
+    setup(d, entry) { lastLayout = d; if (entry) textCache.set(d.docId + ':' + d.page, entry) },
+    count(a, b) { return dragCharCount(a, b) }
+  })`, linkSolace)
+  h.api.setup({ docId: 'doc', page: 1 }, { pageText: 'ab cd\nef gh', spans: [] })
+  assert.equal(h.api.count(0, 11), 8, '不计空格与换行')
+  assert.equal(h.api.count(11, 0), 8, '端点颠倒同值')
+  assert.equal(h.api.count(2, 3), 0, '只选中空白')
+  // 本页文本还没读出来：退回偏移差
+  h.api.setup({ docId: 'doc', page: 2 }, null)
+  assert.equal(h.api.count(2, 8), 6)
+})
+
+test('link：失焦兜底——长按/拖选/手柄拖拽/双指滚动进行中失焦或切后台，进行中的手势全部复位，待确认选区保留（第七轮审查 P3）', () => {
+  const toasts = []
+  const raw = readFileSync(new URL('../mobile-web/js/mobile/link.js', import.meta.url), 'utf8')
+  // 把 document 上的 visibilitychange 监听交到手上（桩的 addEventListener 不记监听）
+  const h = uiHarness('link', `({
+    setup(d, entry) {
+      lastLayout = d
+      layer = document.createElement('div')
+      dragBar = document.createElement('div')
+      window.linkSelecting = true
+      ensureTray(); tray.hidden = false
+      textCache.set(d.docId + ':' + d.page, entry)
+    },
+    stage() {
+      press = { id: 7, x: 10, y: 10 }
+      pressTimer = setTimeout(() => {}, 250)
+      selPtrs.set(7, { x: 10, y: 10 }); selPtrs.set(8, { x: 20, y: 20 }); selScroll = { x: 15, y: 15 }
+      flick = { id: 9, x: 0, y: 0 }; flickScrolled = true
+      dragSel = { ptr: 1, a: 2, b: 6, page: String(lastLayout.page), docId: lastLayout.docId }
+      window.linkDragging = true
+      dragLastPtr = { x: 50, y: 50, speed: 6 }; edgeScrollRaf = 1
+      showDragHudText(10, 10, '已选 4 字')
+      showPressRing(10, 10, true)
+    },
+    stageHandle() {
+      dragPending = { page: lastLayout.page, a: 2, b: 5, text: '旧文字', hint: { item: 0, char: 0 }, color: 0 }
+      handleDrag = { end: 'b', ptr: 3, docId: lastLayout.docId, page: String(lastLayout.page) }
+    },
+    state() {
+      return {
+        dragging: window.linkDragging, dragSel: !!dragSel, handle: !!handleDrag, press: !!press, timer: pressTimer !== null,
+        ptrs: selPtrs.size, scroll: !!selScroll, flick: !!flick, hud: dragHudEl.hidden, ring: pressRingEl.hidden,
+        edge: edgeScrollRaf === 0 && dragLastPtr === null, pending: dragPending
+      }
+    }
+  })`, { ...linkSolace, readNoteLinks: async () => ({ version: 1, records: {} }) },
+  "document.addEventListener = (t, fn) => { if (t === 'visibilitychange') window.__onVisibility = fn }\n" + raw)
+  h.context.window.toast = m => toasts.push(m)
+  h.api.setup({ docId: 'doc', page: 1 }, PAGE_TEXT)
+  const CLEAN = { dragging: false, dragSel: false, handle: false, press: false, timer: false, ptrs: 0, scroll: false, flick: false, hud: true, ring: true, edge: true }
+  // ① 窗口失焦（切后台、拉通知栏、切分屏）
+  h.api.stage()
+  h.api.stageHandle()
+  h.context.window.dispatchEvent({ type: 'blur' })
+  const st = { ...h.api.state() }
+  const { pending, ...rest } = st
+  assert.deepEqual(rest, CLEAN)
+  assert.equal(pending.text, 'cde', '手柄拖到一半被打断：text 按 a/b 重算（D3），待确认选区保留')
+  // ② 页面转后台（visibilitychange）
+  h.api.stage()
+  h.context.document.hidden = true
+  h.context.window.__onVisibility()
+  const st2 = { ...h.api.state() }
+  const { pending: p2, ...rest2 } = st2
+  assert.deepEqual(rest2, { ...CLEAN, handle: false })
+  // 页面转回前台不触发复位（留给进行中的手势）
+  h.api.stage()
+  h.context.document.hidden = false
+  h.context.window.__onVisibility()
+  assert.equal(h.api.state().dragSel, true, '回到前台不作废进行中的拖选')
+})
+
+// 朴素扫描样式表：去注释后按花括号配对切块，产出「选择器 → 声明」。reduced 为真时
+// 只收 prefers-reduced-motion 块里的规则，为假时只收块外的（@keyframes 不进）
+function cssRules (css, { reduced = false } = {}) {
+  const out = []
+  const walk = (text, inReduced) => {
+    let i = 0
+    while (i < text.length) {
+      const open = text.indexOf('{', i)
+      if (open < 0) break
+      const prelude = text.slice(i, open).trim()
+      let depth = 1
+      let j = open + 1
+      while (j < text.length && depth) { if (text[j] === '{') depth++; else if (text[j] === '}') depth--; j++ }
+      const body = text.slice(open + 1, j - 1)
+      if (prelude.startsWith('@')) {
+        if (!prelude.startsWith('@keyframes')) walk(body, inReduced || /prefers-reduced-motion:\s*reduce/.test(prelude))
+      } else if (inReduced === reduced) {
+        for (const sel of prelude.split(',')) out.push({ sel: sel.replace(/\s+/g, ' ').trim(), decl: body.replace(/\s+/g, ' ').trim() })
+      }
+      i = j
+    }
+  }
+  walk(css.replace(/\/\*[\s\S]*?\*\//g, ''), false)
+  return out
+}
+
+test('动效规范哨兵：缓动只写令牌、无过冲曲线；圆环盘与顶底栏每条带过渡/动画的规则都被 reduced-motion 块按选择器压住（第七轮审查）', () => {
+  const css = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
+  // ① 字面曲线只许出现在令牌定义处，且不过冲（后两个控制点落在 [0, 1]）
+  const literals = [...css.matchAll(/cubic-bezier\(([^)]*)\)/g)]
+  assert.equal(literals.length, 1, `字面曲线只应有一处（令牌定义）：${literals.map(m => m[0]).join(' ')}`)
+  assert.match(css, /--ease-out-soft:\s*cubic-bezier\(0\.22, 0\.61, 0\.36, 1\);/)
+  for (const m of literals) {
+    const n = m[1].split(',').map(Number)
+    assert.ok(n[2] >= 0 && n[2] <= 1 && n[3] >= 0 && n[3] <= 1, `过冲曲线：${m[0]}`)
+  }
+  // ② 时长后面不跟缓动关键字。存量豁免只有三处：摘录跳回的 lnk-flash（ease-in-out，
+  //    PORTING 动效规范列明的既有行为）与工具簇 reduced-motion 块里的两处 150ms ease
+  const keywords = [...css.matchAll(/[\d.]+m?s\s+(linear|ease-out|ease-in-out|ease-in|ease)(?![\w-])/g)].map(m => m[1])
+  assert.deepEqual(keywords, ['ease-in-out', 'ease', 'ease'], '缓动关键字只应剩存量豁免的三处')
+  // ③ 圆环盘进出用对令牌：开盘不过冲的出场、收盘与选中离场加速离场、盘内选中反馈软出场
+  const rules = new Map(cssRules(css).map(r => [r.sel, r.decl]))
+  assert.match(rules.get('.radial-wheel'), /transition: transform 160ms var\(--ease-out-expo\), opacity 140ms var\(--ease-out-soft\);/)
+  for (const sel of ['.radial-wheel.is-closing', '.radial-wheel.is-committed']) {
+    assert.match(rules.get(sel), /transition: transform \d+ms var\(--ease-in-expo\), opacity \d+ms var\(--ease-in-expo\);/, sel)
+  }
+  // ④ reduced-motion：这几组选择器里凡是带过渡或动画的规则，都要有一条同名选择器的
+  //    transition/animation: none 落在 reduce 块里（状态规则优先级更高，只写基础选择器压不住）。
+  //    .radial-* 要含带状态类的选择器（.radial-wheel.is-closing）：字符类里漏了点号的话它们扫不到
+  const reduced = cssRules(css, { reduced: true })
+  const still = (prop) => new Set(reduced.filter(r => new RegExp(`(^|;)\\s*${prop}:\\s*none\\b`).test(r.decl)).map(r => r.sel))
+  const noTransition = still('transition')
+  const noAnimation = still('animation')
+  const watched = /^(?:\.radial-[\w.-]+|\.preview-(?:head|foot)|body\.[\w-]+ \.preview-(?:head|foot)|#previewBody|body\.[\w-]+ #previewBody|\.brand-mark|\.lnk-press-ring(?:\.armed)?|body\.ink-active #previewOverlay::after|\.ink-toolbar)$/
+  const gaps = []
+  let checked = 0
+  for (const r of cssRules(css)) {
+    if (!watched.test(r.sel)) continue
+    if (/(?:^|;)\s*transition:\s*[^;]*\dm?s/.test(r.decl) && !noTransition.has(r.sel)) gaps.push(`${r.sel} → transition`)
+    if (/(?:^|;)\s*animation:\s*[^;]*\dm?s/.test(r.decl) && !noAnimation.has(r.sel)) gaps.push(`${r.sel} → animation`)
+    checked++
+  }
+  assert.ok(checked >= 12, `扫描到的带过渡/动画规则只有 ${checked} 条，选择器范围可能写窄了`)
+  assert.deepEqual(gaps, [], '这些规则在减弱动效下仍会播')
 })

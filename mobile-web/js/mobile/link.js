@@ -134,13 +134,14 @@ function applyLayout (d) {
   layer.style.setProperty('--scale-factor', String(d.cssW / d.baseW))
 }
 
-/* ---- 沉浸/resize 过渡跟随（2026-11-13 bug1） ----
-   沉浸切换的 padding 过渡（0↔18px，200ms）期间画布位置每帧都在动，而本层
-   是静态绝对定位、只在重渲染后的 layout 事件里同步一次（重渲染还要等
-   220ms 定时器 + 异步渲染）——中间数百毫秒标记带会漂离文字。跟随窗口内
-   每帧按画布视觉盒重设层位置（带坐标是层内相对值，层贴住画布即全部对齐）；
-   新 layout 落地（applyLayout 已给权威值）即停。immersive.js 在切换与
-   resize 时派发 solace-preview-follow */
+/* ---- 沉浸/内距过渡跟随（2026-11-13 bug1） ----
+   进出沉浸、进出标注与选词时顶底栏让位，#previewBody 的上下内距走 280ms/240ms
+   过渡（时长见 mobile.css），期间画布位置每帧都在动；而本层是静态绝对定位、
+   只在重渲染完成后的 layout 事件里同步一次（重渲染是异步的）——中间数百毫秒
+   标记带会漂离文字。跟随窗口内每帧按画布视觉盒重设层位置（带坐标是层内相对
+   值，层贴住画布即全部对齐）；新 layout 落地（applyLayout 已给权威值）即停。
+   solace-preview-follow 由 immersive.js（切换、resize）、ink.js（进出标注）与本
+   模块的选词开关派发 */
 let followRaf = 0
 let followUntil = 0
 function syncLayerToCanvas () {
@@ -152,8 +153,7 @@ function syncLayerToCanvas () {
   const cr = pdfCanvas.getBoundingClientRect()
   layer.style.left = (cr.left - hr.left + host.scrollLeft) + 'px'
   layer.style.top = (cr.top - hr.top + host.scrollTop) + 'px'
-  // 沉浸进出时 canvas 的 width/height 走 300ms 过渡，而文本层宽/字体比例
-  // 已跳到终值——只贴 left/top 会让摘录带右缘按终态比例绘制（真机可漂
+  // 沉浸进出时画布的显示尺寸有一段过渡，而文本层宽/字体比例已跳到终值——只贴 left/top 会让摘录带右缘按终态比例绘制（真机可漂
   // ~36px）。把整层按 canvas 当前/终态尺寸临时缩放，带与文字一起跟手；
   // applyLayout 落地时清掉 transform
   const baseW = layer.offsetWidth
@@ -196,6 +196,10 @@ async function buildLayer (d) {
   if (dragSel && (dragSel.docId !== d.docId || String(dragSel.page) !== String(d.page))) {
     dragSel = null
     window.linkDragging = false
+    // 手指旁的「已选 N 字」浮标与边缘滚动随之收起：抬手事件可能很晚才到（另一只手
+    // 点底栏翻页时，拖选的那根手指还按着），不收会一直挂在翻过去的新页上
+    hideDragHud()
+    stopEdgeScroll()
   }
   await loadLinks(d.docId)
   if (seq !== buildSeq) return
@@ -1195,6 +1199,15 @@ function updateDragHud (x, y, count) {
   showDragHudText(x, y, `已选 ${count} 字`)
 }
 
+// 拖选浮标的实时字数：选中区间里不计空白字符的个数（手动拖动与边缘滚动自动
+// 续选共用）。按偏移差直接数会把换行、词间空白也算进去，滚动续选时字数会跳
+function dragCharCount (a, b) {
+  const entry = lastLayout && textCache.get(`${lastLayout.docId}:${lastLayout.page}`)
+  const lo = Math.min(a, b)
+  const hi = Math.max(a, b)
+  return entry ? entry.pageText.slice(lo, hi).replace(/\s+/g, '').length : hi - lo
+}
+
 function hideDragHud () {
   if (dragHudEl) dragHudEl.hidden = true
 }
@@ -1240,7 +1253,7 @@ function maybeEdgeScroll (clientX, clientY) {
         const anchor = rowAnchorForOffset(off)
         if (anchor) { dragRowY = anchor.y; dragRowH = anchor.h }
         renderMarkers(lastLayout)
-        updateDragHud(cur.x, cur.y, Math.abs(dragSel.b - dragSel.a))
+        updateDragHud(cur.x, cur.y, dragCharCount(dragSel.a, dragSel.b))
       }
     }
     edgeScrollRaf = requestAnimationFrame(step)
@@ -1338,11 +1351,11 @@ bodyEl?.addEventListener('pointerdown', (e) => {
   const { x, y } = { x: e.clientX, y: e.clientY }
   const pid = e.pointerId
   // 记下按下时的布局：长按窗口内翻了页或改了缩放（另一指点托盘 ‹/›、底栏
-  // 缩放钮不经本容器的 pointerdown，清不掉这个定时器），400ms 后的坐标属于
+  // 缩放钮不经本容器的 pointerdown，清不掉这个定时器），250ms 后的坐标属于
   // 旧布局，不得拿去新页上建拖选（第六轮审查 P3）
   const layoutAtPress = lastLayout
   press = { id: pid, x, y }
-  // 100ms 起展示预备光环，250ms 点亮激活并加强振动反馈（比原 400ms 更灵敏且可见）
+  // 90ms（PRE_RING_DELAY_MS）起展示预备光环，250ms（LONG_PRESS_MS）点亮激活并加强振动反馈
   clearTimeout(preRingTimer)
   preRingTimer = setTimeout(() => {
     preRingTimer = null
@@ -1426,6 +1439,8 @@ bodyEl?.addEventListener('pointermove', (e) => {
     if (dragSel.docId !== lastLayout.docId || String(dragSel.page) !== String(lastLayout.page)) {
       dragSel = null
       window.linkDragging = false
+      hideDragHud()
+      stopEdgeScroll()
       return
     }
     // 行锚吸附：垂直位移不足 0.6 行高时用行锚 y 命中（微偏/快滑不跳行），
@@ -1452,11 +1467,7 @@ bodyEl?.addEventListener('pointermove', (e) => {
         }
       }
       // 手指旁实时浮显「已选 N 字」
-      const entry = textCache.get(`${lastLayout.docId}:${lastLayout.page}`)
-      const lo = Math.min(dragSel.a, dragSel.b)
-      const hi = Math.max(dragSel.a, dragSel.b)
-      const charCount = entry ? entry.pageText.slice(lo, hi).replace(/\s+/g, '').length : (hi - lo)
-      updateDragHud(e.clientX, e.clientY, charCount)
+      updateDragHud(e.clientX, e.clientY, dragCharCount(dragSel.a, dragSel.b))
       // rAF 节流：renderMarkers 重切 span 足够轻，但不随 move 事件频率跑
       if (!dragRaf) {
         dragRaf = requestAnimationFrame(() => {
@@ -1466,11 +1477,7 @@ bodyEl?.addEventListener('pointermove', (e) => {
       }
     } else if (dragHudEl && !dragHudEl.hidden) {
       // 尚未跨字时浮标仍跟手微移，保持明确处于拖选态
-      const entry = textCache.get(`${lastLayout.docId}:${lastLayout.page}`)
-      const lo = Math.min(dragSel.a, dragSel.b)
-      const hi = Math.max(dragSel.a, dragSel.b)
-      const charCount = entry ? entry.pageText.slice(lo, hi).replace(/\s+/g, '').length : (hi - lo)
-      updateDragHud(e.clientX, e.clientY, charCount)
+      updateDragHud(e.clientX, e.clientY, dragCharCount(dragSel.a, dragSel.b))
     }
     maybeEdgeScroll(e.clientX, e.clientY)
     return
@@ -1590,6 +1597,32 @@ const onLostCapture = (e) => {
   onSelCancel(e)
 }
 bodyEl?.addEventListener('lostpointercapture', onLostCapture, true)
+
+// 失焦兜底（第七轮审查 P3）：长按 / 拖选 / 手柄拖拽 / 双指滚动进行中切后台、拉下
+// 通知栏、切分屏，指针事件可能不再送达（没有 up / cancel）。残留的 linkDragging
+// 让位标记会让 mobile.js 一直不翻页，selPtrs 里的残指会让下一根手指被当成第二指
+// 进双指滚动。与 onSelCancel 同语义：进行中的手势作废，待确认选区与选集保留
+// （与 ink.js / sketch-surface 的失焦兜底对齐）
+function resetGestures () {
+  clearTimeout(pressTimer)
+  pressTimer = null
+  hidePressRing()
+  hideDragHud()
+  stopEdgeScroll()
+  press = null
+  selPtrs.clear()
+  selScroll = null
+  flick = null
+  flickScrolled = false
+  if (handleDrag) settleHandleAdjust() // D3：被打断同样重算，半调状态收尾 + 重放手柄
+  if (dragSel) {
+    dragSel = null
+    window.linkDragging = false
+    if (lastLayout) renderMarkers(lastLayout)
+  }
+}
+window.addEventListener('blur', resetGestures)
+document.addEventListener?.('visibilitychange', () => { if (document.hidden) resetGestures() })
 // 系统长按菜单（复制/分享）：选词与拖选期间全部抑制
 bodyEl?.addEventListener('contextmenu', (e) => {
   if (window.linkSelecting || window.linkDragging) e.preventDefault()

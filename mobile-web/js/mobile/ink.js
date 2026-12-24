@@ -25,7 +25,7 @@ import { getStroke } from '../../vendor/perfect-freehand.js'
 import { askConfirm } from '../dialog.js'
 import { jumpPage } from './page-jump.mjs'
 import { splitStroke } from './ink-erase.mjs'
-import { STREAMLINE, newModel, feed, liveWidth, sampleMinDist, strokeWidthForScale, eraserRadiusForScale, boxFor, boxContains, clipBox, growBox } from './ink-live.mjs'
+import { STREAMLINE, newModel, feed, trackPenPressure, liveWidth, sampleMinDist, strokeWidthForScale, eraserRadiusForScale, boxFor, boxContains, clipBox, growBox } from './ink-live.mjs'
 import { encodeStroke, createInkRenderer } from './ink-render.mjs'
 import { pinchFrame, clampFrame, settleScroll, computeRegion, needShift, gestureK, smoothPinchSample, MARGIN_RATIO } from './ink-zoom.mjs'
 
@@ -367,6 +367,11 @@ function setActive (on) {
   if (!on) toolbarCollapsed = false
   document.body.classList.toggle('ink-active', on) // 工具簇光环的观察源（tools.js）
   syncToolbarVisibility()
+  // 进出标注时 #previewBody 的底部内距有 280ms 过渡（mobile.css），页面居中时画布
+  // 随之移动：applyLayout 读到的是过渡初值，不起跟随的话墨迹层会停在旧位（第七轮
+  // 审查 P2）。先起跟随再铺权威位置——末位的 applyLayout 不被跟随的同步一帧盖掉。
+  // 同一条内距规则的选词侧由 link.js 自己派发
+  if (lastLayout && layoutLive) window.dispatchEvent(new CustomEvent('solace-preview-follow'))
   if (on) {
     // 进标注先收表盘（表盘 z7 会压住 ink 工具栏；两者不同时工作）
     if (document.body.classList.contains('dial-open')) window.__dialClose?.()
@@ -422,9 +427,9 @@ window.addEventListener('solace-ink-layout', (e) => {
   // 先按新尺寸铺画布，再归位书模型；同书路径由这里唯一一次 redraw 收尾
   // （syncBookToDoc 不再自行重绘，避免旧尺寸上多画一遍）
   applyLayout(d)
-  // 新布局已给权威位置，跟随循环退场（见 follow 注释）——沉浸过渡窗口里除外：
-  // 那时画布盒子还在变，循环得继续把墨迹层贴上去（见 probeLayoutSettle）
-  if (!document.body.classList.contains('imm-resize')) stopFollow()
+  // 新布局已给权威位置，跟随循环退场（见 follow 注释）——跟随窗口还没走完时除外：
+  // 内距过渡还在进行，画布盒子还在变，循环得继续把墨迹层贴上去（见 probeLayoutSettle）
+  if (Date.now() >= followUntil) stopFollow()
   syncBookToDoc(d.docId)
   redrawStatic()
   updateLayerVisibility()
@@ -438,12 +443,12 @@ function currentPage () {
   return Number.isFinite(v) && v >= 1 ? v : lastLayout && lastLayout.page
 }
 
-// 布局事件落在沉浸过渡窗口里（进/出沉浸后的 900ms，immersive.js 挂 body.imm-resize：
-// 内距与画布尺寸走 CSS 过渡）时，事件那一刻读到的画布盒子还在变——按它算出来的
-// 区域是错的。真机坐实（2026-12-10）：从沉浸的阅读态点进标注、300ms 后放大，
-// 画布矩形还是旧尺寸旧位置，静态层被截窄 30px，到下一次滚动才补上。补救：
-// 布局 400ms 后（各过渡都已结束）再比对一次画布盒子，变过就按终态重铺；
-// 没变什么都不做
+// 布局事件落在过渡窗口里（进出沉浸、进出标注：#previewBody 内距走 CSS 过渡，
+// immersive.js / link.js / setActive 起逐帧跟随 solace-preview-follow）时，事件那一刻
+// 读到的画布盒子还在变——按它算出来的区域是错的。真机坐实（2026-12-10）：从沉浸
+// 的阅读态点进标注、300ms 后放大，画布矩形还是旧尺寸旧位置，静态层被截窄 30px，
+// 到下一次滚动才补上。补救：布局 400ms 后（各过渡都已结束）再比对一次画布盒子，
+// 变过就按终态重铺；没变什么都不做
 let layoutBox = ''
 let layoutProbe = 0
 
@@ -874,8 +879,10 @@ function startStroke (e, r) {
     liveBox: null // 活动画布盒子（设备像素，原点 = 页面左上角）
   }
   // 人造压感的笔线宽随速度变：按 perfect-freehand 的规则逐采样算（真压感的
-  // 笔与荧光笔的线宽只看采样自身，不需要模型）
+  // 笔与荧光笔的线宽只看采样自身，不需要模型）。真压感的笔入列即记压感链
+  // （trackPenPressure），活动折线与成稿同一条链
   d.model = simPressure && tool === 'pen' ? newModel(d.pts, d.width, STREAMLINE.other) : null
+  trackPenPressure(d, pt)
   d.hw = liveWidth(d, pt) / 2
   return d
 }
@@ -940,6 +947,7 @@ function samplesOf (e) {
 function pushSample (d, pt) {
   d.pts.push(pt)
   if (d.model) feed(d.model, d.pts)
+  trackPenPressure(d, pt)
   const hw = liveWidth(d, pt) / 2
   if (hw > d.hw) d.hw = hw
   const bb = d.bb
@@ -1231,14 +1239,16 @@ function onScroll () {
   })
 }
 
-/* ---- 沉浸/resize 过渡跟随（2026-11-13 bug1） ----
-   沉浸切换的 padding 过渡（0↔18px，200ms）期间画布位置每帧都在动，而本层
-   是静态绝对定位、applyLayout 只在重渲染后的 layout 事件里同步一次（重渲染
-   还要等 220ms 定时器 + 异步渲染）——中间数百毫秒墨迹会漂离落笔位置。
-   solace-preview-follow 窗口内每帧按画布视觉盒重设层 left/top（笔迹坐标
-   存页面单位、画布尺寸未变，层贴住画布即全部对齐）；新 layout 落地即停 */
+/* ---- 过渡期跟随（2026-11-13 bug1） ----
+   进出沉浸 / 进出标注时 #previewBody 的内距走 CSS 过渡（时长见 mobile.css），
+   期间画布位置每帧都在动，而本层是静态绝对定位、applyLayout 只在重渲染后的
+   layout 事件或 setActive 里同步一次（重渲染是异步的）——中间数百毫秒墨迹会
+   漂离落笔位置。solace-preview-follow 窗口内每帧按画布视觉盒重设层 left/top
+   （笔迹坐标存页面单位、画布尺寸未变，层贴住画布即全部对齐）；窗口走完或权威
+   布局落地即停 */
 let followRaf = 0
 let followUntil = 0
+let inFollowStep = false
 function syncLayerToCanvas () {
   if (!layer || !pdfCanvas || !host) return
   // 变换模式导航期间图层盒子是整页且带手势变换，不跟（新 layout 落地会归位）
@@ -1253,9 +1263,13 @@ function syncLayerToCanvas () {
   layer.style.top = (cr.top - hr.top + host.scrollTop + ry) + 'px'
 }
 function followStep () {
+  // rAF 回调不会重入；同步执行的替身 rAF 会让「排下一帧」变成递归，重入即让路
+  if (inFollowStep) return
+  inFollowStep = true
   followRaf = 0
   syncLayerToCanvas()
   if (Date.now() < followUntil) followRaf = requestAnimationFrame(followStep)
+  inFollowStep = false
 }
 window.addEventListener('solace-preview-follow', () => {
   syncLayerToCanvas()

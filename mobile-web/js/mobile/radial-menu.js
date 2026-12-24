@@ -60,7 +60,12 @@ function initRadialMenu () {
       ix: C,
       iy: C + RADIAL_ICON_RADIUS,
       icon: '<path d="M11.5 2.5H6A1.5 1.5 0 0 0 4.5 4v12A1.5 1.5 0 0 0 6 17.5h8a1.5 1.5 0 0 0 1.5-1.5V6.5z"/><path d="M11.5 2.5v4h4"/><path d="M7.5 10.5h5M7.5 13.5h5"/>',
-      run: () => document.getElementById('btnNotes')?.click()
+      // #btnNotes 是开关：面板已开时再点会把它关掉——「笔记」是直达，不是切换
+      run: () => {
+        const panel = document.getElementById('notesPanel')
+        if (panel && !panel.hidden) return
+        document.getElementById('btnNotes')?.click()
+      }
     },
     {
       id: 'left',
@@ -90,6 +95,7 @@ function initRadialMenu () {
   let pressTimer = 0
   let press = null       // { id, px, py }
   let active = null      // { id, px, py, cx, cy, armed, sector }
+  let trackedPtr = null  // 圆盘跟踪过的指针 id：从开盘到它抬手/被取消，期间的事件都归圆盘
   const activePtrs = new Set()
 
   function polar (r, deg) {
@@ -284,6 +290,7 @@ function initRadialMenu () {
     window.radialOpen = true
     document.body.classList.add('radial-open')
     active = { id: pid, px, py, cx, cy, armed: false, sector: null }
+    trackedPtr = pid
 
     wheelEl.style.left = Math.round(cx) + 'px'
     wheelEl.style.top = Math.round(cy) + 'px'
@@ -400,9 +407,13 @@ function initRadialMenu () {
     if (press && e.pointerId === press.id) {
       cancelPendingPress()
     }
-    if (!open || !active || e.pointerId !== active.id) return
-    // 打标消费，阻止冒泡到 mobile.js 翻页、immersive.js 切沉浸或 link.js 开查看器
+    if (e.pointerId !== trackedPtr) return
+    // 打标消费，阻止冒泡到 mobile.js 翻页、immersive.js 切沉浸或 link.js 开查看器。
+    // 圆盘被返回键 / Esc / 第二指收盘后 active 已清空，但这根指针还按着：它是圆盘
+    // 跟踪过的，抬手同样要消费——漏出去会被 mobile.js 当成横滑翻页（第七轮审查 P2）
     e.__consumedByRadial = true
+    trackedPtr = null
+    if (!open || !active || e.pointerId !== active.id) return
     const chosen = active.sector
     closeWheel({ commit: Boolean(chosen) })
     if (chosen && ITEM_BY_ID[chosen]) {
@@ -417,10 +428,10 @@ function initRadialMenu () {
   const onPointerCancel = (e) => {
     activePtrs.delete(e.pointerId)
     if (press && e.pointerId === press.id) cancelPendingPress()
-    if (open && active && e.pointerId === active.id) {
-      e.__consumedByRadial = true
-      closeWheel()
-    }
+    if (e.pointerId !== trackedPtr) return
+    e.__consumedByRadial = true
+    trackedPtr = null
+    if (open && active) closeWheel()
   }
 
   window.addEventListener('pointermove', onPointerMove, true)
@@ -450,6 +461,7 @@ function initRadialMenu () {
 
   const resetAll = () => {
     activePtrs.clear()
+    trackedPtr = null
     cancelPendingPress()
     closeWheel({ immediate: true })
   }

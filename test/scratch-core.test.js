@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   SNAP_RATIOS, DEFAULT_RATIO,
-  shouldOpenFromPull, shouldOpenFromTwoFingerSwipe, snapScratchRatio, scratchSheetSize,
+  shouldOpenFromPull, shouldOpenFromTwoFingerSwipe, snapScratchRatio, magneticSnapRatio, isMagnetHit, scratchSheetSize,
   defaultScratchPaper, formatScratchTitle
 } from '../mobile-web/js/mobile/scratch-core.mjs'
 
@@ -12,6 +12,11 @@ test('shouldOpenFromPull：下拉位移 ≥24px 或快速下甩即可展开，�
   assert.equal(shouldOpenFromPull(24, 0.16, 0), true, '拉出 ≥24px 即使露出不足 30% 也应展开')
   assert.equal(shouldOpenFromPull(14, 0.12, 0.6), true, '快速下甩应直接展开')
   assert.equal(shouldOpenFromPull(80, 0.50, 0), true)
+  // 快甩的两个门槛：位移 ≥12px、速度 ≥0.45 px/ms（第七轮审查后控制器真的会走到这里）
+  assert.equal(shouldOpenFromPull(12, 0.05, 0.45), true, '12px + 0.45 px/ms 刚好算甩')
+  assert.equal(shouldOpenFromPull(11.9, 0.05, 3), false, '不足 12px 不算甩')
+  assert.equal(shouldOpenFromPull(14, 0.12, 0.44), false, '速度不够不算甩')
+  assert.equal(shouldOpenFromPull(NaN, 0.1, 3), false)
 })
 
 test('shouldOpenFromTwoFingerSwipe：双指明显向下滑触发，排除短点、横滑与捏合缩放', () => {
@@ -33,6 +38,26 @@ test('snapScratchRatio：自由高度保持（22%~94%）、±3% 轻微磁吸与�
   assert.equal(snapScratchRatio(0.38, 0), 0.4, '贴近 40% ±3% 轻磁吸')
   assert.equal(snapScratchRatio(0.58, 0), 0.6, '贴近 60% ±3% 轻磁吸')
   assert.equal(snapScratchRatio(0.88, 0), 0.9, '贴近 90% ±3% 轻磁吸')
+})
+
+test('磁吸判定只有一处定义：恰在 ±3% 边界上也吸（浮点尾差不算出界），非停靠档不算磁吸（第七轮审查 P3）', () => {
+  // 六个边界（0.37/0.43/0.57/0.63/0.87/0.93）在双精度里都差出 2.8e-17：不留余量的话，
+  // 恰在边界上的位置（如 1000px 高的屏上 370px）会漏吸
+  for (const r of SNAP_RATIOS) {
+    for (const s of [-1, 1]) {
+      const b = r + s * 0.03
+      assert.ok(Math.abs(b - r) > 0.03, `前提：${b} 带浮点尾差`)
+      assert.equal(magneticSnapRatio(b), r, `${b} 恰在边界上也吸`)
+      assert.equal(isMagnetHit(b, r), true)
+    }
+  }
+  assert.equal(magneticSnapRatio(0.4301), 0.43, '出界一个步长就不吸')
+  assert.equal(magneticSnapRatio(0.369), 0.369)
+  assert.equal(isMagnetHit(0.4301, 0.43), false, '没吸到停靠档')
+  assert.equal(isMagnetHit(0.22, 0.22), false, '最小高度不是停靠档')
+  assert.equal(isMagnetHit(0.94, 0.94), false, '最大高度不是停靠档')
+  assert.equal(isMagnetHit(0.925, 0.9), true)
+  assert.equal(isMagnetHit(0.97, 0.94), false, '夹到上限的 0.94 不贴任何停靠档')
 })
 
 test('scratchSheetSize / defaultScratchPaper / formatScratchTitle', () => {

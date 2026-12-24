@@ -16,7 +16,8 @@ export function clampScratchRatio (ratio) {
   return Math.max(MIN_OPEN_RATIO, Math.min(MAX_OPEN_RATIO, r))
 }
 
-// 下拉把手展开判定：拉出 ≥24px（或快速下甩 ≥12px）即视为有意展开，不再强求拉到 30% 才展开
+// 下拉把手展开判定：拉出 ≥24px（或快速下甩 ≥12px）即视为有意展开，不强求拉到某个高度。
+// 速度是末次移动的纵向速度（px/ms）；短甩没过 24px 时全凭它区分「甩」与「慢慢拖了一点」
 export function shouldOpenFromPull (dragDy, _ratio = 0, velocityY = 0) {
   if (!Number.isFinite(dragDy)) return false
   if (dragDy >= OPEN_DRAG_THRESHOLD_PX) return true
@@ -31,11 +32,17 @@ export function shouldOpenFromTwoFingerSwipe (dy, dx, spreadDelta = 0) {
     Math.abs(spreadDelta) <= TWO_FINGER_MAX_SPREAD_PX
 }
 
+// 松手位置是否落在某个停靠档的磁吸范围内（±3%）。浮点尾差算在内：0.43 − 0.4 在
+// 双精度里是 0.03000000000000003，不留余量的话恰在边界上会漏吸
+export function isMagnetHit (ratio, target) {
+  return SNAP_RATIOS.includes(target) && Math.abs(ratio - target) <= MAGNET_SNAP_EPS + 1e-9
+}
+
 // 仅在贴近 40%/60%/90% 常用档 ±3% 内轻微磁吸，其余位置保持用户自由拖拽高度
 export function magneticSnapRatio (ratio) {
   const clamped = clampScratchRatio(ratio)
   for (const r of SNAP_RATIOS) {
-    if (Math.abs(clamped - r) <= MAGNET_SNAP_EPS) return r
+    if (isMagnetHit(clamped, r)) return r
   }
   return Math.round(clamped * 1000) / 1000
 }

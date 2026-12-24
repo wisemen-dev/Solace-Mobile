@@ -4,10 +4,13 @@
 // 收笔后的最终轮廓才由 perfect-freehand 生成。这里定义活动折线的线宽规则
 // （liveWidth）与「有效采样 + 人造压感」状态机（newModel/feed，与库同款）。
 //
-// 成稿与活动折线自 v0.14.0 起不再逐项对齐：笔的最终轮廓在 ink-render.mjs 的
-// strokeOpts 里另有取值（压感先过 easePenPressure、thinning 0.46、streamline
-// 0.24/0.28、出锋），以成稿平滑为先；活动折线仍是「原始采样 + 原始压感」，
-// 收笔瞬间会有轻微收拢。荧光笔两端一致（恒为笔宽）。
+// 线宽两端一致（第七轮审查修复）：逐点的压感与「压感 → 线宽」的换算，成稿与
+// 活动折线走同一条链、同一个公式（penPressureStep / trackPenPressure / liveWidth；
+// 成稿端 ink-render.mjs 的 easePenPressure 与 strokeOpts 引用同一组常量），抬笔时
+// 线宽不再跳变。两端仍不一致的只有两处，都是成稿的几何处理、不是线宽规则：
+// · 出锋：长笔画的起收端收尖（ink-render computeStrokeTaper），落笔过程不出锋
+// · 人造压感链的插值系数：活动折线固定 0.15（STREAMLINE.other），成稿按笔画
+//   长短在 0.16–0.26 之间取（strokeOpts）——手指画的笔，链上有效采样略有出入
 
 // streamline 取值表。现状只有 other（0.15）在用：荧光笔成稿（ink-render
 // strokeOpts → streamlineFor），以及手指/鼠标画笔时人造压感链的插值系数
@@ -15,6 +18,35 @@
 // 取 0.15 的来由：轮廓中心线相对原始采样的滞后不超过最细笔宽（1.5 页面
 // 单位）——每采样前进 10 单位时 0.1 → 0.93、0.15 → 1.46；0.3 是 3.42，超限不取
 export const STREAMLINE = Object.freeze({ pen: 0.1, other: 0.15 })
+
+/* ---- 真压感笔的压感链（落笔过程与成稿共用） ---- */
+
+// 压感下限 / 一阶低通系数 / 压感→线宽的幅度。成稿端的 PEN_TUNING（ink-render）
+// 引用这同一组值，两端只此一处定义
+export const PEN_PRESSURE = Object.freeze({
+  floor: 0.24, // 轻压下限：最轻落笔（0.02）的线宽仍有标称的约 0.82 倍，不细成发丝
+  smoothing: 0.30, // 压感一阶低通系数（Atrament pressureSmoothing = 0.3）
+  thinning: 0.38 // perfect-freehand 的 thinning：压感从 0 到 1，线宽从 0.62× 到 1.38×
+})
+
+// 成稿压感链上的一环：raw 是采样自带的压感，prev 是上一环（链首传 null）。
+// 采样自带的压感先钳到 [0.02, 1]，过「下限 + 0.85 次幂」拉开中段，再低通
+// 滤掉硬件压感抖动。成稿（easePenPressure）与落笔过程（trackPenPressure）
+// 逐点调用，同一串采样得到同一条链
+export function penPressureStep (prev, raw) {
+  const { floor, smoothing } = PEN_PRESSURE
+  const clamped = Math.min(1, Math.max(0.02, Number.isFinite(raw) ? raw : 0.5))
+  const mapped = floor + (1 - floor) * Math.pow(clamped, 0.85)
+  return prev === null ? mapped : mapped - (mapped - prev) * smoothing
+}
+
+// 真压感的笔：采样入列时记下它在成稿压感链上的取值（pt.f），活动折线据此
+// 取线宽。s 是进行中的笔画，链的上一环记在 s.lp；pt.f 只活在落笔过程，
+// 落盘走 encodeStroke，只取采样的 x / y / p。人造压感的笔与荧光笔不用链
+export function trackPenPressure (s, pt) {
+  if (s.tool !== 'pen' || s.simPressure) return
+  pt.f = s.lp = penPressureStep(s.lp ?? null, pt.p)
+}
 
 // 按笔迹自身的标记判定输入类型（渲染可由数据重放）：有真压感的笔迹来自
 // 手写笔，取 pen；荧光笔与手指/鼠标画的笔取 other
@@ -24,10 +56,10 @@ export function streamlineFor (s) {
 
 /* ---- 线宽模型（perfect-freehand getStrokePoints / getStrokeOutlinePoints 的同款规则） ----
    轮廓半径 = 笔宽 × (0.5 − thinning × (0.5 − 压感))，线宽是其两倍：
-   荧光笔 thinning 0 → 恒为笔宽；笔 thinning 0.5 → 线宽 = 笔宽 × (0.5 + 压感)。
-   压感三种来源，活动折线按此逐一取值（liveWidth；成稿端的取值差异见文件头）：
+   荧光笔 thinning 0 → 恒为笔宽；笔 thinning 0.38 → 线宽 = 笔宽 × (0.62 + 0.76 × 压感)。
+   压感三种来源，活动折线按此逐一取值（liveWidth）：
 
-   1. 手写笔：采样自带的真压感（pt.p）——不需要模型
+   1. 手写笔：采样自带的真压感（pt.p）过压感链（penPressureStep）——不需要模型
    2. 荧光笔：不使用压感——不需要模型
    3. 手指 / 鼠标：perfect-freehand 的人造压感——随速度变化。库的两条规则：
       · 哪些采样进轮廓（「有效采样」）、每个有效采样到上一个有效采样的距离，
@@ -97,13 +129,15 @@ export function feed (m, pts) {
   }
 }
 
-// 活动折线在采样 pt 处的线宽（页面单位）。s 是进行中的笔画
-// { tool, width, simPressure, vp }：人造压感的笔用 pt.sp（模型给的压感），
-// 真压感的笔用采样自带的压感，荧光笔恒为笔宽
+// 活动折线在采样 pt 处的线宽（页面单位），与成稿轮廓是同一条公式。s 是进行中的
+// 笔画 { tool, width, simPressure, vp }：人造压感的笔用 pt.sp（模型给的压感），
+// 真压感的笔用 pt.f（入列时记下的压感链，trackPenPressure；没记过则按链首取），
+// 荧光笔恒为笔宽
 export function liveWidth (s, pt) {
   if (s.tool === 'hl') return s.width
-  const p = s.simPressure ? (pt.sp ?? s.vp ?? 0.5) : (pt.p ?? 0.5)
-  return s.width * (0.5 + p)
+  const { thinning } = PEN_PRESSURE
+  const p = s.simPressure ? (pt.sp ?? s.vp ?? 0.5) : (pt.f ?? penPressureStep(null, pt.p))
+  return s.width * (1 - thinning + 2 * thinning * p)
 }
 
 /* ---- 采样 ---- */

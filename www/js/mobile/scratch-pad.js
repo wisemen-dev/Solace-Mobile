@@ -1,14 +1,14 @@
 // 阅读态下拉临时草稿（F2）：与 PDF 手写标注解耦，阅读预览打开期间（含沉浸式阅读与标注态）均可随时呼出。
-// 支持双指下滑直呼（阅读态）及顶栏/顶部安全区微光把手 #scratchTab 轻点/下拉，
-// 支持 40%/60%/90% 三档吸附、一键清空（5s 可撤销）与保存为独立画板。
+// 支持双指下滑直呼（阅读态）及顶栏/顶部安全区微光把手 #scratchTab 轻点/下拉/快甩，
+// 抽屉高度 22%~94% 自由拖拽（40%/60%/90% 三档轻磁吸，上推收起）、一键清空（5s 可撤销）与保存为独立画板。
 import { createSketchSurface } from './sketch-surface.js'
 import {
   BG_PATTERNS, BG_PATTERN_LABELS, BG_PAPER_IDS, BG_PAPERS,
   normalizeBg, paperPalette, adaptPenColorForPaper
 } from './sketch-bg.mjs'
 import {
-  SNAP_RATIOS, DEFAULT_RATIO, MIN_OPEN_RATIO, OPEN_DRAG_THRESHOLD_PX,
-  clampScratchRatio, magneticSnapRatio, shouldOpenFromPull, shouldOpenFromTwoFingerSwipe, snapScratchRatio, scratchSheetSize,
+  DEFAULT_RATIO, MIN_OPEN_RATIO, OPEN_DRAG_THRESHOLD_PX,
+  clampScratchRatio, magneticSnapRatio, isMagnetHit, shouldOpenFromPull, shouldOpenFromTwoFingerSwipe, snapScratchRatio, scratchSheetSize,
   defaultScratchPaper, formatScratchTitle
 } from './scratch-core.mjs'
 
@@ -665,10 +665,11 @@ function initScratch () {
       if (tabDrag.dragging) {
         panel.style.height = Math.max(80, Math.round(e.clientY)) + 'px'
         surface?.resize()
-        tabDrag.velY = (e.clientY - tabDrag.lastY) / Math.max(16, performance.now() - tabDrag.lastT)
-        tabDrag.lastY = e.clientY
-        tabDrag.lastT = performance.now()
       }
+      // 速度每一步都记：没过 24px 跟手门槛的短甩（12–23px），松手时全凭它判定
+      tabDrag.velY = (e.clientY - tabDrag.lastY) / Math.max(16, performance.now() - tabDrag.lastT)
+      tabDrag.lastY = e.clientY
+      tabDrag.lastT = performance.now()
     })
 
     const endTab = (e, canceled) => {
@@ -678,15 +679,19 @@ function initScratch () {
       panel.classList.remove('scratch-dragging')
       const dy = e.clientY - d.y
       const dist = Math.hypot(e.clientX - d.x, dy)
-      if (!d.dragging) {
-        if (!canceled && Date.now() - d.t < 320 && dist < 12) openScratch()
+      // 轻点（未曾进入 ≥24px 跟手拖动）：展开到上次的高度；拉出后又推回起点附近则视为反悔取消
+      if (!d.dragging && !canceled && Date.now() - d.t < 320 && dist < 12) {
+        openScratch()
         syncTabVisibility()
         return
       }
       const ratio = (e.clientY || 0) / Math.max(1, window.innerHeight || 800)
-      if (!canceled && shouldOpenFromPull(dy, ratio, d.velY || 0)) {
+      // 甩得快慢只看松手前 100ms 内的末次移动：按住停顿后再抬手不算甩
+      const velY = performance.now() - d.lastT <= 100 ? d.velY || 0 : 0
+      // 跟手拉出 ≥24px，或没到门槛但甩得够快（≥12px）：按松手位置展开，否则收回
+      if (!canceled && shouldOpenFromPull(dy, ratio, velY)) {
         const target = ratio < MIN_OPEN_RATIO ? MIN_OPEN_RATIO : magneticSnapRatio(ratio)
-        if (SNAP_RATIOS.includes(target) && Math.abs(ratio - target) <= 0.03) {
+        if (isMagnetHit(ratio, target)) {
           try { navigator.vibrate?.(6) } catch { /* 忽略 */ }
         }
         openScratch(target)
@@ -726,17 +731,22 @@ function initScratch () {
       gripDrag.lastT = now
     })
 
-    const endGrip = (e) => {
+    const endGrip = (e, canceled) => {
       if (!gripDrag || e.pointerId !== gripDrag.id) return
       const g = gripDrag
       gripDrag = null
       panel.classList.remove('scratch-dragging')
+      // 被系统取消（来电、分屏、系统手势）或抓取丢失：不算松手，退回拖动前的高度。
+      // 取消事件带的坐标不是用户停手的位置，照它停靠会在低处被误判成收起
+      if (canceled) { applyHeightRatio(curRatio); return }
       const vh = Math.max(1, window.innerHeight || 800)
       const ratio = (e.clientY || 0) / vh
-      const snapped = snapScratchRatio(ratio, g.velY)
+      // 与把手同口径：松手前停顿超过 100ms 不再沿用旧速度（避免快拖到低处停稳再松手被误判成上甩收起）
+      const velY = performance.now() - g.lastT <= 100 ? g.velY || 0 : 0
+      const snapped = snapScratchRatio(ratio, velY)
       if (snapped === 0) closeScratch()
       else {
-        if (SNAP_RATIOS.includes(snapped) && Math.abs(ratio - snapped) <= 0.03) {
+        if (isMagnetHit(ratio, snapped)) {
           try { navigator.vibrate?.(6) } catch { /* 忽略 */ }
         }
         curRatio = snapped
@@ -745,9 +755,9 @@ function initScratch () {
       }
     }
 
-    grip.addEventListener('pointerup', endGrip)
-    grip.addEventListener('pointercancel', endGrip)
-    grip.addEventListener('lostpointercapture', endGrip)
+    grip.addEventListener('pointerup', (e) => endGrip(e, false))
+    grip.addEventListener('pointercancel', (e) => endGrip(e, true))
+    grip.addEventListener('lostpointercapture', (e) => endGrip(e, true))
   }
 
   /* ---- 沉浸/普通阅读态双指下滑直呼小画板（零冲突：画笔态仍归 PDF 缩放平移） ---- */

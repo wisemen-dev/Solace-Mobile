@@ -5,8 +5,11 @@
 // 1. 保角三抽头去抖 + 自然非线性压感缓动曲线，滤除数字化仪微颤与压感台阶；
 // 2. 按笔画弧长与收笔速度自适应起收笔微出锋（短点保持饱满圆点，撇捺提勾自然收锋）；
 // 3. 中点二次贝塞尔（quadraticCurveTo）闭合平滑轮廓，彻底消除多边形折角；
-// 4. 主墨体（alpha 0.95）+ 恒定物理像素微浸润柔边（~0.8px, alpha 0.22），无 shadowBlur 掉帧。
-import { streamlineFor } from './ink-live.mjs'
+// 4. 主墨体（alpha 1.0，保小字对比度）+ 恒定物理像素微浸润柔边（~0.8px, alpha 0.22，
+//    只叠在渲染宽 >5 设备像素的粗笔画上），无 shadowBlur 掉帧。
+// 线宽（压感链与「压感 → 线宽」的换算）不在本文件定义：与落笔过程共用
+// ink-live.mjs 的 PEN_PRESSURE / penPressureStep，抬笔时线宽不跳变。
+import { streamlineFor, penPressureStep, PEN_PRESSURE } from './ink-live.mjs'
 
 export function decodePts (s) {
   const step = s.pressure ? 3 : 2
@@ -32,15 +35,17 @@ export function encodeStroke ({ tool, color, width, pts }) {
 }
 
 // 真实纸笔与小字清晰度调优参数（参考 Saber 默认钢笔零削尖、Atrament 压感低通与下限）：
-// 集中收敛于常量表，便于真机试写后微调
+// 集中收敛于常量表，便于真机试写后微调。压感下限 / 低通系数 / thinning 三项是
+// 落笔过程与成稿共用的线宽规则，定义在 ink-live.mjs 的 PEN_PRESSURE（活动折线
+// 的 liveWidth 与这里的 easePenPressure、strokeOpts 引用同一组值）
 export const PEN_TUNING = Object.freeze({
   shortStrokeFactor: 6.0,    // 总长 < 6×笔宽（小字笔画/点/短横）零削尖
   denoiseSkipFactor: 8.0,    // 总长 < 8×笔宽跳过三点平滑，保住小字折角与圈结构
   taperStartMaxRatio: 0.06,  // 长笔画起笔收尖占总长上限（6%）
   taperEndMaxRatio: 0.12,    // 长笔画收笔收尖占总长上限（12%）
-  pressureFloor: 0.24,       // 轻压下限（结合 thinning 0.38 保证最轻落笔仍 ≥ ~0.82× 标称笔宽）
-  pressureSmoothing: 0.30,   // 压感一阶低通系数（Atrament pressureSmoothing = 0.3）
-  thinning: 0.38,            // 适度压感变化，兼顾笔锋与小字可读性
+  pressureFloor: PEN_PRESSURE.floor,       // 轻压下限（结合 thinning 保证最轻落笔仍 ≥ ~0.82× 标称笔宽）
+  pressureSmoothing: PEN_PRESSURE.smoothing, // 压感一阶低通系数（Atrament pressureSmoothing = 0.3）
+  thinning: PEN_PRESSURE.thinning,         // 适度压感变化，兼顾笔锋与小字可读性
   smoothingShort: 0.34,      // 短笔画低平滑保字形结构
   smoothingLong: 0.56,       // 长笔画自然顺滑
   streamlinePenShort: 0.12,  // 短笔画紧贴笔尖减少圆角吞噬
@@ -104,22 +109,16 @@ export function denoiseStrokePoints (pts, width = 2.8) {
   return out
 }
 
-// 真压感映射 + Atrament 式一阶低通滤波（pressureSmoothing = 0.3）：
+// 真压感的成稿压感链：逐点过 penPressureStep（与落笔过程 trackPenPressure 同一条链）。
 // 设压感下限防止小字轻落笔细成发丝，低通滤除硬件压感抖动避免忽粗忽细
 export function easePenPressure (pts, hasTruePressure) {
   if (!hasTruePressure || !Array.isArray(pts) || !pts.length) return pts
-  const floor = PEN_TUNING.pressureFloor
-  const span = 1 - floor
-  const smooth = PEN_TUNING.pressureSmoothing
   const out = new Array(pts.length)
   let prev = null
   for (let i = 0; i < pts.length; i++) {
     const pt = pts[i]
-    const raw = Math.min(1, Math.max(0.02, Number.isFinite(pt.p) ? pt.p : 0.5))
-    const mapped = floor + span * Math.pow(raw, 0.85)
-    const p = prev === null ? mapped : (mapped - (mapped - prev) * smooth)
-    prev = p
-    out[i] = { x: pt.x, y: pt.y, p }
+    prev = penPressureStep(prev, pt.p)
+    out[i] = { x: pt.x, y: pt.y, p: prev }
   }
   return out
 }

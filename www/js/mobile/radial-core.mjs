@@ -7,6 +7,7 @@ export const RADIAL_INNER_RADIUS = 32
 export const RADIAL_ICON_RADIUS = 58
 export const RADIAL_EDGE_MARGIN = 12
 export const RADIAL_ARM_SLOP_PX = 12
+export const RADIAL_EDGE_MOVE_MIN = 20
 export const RADIAL_HYSTERESIS_DEG = 6
 export const RADIAL_LONG_PRESS_MS = 320
 export const RADIAL_PRESS_SLOP_PX = 14
@@ -70,9 +71,12 @@ export function angleToSector (dx, dy, prevSector = null, hysteresisDeg = RADIAL
 
 /**
  * 边缘自适应 + 所见即所得混合命中判定：
- * - 起滑前（手指相对初始落点 P 位移 < 14px）绝不预选扇区，防止贴边圆心内移后松手误触；
- * - 起滑后（armed=true）以视觉圆盘圆心 C 计算极坐标：落回中心死区（r < 42px）即取消，
- *   滑入任一扇区（含外圈延展方向）即锁定对应功能并带 ±6° 滞回。
+ * - 起滑前（手指相对初始落点 P 位移 < 12px）绝不预选扇区，防止贴边圆心内移后松手误触；
+ * - 起滑后（armed=true）以视觉圆盘圆心 C 计算极坐标：落回中心死区（r < 32px）即取消，
+ *   滑入任一扇区（含外圈延展方向）即锁定对应功能并带 ±6° 滞回；
+ * - 贴边长按时 P 离 C 很远（最远约 119px），手指一落就在死区之外——要求离 P 至少
+ *   滑出 20px（RADIAL_EDGE_MOVE_MIN）才预选，既防 12–19px 微漂误触，又保证最左缘
+ *   P=(20,y) 直接滑到可见左图标中心 (46,y)（26px）时准确高亮（居中长按仍受 r < 32px 约束）。
  */
 export function resolveRadialSector ({
   x,
@@ -85,6 +89,7 @@ export function resolveRadialSector ({
   prevSector = null,
   innerRadius = RADIAL_INNER_RADIUS,
   armSlop = RADIAL_ARM_SLOP_PX,
+  edgeMoveMin = RADIAL_EDGE_MOVE_MIN,
   hysteresisDeg = RADIAL_HYSTERESIS_DEG
 }) {
   const moveDist = Math.hypot(x - px, y - py)
@@ -96,7 +101,7 @@ export function resolveRadialSector ({
   if (!nextArmed) {
     return { armed: false, sector: null, distFromCenter }
   }
-  if (distFromCenter < innerRadius) {
+  if (distFromCenter < innerRadius || moveDist < edgeMoveMin) {
     return { armed: true, sector: null, distFromCenter }
   }
   const sector = angleToSector(dx, dy, prevSector, hysteresisDeg)

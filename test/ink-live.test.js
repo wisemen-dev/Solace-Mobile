@@ -1,13 +1,15 @@
 // 活动笔画纯函数的单测（INK-V2 §4）：线宽模型与 perfect-freehand 逐点对拍、
-// streamline 滞后上限、采样抽稀换算、活动画布盒子。
+// 落笔过程与成稿的线宽一致性、streamline 滞后上限、采样抽稀换算、活动画布盒子。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { getStrokePoints, getStrokeOutlinePoints } from 'perfect-freehand'
 import {
   STREAMLINE, streamlineFor, newModel, feed, liveWidth,
+  PEN_PRESSURE, penPressureStep, trackPenPressure,
   sampleMinDist, strokeWidthForScale, eraserRadiusForScale, WIDTH_SCALE_MIN,
   boxFor, boxContains, clipBox, growBox, BOX_SLACK_MIN
 } from '../mobile-web/js/mobile/ink-live.mjs'
+import { easePenPressure, PEN_TUNING } from '../mobile-web/js/mobile/ink-render.mjs'
 
 // 匀速直线（页面单位）；pressure(i) 给真压感，缺省均匀 0.5（手指）
 const line = (step, n = 60, pressure) =>
@@ -118,12 +120,13 @@ test('线宽模型与 perfect-freehand 逐点一致：有效采样与线宽（�
     ['变速直线（慢起常速快收）', speedUp(), 2.5],
     ['弯曲笔画', wiggle(2), 2.5]
   ]
-  // 0.15 是手指笔的实际取值；0 与 0.5 证明模型跟着参数走，不是凑出来的
+  // 0.15 是手指笔的实际取值；0 与 0.5 证明模型跟着参数走，不是凑出来的。
+  // thinning 取成稿 strokeOpts 的实际值（两端共用 PEN_PRESSURE）
   for (const streamline of [0, 0.15, 0.5]) {
     for (const [name, raw, size] of paths) {
       const { pts, keptIdx, keptPos, dists } = run(raw, size, streamline)
       const sp = getStrokePoints(raw, { size, streamline, last: false })
-      const poly = getStrokeOutlinePoints(sp, { size, thinning: 0.5, smoothing: 0, simulatePressure: true })
+      const poly = getStrokeOutlinePoints(sp, { size, thinning: PEN_PRESSURE.thinning, smoothing: 0, simulatePressure: true })
       const tag = `${name} streamline ${streamline}`
       // 起笔跳过与「插值点重合不采」：有效采样逐个相同（插值位置逐位相等），段长相同
       assert.deepEqual(keptPos, sp.map(s => s.point), `${tag}: 有效采样`)
@@ -144,7 +147,7 @@ test('线宽模型与 perfect-freehand 逐点一致：有效采样与线宽（�
 test('尖角之后线宽仍然一致（库在 >90° 尖角处重启压感链，活动折线不复现：误差 <1%）', () => {
   const { pts, keptIdx } = run(uTurn(), 2.5, 0.15)
   const sp = getStrokePoints(uTurn(), { size: 2.5, streamline: 0.15, last: false })
-  const poly = getStrokeOutlinePoints(sp, { size: 2.5, thinning: 0.5, smoothing: 0, simulatePressure: true })
+  const poly = getStrokeOutlinePoints(sp, { size: 2.5, thinning: PEN_PRESSURE.thinning, smoothing: 0, simulatePressure: true })
   const rows = outlineWidths(sp, poly)
   assert.equal(rows.filter(o => o.cap).length, 1)
   const d = { tool: 'pen', width: 2.5, simPressure: true }
@@ -168,24 +171,71 @@ test('被跳过的采样沿用最近有效采样的压感；凑满 10 个有效�
 
 test('真压感的笔与荧光笔不用模型：线宽逐点等于轮廓线宽', () => {
   const cases = [
-    ['手写笔（真压感渐变）', line(1, 60, i => 0.2 + 0.6 * (i / 60)), 4, 'pen', 0.5, false],
-    ['荧光笔（恒定宽度）', line(1), 12, 'hl', 0, false]
+    ['手写笔（真压感渐变）', line(1, 60, i => 0.2 + 0.6 * (i / 60)), 4, 'pen'],
+    ['荧光笔（恒定宽度）', line(1), 12, 'hl']
   ]
-  for (const [name, raw, size, tool, thinning, sim] of cases) {
-    const sp = getStrokePoints(raw, { size, streamline: 0.15, last: false })
-    const poly = getStrokeOutlinePoints(sp, { size, thinning, smoothing: 0, simulatePressure: sim })
-    const end = sp[sp.length - 1].runningLength
+  for (const [name, raw, size, tool] of cases) {
+    // 落笔过程：采样入列时记压感链（ink.js pushSample 同款）；成稿喂给库的
+    // 是同一条链上的压感（easePenPressure 的输出）
     const d = { tool, width: size, simPressure: false }
+    const pts = raw.map(q => { const pt = { x: q.x, y: q.y, p: q.pressure }; trackPenPressure(d, pt); return pt })
+    const fed = pts.map(pt => ({ x: pt.x, y: pt.y, pressure: pt.f ?? pt.p }))
+    const sp = getStrokePoints(fed, { size, streamline: 0.15, last: false })
+    const poly = getStrokeOutlinePoints(sp, { size, thinning: PEN_PRESSURE.thinning, smoothing: 0, simulatePressure: false })
+    const end = sp[sp.length - 1].runningLength
     sp.forEach((s, i) => {
       if (i !== sp.length - 1 && end - s.runningLength < 3) return
       const r = Math.hypot(poly[i][0] - s.point[0], poly[i][1] - s.point[1])
-      near(r * 2, liveWidth(d, { p: s.pressure }), `${name} 第 ${i} 个采样的线宽`)
+      // 库把每个输入点自带的压感原样带在有效采样上：按压感找回它对应的原始采样
+      // （起笔跳过的采样不出顶点；渐变压感逐点不同，不会认错）
+      const k = pts.findIndex(pt => (pt.f ?? pt.p) === s.pressure)
+      assert.ok(k >= 0, `${name} 第 ${i} 个采样找不到原始采样`)
+      near(r * 2, liveWidth(d, pts[k]), `${name} 第 ${i} 个采样的线宽`)
     })
     if (tool === 'hl') assert.equal(liveWidth(d, { p: 0.9, sp: 0.2 }), size)
     else {
-      assert.equal(liveWidth(d, { p: 0 }), size * 0.5)
-      assert.equal(liveWidth(d, { p: 1 }), size * 1.5)
+      // 没记过链的采样按链首取值：轻压 0.02 → 约 0.82×，中压 0.5 → 约 1.12×，满压 → 1.38×
+      assert.ok(Math.abs(liveWidth(d, { p: 0 }) / size - 0.823) < 0.001, `${liveWidth(d, { p: 0 }) / size}`)
+      assert.ok(Math.abs(liveWidth(d, { p: 0.5 }) / size - 1.123) < 0.001, `${liveWidth(d, { p: 0.5 }) / size}`)
+      near(liveWidth(d, { p: 1 }), size * 1.38, '满压线宽')
     }
+  }
+})
+
+test('真压感的笔：落笔过程的压感链与成稿 easePenPressure 逐点相同，两端只有一条线宽公式（第七轮审查 P2，抬笔不变粗）', () => {
+  // 三个线宽参数两端共用，只在 ink-live 定义一处
+  assert.equal(PEN_TUNING.thinning, PEN_PRESSURE.thinning)
+  assert.equal(PEN_TUNING.pressureFloor, PEN_PRESSURE.floor)
+  assert.equal(PEN_TUNING.pressureSmoothing, PEN_PRESSURE.smoothing)
+
+  // 成稿压感链的一环：下限抬高轻压、0.85 次幂拉开中段、低通抹平台阶
+  const mapped = raw => 0.24 + 0.76 * Math.pow(raw, 0.85)
+  near(penPressureStep(null, 0.8), mapped(0.8), '链首：下限 + 0.85 次幂')
+  near(penPressureStep(0.3, 0.8), mapped(0.8) - (mapped(0.8) - 0.3) * 0.3, '链上：一阶低通')
+  near(penPressureStep(null, 0), penPressureStep(null, 0.02), '压感钳到下限')
+  near(penPressureStep(null, NaN), penPressureStep(null, 0.5), '缺压感按 0.5')
+  near(penPressureStep(null, 2), 1, '压感钳到 1')
+
+  // 抬笔不变粗：同一串采样，落笔过程逐点记下的链 = 成稿 easePenPressure 的输出；
+  // 逐点线宽 = 成稿喂给库的线宽（size × (0.5 − thinning × (0.5 − 压感)) 的两倍）
+  const ramp = line(1, 80, i => (i < 40 ? 0.1 + 0.02 * i : 0.9 - 0.02 * (i - 40))) // 渐升再渐降
+  const jitter = line(0.7, 60, i => 0.5 + (i % 2 ? 0.25 : -0.25)) // 轻重交替（硬件抖动）
+  for (const [name, raw] of [['渐变', ramp], ['抖动', jitter]]) {
+    const d = { tool: 'pen', width: 2.8, simPressure: false }
+    const pts = raw.map(q => { const pt = { x: q.x, y: q.y, p: q.pressure }; trackPenPressure(d, pt); return pt })
+    const eased = easePenPressure(pts, true)
+    pts.forEach((pt, i) => {
+      near(pt.f, eased[i].p, `${name} 第 ${i} 个采样的压感`)
+      near(liveWidth(d, pt), 2 * 2.8 * (0.5 - PEN_PRESSURE.thinning * (0.5 - eased[i].p)), `${name} 第 ${i} 个采样的线宽`)
+    })
+  }
+
+  // 人造压感的笔与荧光笔不记链
+  for (const s of [{ tool: 'pen', simPressure: true }, { tool: 'hl', simPressure: false }]) {
+    const pt = { x: 0, y: 0, p: 0.7 }
+    trackPenPressure(s, pt)
+    assert.equal(pt.f, undefined)
+    assert.equal(s.lp, undefined)
   }
 })
 

@@ -111,7 +111,11 @@ sync-www.mjs 末尾日志**动态统计**每文件补丁数，增删补丁时同
 10. 预览顶栏 `#btnNotes` 行整替为阅读工具簇 `#toolsCluster`（v0.5.2，设计书
     `docs/TOOLS-CLUSTER-DESIGN.md`）：标注/链接/笔记三钮收进一条三条杠圆钮，
     点开**水平向左展开**三个纯图标圆钮（同时隐藏同排目录胶囊让位）。三钮 ID 不变，
-    preview.js/ink.js/link.js 的绑定照旧生效
+    preview.js/ink.js/link.js 的绑定照旧生效。
+    **v0.15.0 起簇本身经 mobile.css 隐藏**（`#toolsCluster { display: none !important }`）：
+    三个入口改由阅读页长按圆环盘承担（`radial-menu.js`，零补丁，设计书
+    `docs/RADIAL-MENU-DESIGN.md`）。本条补丁保留——簇内三钮 DOM 仍是圆盘
+    程序化点击的落点，不再占顶栏。键盘可达性随之失效，见设计书 §8
 11. 设置「阅读与索引」分区在 setResume 行后追加「翻页表盘刻度音效」与「翻页音效风格」两行
     （v0.10.0 / 2026-12，设计书 `docs/PAGE-DIAL-DESIGN.md`）：`#setDialTick` checkbox、
     `#setDialSound` select（`mechanical` / `classic` / `paper`）与 `#btnDialSoundPreview` 试听钮；
@@ -143,6 +147,7 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
 | Typora/外部程序 | spawn | 内置编辑器 | 沙箱无外部程序 |
 | 手写标注 | ❌ 不渲染（`annotations/` 静默共存） | ✅ 墨迹层（笔/荧光笔/橡皮） | 平板端手写笔场景专有 |
 | 沉浸式阅读 | ❌ | ✅ 顶/底栏覆盖式浮层 3s 自动滑出、正文常占满屏零缩放跳动，中心区点按切换（immersive.js） | 触屏无 hover 常驻工具栏是持续视觉噪声；桌面靠 hover 即现即走 |
+| 阅读快捷入口（标注 / 摘录 / 草稿 / 笔记） | ❌ | ✅ 正文长按 320ms 唤出四扇区圆环盘，滑动松手直达（radial-menu.js + radial-core.mjs，零补丁，RADIAL-MENU-DESIGN） | 触屏上常驻入口占顶栏；「长按 + 滑动松手」一步到位，并取代了 v0.15.0 前的顶栏 ☰ 工具簇 |
 | 封面交互 | 点封面 = 直接预览；悬停浮现三小钮 | 点封面 = 图书简介卡（先看后开），三动作（打开/编辑/删除）收进卡内、封面三小钮隐藏 | 触屏误触即开书 + 小钮不显眼；简介卡动作程序化点击卡内隐藏原钮复用本文件全部业务流（doc-info.js，零补丁，DOC-INFO-DESIGN） |
 | Ctrl+K | 键盘 | ⌘K 按钮 | 无键盘（按钮本就存在） |
 
@@ -239,18 +244,30 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
   浅色主题用同色相深支，避免亮色压浅纸对比度不足。
 
 
-## 动效规范（2026-10-08 成文，A5）
+## 动效规范（2026-10-08 成文，A5；2026-12-24 修订）
 
 事实标准自现有实现归纳；新增动效一律按此对齐，防止散化。
 
 - **时长三档**：微 ~100ms（按压反馈、scale 微缩）｜标准 160–200ms
   （过渡、淡入、对话框进出 180/120）｜场景 ~300ms（编排：工具簇生长、
-  开场 rise-in）。不出现 400ms 以上的**交互响应**动画；两类豁免：
-  开场编排的 stagger 总时长、**氛围性宣告动画**（呼吸光 ink-breathe
-  600ms——一次性、非交互阻塞、终态透明）与存量闪烁 lnk-flash
-  0.45s×2（摘录跳回定位，既有行为）。
-- **缓动**：进场一律 `--ease-out-expo`（快速起步、丝滑收尾），收场
-  `--ease-in-expo`；不用 linear 与弹性 overshoot。
+  开场 rise-in；v0.15.0 起顶/底栏滑移 280ms、退场 240ms，底栏晚 30ms）。
+  不出现 400ms 以上的**交互响应**动画；两类豁免：开场编排的 stagger
+  总时长、**氛围性宣告动画**（呼吸光 ink-breathe，v0.15.0 起 860ms，原
+  600ms——一次性、非交互阻塞、终态透明）与存量闪烁 lnk-flash 0.45s×2
+  （摘录跳回定位，既有行为）。
+- **缓动**（2026-12-24 修订）：
+  - 进场默认 `--ease-out-expo`（快速起步、丝滑收尾）。
+  - 大面积滑移与柔和进场用 `--ease-out-soft`（`cubic-bezier(0.22, 0.61, 0.36, 1)`，
+    定义在 mobile.css 的 `:root`，v0.15.0 起）：阅读顶/底栏、正文内距、标注
+    工具条入场、长按光环、主题印记旋转、圆环盘的选中反馈。顶底栏与内距是
+    **状态型滑移，进出对称**，两个方向同用此令牌。
+  - 层与盘的收场（对话框、圆环盘的收盘/提交）用 `--ease-in-expo`。
+  - 不用 linear 与弹性 overshoot（控制点落在 [0, 1] 外的曲线都算）。
+  - **缓动一律写令牌**，不写字面曲线，也不写 `ease` / `ease-out` 关键字。
+    存量豁免三处：`lnk-flash` 的 `ease-in-out`、工具簇 reduce 块里的两处
+    `150ms ease`。
+  - 哨兵：`test/mobile-regressions.test.js`「动效规范哨兵」——字面曲线只许
+    出现在令牌定义处、无过冲、时长后不跟缓动关键字。
 - **错峰步进**：列表/卡片入场编排 35ms/项（card-in 已有），工具簇
   40ms/钮——同屏不超过 13 项步进（card-in 已 `min(--i, 12)` 封顶）。
 - **进出对称**：对话框进场 180ms scale 0.96→1 + 淡入，退场 120ms
@@ -260,6 +277,10 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
   `@media (prefers-reduced-motion: reduce)` 跳过块；JS 侧
   （dialog-motion）安装前检测。降级保留布局性 transform（如工具簇
   菜单的 translateY(-40%) 是定位不是动画）。
+  **带状态类或祖先类的规则优先级更高**（`body.preview-immersive .preview-head`、
+  `.radial-wheel.is-closing` 这类），reduce 块里必须按**同样的选择器点名再压
+  一次**——只写基础选择器压不住，v0.15.0 的顶底栏退场、正文内距与圆环盘离场
+  都漏在这里（2026-12-24 修复）。哨兵按选择器逐条核对带过渡/动画的规则。
 - **一次性宣告动画**（模式切换等）：类挂上自动播、keyframes 终态
   forwards 透明停留、类摘除即消失——参考标注呼吸光
   （`body.ink-active #previewOverlay::after`）。
@@ -314,9 +335,15 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
   画布 auto 外边距」的计算样式。别用 `offsetLeft`——它是取整的，页面
   居中落在半像素上时（真机实测 140.51 对 141）墨迹层偏出半个 CSS 像素。
 - **覆盖式沉浸与布局稳定**：2026-12 起 `.preview-head` / `.preview-foot` 改为半透明覆盖浮层，
-  进出沉浸仅滑出/淡出浮层，不再改动 `#previewBody` 尺寸（已移除旧版 `imm-resize` 900ms 过渡）；
-  但缩放落定或横竖屏旋转时画布矩形仍可能异步更新，墨迹层保留 400ms 后复查画布矩形的
-  `probeLayoutSettle` 兜底。
+  进出沉浸仅滑出/淡出浮层，不再改动 `#previewBody` 尺寸（已移除旧版 `imm-resize` 900ms 过渡）。
+  但 v0.15.0 起浮栏让位时 `#previewBody` 的上下**内距**会走 280ms/240ms 过渡
+  （进出沉浸、进出标注与选词），页面有纵向余量时画布位置在过渡期间逐帧变化
+  （最多约 27px）。墨迹层与摘录文本层靠 `solace-preview-follow` 逐帧跟随：
+  `immersive.js`（切换、resize）、`ink.js`（`setActive`，进出标注）、`link.js`
+  （选词开关）派发，跟随窗口 700ms，权威布局落地即停。注意 `ink.js` 的
+  `setActive` 自己也是触发源——先起跟随再铺权威位置，否则末位的 `applyLayout`
+  读到的是过渡初值、不起跟随的话墨迹层停在旧位。缩放落定或横竖屏旋转时画布矩形
+  仍可能异步更新，墨迹层保留 400ms 后复查画布矩形的 `probeLayoutSettle` 兜底。
 - **事件契约**：`solace-ink-layout`（preview.js 取到页对象、设定画布
   尺寸之后、开始渲染之前派发，detail 带 docId / 页码 / 设备像素 w·h /
   显示 cssW·cssH / 存储坐标 baseW·baseH；页码是 `renderPage` 入口那一刻

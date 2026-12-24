@@ -3,7 +3,7 @@
 // 复用 ink-live.mjs（采样/线宽模型）、ink-erase.mjs（局部擦除）与 ink-render.mjs（轮廓与荧光合成）。
 import { getStroke } from '../../vendor/perfect-freehand.js'
 import {
-  streamlineFor, newModel, feed, liveWidth, sampleMinDist,
+  streamlineFor, newModel, feed, trackPenPressure, liveWidth, sampleMinDist,
   strokeWidthForScale, eraserRadiusForScale
 } from './ink-live.mjs'
 import { splitStroke } from './ink-erase.mjs'
@@ -594,6 +594,7 @@ export function createSketchSurface ({
       drawn: 0,
       minDist: sampleMinDist(metrics.cssPerUnit)
     }
+    trackPenPressure(drawing, pt)
     onDrawStateChange?.(true, { clientX: e.clientX, clientY: e.clientY })
     scheduleLive()
   }
@@ -647,6 +648,7 @@ export function createSketchSurface ({
       if (prev && Math.hypot(pt.x - prev.x, pt.y - prev.y) < drawing.minDist) continue
       drawing.pts.push(pt)
       if (drawing.model) feed(drawing.model, drawing.pts)
+      trackPenPressure(drawing, pt)
     }
     scheduleLive()
   }
