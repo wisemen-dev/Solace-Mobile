@@ -495,6 +495,16 @@ apksigner verify --print-certs android/app/build/outputs/apk/release/app-release
 - debug 与 release 签名不同，不能互相覆盖安装；切换前先备份
   `SolaceLibrary/`（`annotations/`、`links/` 没有桌面端母本）。
 
+## 3D 书脊档案阵列（SPINE-3D）
+
+详设见 `docs/SPINE-3D-DESIGN.md`。
+`spine-group.js` 同步注册 `window.__spineGroups`，首次渲染有图书的书脊时按需加载 3D（隐藏保留
+`.doc-card` 节点，打开 PDF 与全文命中跳页复用 `app.js` 原链路），`Three.js`（MIT）
+经 `scripts/three-entry.mjs` 离线树摇打包至 `www/vendor/three.js`。返回键链在
+抽屉之后、退出提示之前插入 `window.__spine3dBack?.()`（降书 → 复位镜头 → 退出）；
+支持 2D/3D 切换与 `webglcontextlost` 自动回退。同步上游时 staging 保留
+上一版 `three.js`，并在换入后与其他 vendor 产物一起重建。
+
 ## 上游同步流程
 
 ```bash

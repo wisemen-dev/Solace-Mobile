@@ -4093,6 +4093,10 @@
       lastBackAt = 0;
       return;
     }
+    if (window.__spine3dBack?.()) {
+      lastBackAt = 0;
+      return;
+    }
     const now = Date.now();
     if (now - lastBackAt < 2e3) {
       App.exitApp();

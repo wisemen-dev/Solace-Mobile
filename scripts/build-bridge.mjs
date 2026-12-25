@@ -78,7 +78,23 @@ await build({
 })
 console.log(`perfect-freehand.js ${(statSync(pfOut).size / 1024).toFixed(1)} KB`)
 
-// 两个 bundle 都成功后才换移动层：esbuild 失败时 www 保持上一版完整可用
+// three（MIT）按需树摇单独打包成 ESM：spine-3d.js 经相对路径 import，离线自包含
+const threeOut = join(root, 'www/vendor/three.js')
+await build({
+  entryPoints: [join(root, 'scripts/three-entry.mjs')],
+  bundle: true,
+  format: 'esm',
+  platform: 'browser',
+  target: 'es2022',
+  outfile: threeOut,
+  legalComments: 'inline', // Three.js MIT 归属随产物分发
+  minify: true,
+  sourcemap: false,
+  logLevel: 'info'
+})
+console.log(`three.js ${(statSync(threeOut).size / 1024).toFixed(1)} KB`)
+
+// 三个 bundle 都成功后才换移动层：esbuild 失败时 www 保持上一版完整可用
 // （旧序先换移动层再打包，桥失败会留下新 UI + 旧桥的混合树）
 replaceDir(join(root, 'mobile-web/js/mobile'), join(root, 'www/js/mobile'))
 replaceDir(join(root, 'mobile-web/css'), join(root, 'www/css'), [join(root, 'www/css/style.css')])

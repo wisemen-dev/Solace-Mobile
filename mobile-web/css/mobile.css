@@ -323,6 +323,7 @@ button,
 body,
 .layout,
 .main {
+  position: relative;
   height: 100vh;
   height: 100dvh;
 }
@@ -3165,6 +3166,323 @@ body.scratch-open #btnInkFab {
   transform: scale(1);
 }
 
+/* ---------- 3D 书脊档案阵列（spine-3d.js） ----------
+   建筑感低饱和磨砂 HUD + 细线引导卡片：全部复用三主题色温令牌与动效令牌，
+   可点控件严格 ≥ 44×44px；静止态隐藏宿主 #docGrid（保留 .doc-card 委托链路） */
+.main.spine-3d-on #docGrid { display: none !important; }
+.spine-3d-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.spine-3d-stage[hidden] { display: none; }
+.spine-3d-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+.spine-3d-canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.spine-3d-sr-only,
+.spine-3d-nav:not(:focus-within) {
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.spine-3d-sr-only { position: absolute; }
+.spine-3d-nav {
+  position: absolute;
+  top: 64px;
+  left: 12px;
+  right: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  z-index: 5;
+  pointer-events: none;
+}
+.spine-3d-nav .spine-3d-pill { pointer-events: auto; }
+.spine-3d-nav [aria-disabled="true"] { color: var(--muted); }
+.spine-3d-hud-tl {
+  position: absolute;
+  top: 16px;
+  left: 20px;
+  pointer-events: none;
+  z-index: 3;
+}
+.spine-3d-summary {
+  font-family: 'SFMono-Regular', Consolas, ui-monospace, monospace;
+  font-size: 12px;
+  letter-spacing: 0.045em;
+  color: var(--muted);
+}
+.spine-3d-hud-tr {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 4;
+}
+.spine-3d-pill {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--float-line);
+  background: var(--float-surface);
+  color: var(--float-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 var(--rim-top);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform var(--dur-fast) var(--ease-out-expo),
+              border-color var(--dur-fast) var(--ease-out-soft),
+              color var(--dur-fast) var(--ease-out-soft);
+}
+.spine-3d-pill[hidden] { display: none; }
+.spine-3d-pill:active { transform: scale(0.95); }
+.spine-3d-restore {
+  position: absolute;
+  top: 72px;
+  right: max(18px, env(safe-area-inset-right));
+  z-index: 6;
+}
+.spine-3d-hud-bl {
+  position: absolute;
+  left: 20px;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  max-width: min(62vw, 560px);
+  z-index: 3;
+  pointer-events: none;
+}
+.spine-3d-cat-label {
+  font-family: 'SFMono-Regular', Consolas, ui-monospace, monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.14em;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+.spine-3d-counter {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.spine-3d-idx {
+  font-family: var(--font-display);
+  font-size: 32px;
+  line-height: 1;
+  color: var(--text);
+}
+.spine-3d-total {
+  font-family: 'SFMono-Regular', Consolas, ui-monospace, monospace;
+  font-size: 13px;
+  color: var(--muted);
+}
+.spine-3d-rail {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  max-width: 100%;
+  padding-bottom: 2px;
+  pointer-events: auto;
+  scrollbar-width: none;
+}
+.spine-3d-rail::-webkit-scrollbar { display: none; }
+.spine-3d-rail-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--float-line);
+  background: var(--float-surface);
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: transform var(--dur-fast) var(--ease-out-expo),
+              color var(--dur-fast) var(--ease-out-soft),
+              border-color var(--dur-fast) var(--ease-out-soft),
+              background var(--dur-fast) var(--ease-out-soft);
+}
+.spine-3d-rail-btn.is-active {
+  color: var(--text);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  background: color-mix(in srgb, var(--accent) 16%, var(--float-surface));
+}
+.spine-3d-rail-btn:active { transform: scale(0.96); }
+.spine-3d-rail-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.spine-3d-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  opacity: 0.8;
+}
+.spine-3d-inspect {
+  position: absolute;
+  right: max(22px, env(safe-area-inset-right));
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 4;
+  width: min(305px, 39%);
+  animation: spine-3d-in 220ms var(--ease-out-expo) both;
+}
+.spine-3d-inspect[hidden] { display: none; }
+@keyframes spine-3d-in {
+  from { opacity: 0; transform: translateY(-46%) translateX(12px); }
+  to { opacity: 1; transform: translateY(-50%) translateX(0); }
+}
+.spine-3d-inspect-card {
+  width: 100%;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--float-line);
+  background: var(--float-surface);
+  color: var(--float-text);
+  backdrop-filter: blur(18px) saturate(1.2);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  box-shadow: var(--shadow-md), inset 0 1px 0 var(--rim-top);
+}
+.spine-3d-inspect-head {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.spine-3d-inspect-head .spine-3d-info-btn { font-size: 22px; }
+.spine-3d-inspect-code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: 'SFMono-Regular', Consolas, ui-monospace, monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+  color: var(--accent);
+  text-transform: uppercase;
+}
+.spine-3d-inspect-title {
+  margin: 6px 0 10px;
+  font-family: var(--font-display);
+  font-size: 16.5px;
+  font-weight: 500;
+  line-height: 1.38;
+  color: var(--float-text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.spine-3d-inspect-bar {
+  height: 3px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+.spine-3d-inspect-bar i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  transition: width 240ms var(--ease-out-soft);
+}
+.spine-3d-inspect-bar i[data-done='1'] { background: var(--success); }
+.spine-3d-inspect-meta {
+  margin-top: 7px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.spine-3d-inspect-actions {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.spine-3d-open-btn {
+  flex: 1;
+  min-height: 44px;
+  padding: 0 14px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.spine-3d-info-btn {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  border: 1px solid var(--float-line);
+  background: transparent;
+  color: var(--float-text);
+  font-size: 17px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform var(--dur-fast) var(--ease-out-expo),
+              border-color var(--dur-fast) var(--ease-out-soft);
+}
+.spine-3d-info-btn:active { transform: scale(0.94); }
+
+.spine-3d-stage.is-compact-inspect.is-inspecting .spine-3d-hud-bl { visibility: hidden; }
+.spine-3d-stage.is-compact-inspect .spine-3d-inspect {
+  top: auto;
+  right: 12px;
+  left: 12px;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  width: auto;
+  transform: none;
+  animation-name: spine-3d-in-mobile;
+}
+@keyframes spine-3d-in-mobile {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (max-width: 899.98px) {
+  .spine-3d-hud-tl { top: 12px; left: 14px; }
+  .spine-3d-hud-tr { top: 10px; right: 12px; }
+  .spine-3d-hud-bl { left: 14px; right: 14px; max-width: none; bottom: max(12px, env(safe-area-inset-bottom)); }
+  .spine-3d-hint { display: none; }
+  .spine-3d-restore { top: 64px; right: 12px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .btn-primary:active,
   .btn-ghost:active,
@@ -3209,6 +3527,15 @@ body.scratch-open #btnInkFab {
   /* 收盘/选中离场的状态规则优先级高于 .radial-wheel，同上点名压掉 */
   .radial-wheel.is-closing,
   .radial-wheel.is-committed { transition: none; }
+  .spine-3d-pill:active,
+  .spine-3d-rail-btn:active,
+  .spine-3d-info-btn:active { transform: none; }
+  .spine-3d-pill,
+  .spine-3d-rail-btn,
+  .spine-3d-inspect-bar i,
+  .spine-3d-info-btn { transition: none; }
+  .spine-3d-inspect,
+  .spine-3d-stage.is-compact-inspect .spine-3d-inspect { animation: none; }
 }
 
 /* ---------- Android 15 edge-to-edge / 手势条安全区 ----------

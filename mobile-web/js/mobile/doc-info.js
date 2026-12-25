@@ -12,6 +12,7 @@ const grid = document.getElementById('docGrid')
 let dlg = null
 let seq = 0                 // 打开序号：异步装载的代数作废（关卡/换书即弃）
 let openCard = null         // 当前简介对应的卡元素（动作复用时校验仍在 DOM）
+let openDocId = null        // 当前简介对应的 docId（3D 书脊模式无 .doc-cover-ops 时直达委托）
 const authorCache = makeLru(12) // docId -> 作者串（''=无/失败；undefined=未缓存）
 
 /* ---- 拦截：捕获相先于 body 委托（冒泡相），stopPropagation 即截断 ---- */
@@ -61,7 +62,7 @@ function ensureDlg () {
   document.body.appendChild(wrap.firstElementChild)
   dlg = document.getElementById('docInfoDialog')
   const closeInfo = () => { seq++; dlg.close() }
-  dlg.addEventListener('close', () => { seq++; openCard = null })
+  dlg.addEventListener('close', () => { seq++; openCard = null; openDocId = null })
   dlg.querySelector('#btnDocInfoClose').addEventListener('click', closeInfo)
   dlg.addEventListener('click', (e) => { if (e.target === dlg) closeInfo() })
   dlg.querySelector('#btnDocInfoOpen').addEventListener('click', () => act('[data-action="preview-doc"]'))
@@ -73,14 +74,33 @@ function ensureDlg () {
 // 删除确认（含笔记处理勾选）、打开与命中跳页全部走 app.js 原路径
 function act (selector) {
   const card = openCard
+  const docId = openDocId
   seq++
   dlg.close()
-  if (!card || !card.isConnected || !card.querySelector(selector)) {
-    window.toast?.('书目已变化，请重试')
+  if (card && card.isConnected && card.querySelector(selector)) {
+    if (selector === '[data-action="preview-doc"]') window.__docInfoBypass = true
+    card.querySelector(selector).click()
     return
   }
-  if (selector === '[data-action="preview-doc"]') window.__docInfoBypass = true
-  card.querySelector(selector).click()
+  const m = selector.match(/\[data-action="([^"]+)"\]/)
+  const action = m ? m[1] : ''
+  // 书脊视图卡片无 .doc-cover-ops 原钮，只要卡片仍在 DOM 中即合成一次性委托节点交由 app.js 处理
+  if (action && docId && grid?.querySelector(`.doc-card[data-id="${docId}"]`)) {
+    const proxy = document.createElement('span')
+    proxy.dataset.action = action
+    proxy.dataset.id = docId
+    proxy.style.display = 'none'
+    document.body.appendChild(proxy)
+    try {
+      if (action === 'preview-doc') window.__docInfoBypass = true
+      proxy.click()
+    } finally {
+      window.__docInfoBypass = false
+      proxy.remove()
+    }
+    return
+  }
+  window.toast?.('书目已变化，请重试')
 }
 
 /* ---- 数据装载（库内字段现成；统计三源并行；作者惰性读） ---- */
@@ -115,9 +135,11 @@ async function authorOf (docId) {
   }
 }
 
-async function openInfo (docId, card) {
+export async function openDocInfo (docId, card) {
   const mySeq = ++seq
-  openCard = card
+  const targetCard = card || grid?.querySelector(`.doc-card[data-id="${docId}"]`) || null
+  openCard = targetCard
+  openDocId = docId
   ensureDlg()
 
   const lib = await window.solace.getLibrary()
@@ -125,11 +147,18 @@ async function openInfo (docId, card) {
   const doc = lib.documents.find(d => d.id === docId)
   if (!doc) { window.toast?.('书目已变化'); return }
 
-  // 封面缩略直接复用卡上已加载位图（§2 决策 8，零额外 IO）
-  const img = card.querySelector('.doc-cover-img')
+  // 封面缩略优先复用卡上已加载位图（零额外 IO）；无 src（如 3D 书脊视图）则同源直读封面 URL
+  const img = targetCard?.querySelector('.doc-cover-img')
+  const src = img?.getAttribute?.('src') || ''
   const coverEl = dlg.querySelector('#docInfoCover')
-  if (img) coverEl.src = img.src
-  else coverEl.removeAttribute('src')
+  if (src) {
+    coverEl.src = img.src || src
+  } else {
+    coverEl.removeAttribute('src')
+    window.solace?.getCoverUrl?.(docId).then((url) => {
+      if (url && mySeq === seq) coverEl.src = url
+    }).catch(() => {})
+  }
 
   dlg.querySelector('#docInfoTitle').textContent = doc.title
   const authorRow = dlg.querySelector('#docInfoAuthor')
@@ -158,7 +187,7 @@ async function openInfo (docId, card) {
   // 全文命中态：主按钮变「打开 · 第 N 页」（平板封面卡不渲染徽标行——
   // 2026-11-22 上游化 isMobile 只留书名，页码改存 .doc-card 的 data-hit；
   // 解析不到退普通打开——app.js 的 jump 逻辑始终兜底）
-  const hitPage = Number(card.dataset.hit) || 0
+  const hitPage = Number(targetCard?.dataset?.hit) || 0
   dlg.querySelector('#btnDocInfoOpen').textContent =
     hitPage ? `📖 打开 · 第 ${hitPage} 页` : '📖 打开读本'
 
@@ -185,3 +214,6 @@ async function openInfo (docId, card) {
   if (author) authorRow.textContent = author
   else authorRow.textContent = ''
 }
+
+const openInfo = openDocInfo
+window.__openDocInfo = openDocInfo

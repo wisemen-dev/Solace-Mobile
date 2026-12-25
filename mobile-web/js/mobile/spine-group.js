@@ -4,4 +4,23 @@
 // （显式暴露问题，优于按桌面口径静默错排）。
 import { groupSpines } from './spine-group.mjs'
 
-window.__spineGroups = groupSpines
+let update3d
+let load3d
+let pendingPayload
+
+window.__spineGroups = (docs, categories, keyword) => {
+  const res = groupSpines(docs, categories, keyword)
+  const payload = { categories, res }
+  if (update3d) update3d(payload)
+  else if (docs.length && update3d !== null) {
+    pendingPayload = payload
+    load3d ??= import('./spine-3d.js').then(({ initSpine3d }) => {
+      update3d = initSpine3d()
+      update3d?.(pendingPayload)
+    }).catch((error) => {
+      update3d = null
+      console.warn('3D 书脊加载失败', error)
+    }).finally(() => { pendingPayload = null })
+  }
+  return res
+}

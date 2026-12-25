@@ -479,6 +479,11 @@ App.addListener('backButton', () => {
     lastBackAt = 0
     return
   }
+  // 3D 书脊视角：先降下抬升书体 → 次复位自由环绕镜头 → 最后才落到退出提示
+  if (window.__spine3dBack?.()) {
+    lastBackAt = 0
+    return
+  }
   // 根界面：再按一次退出（Android 惯例，防误触）；2 秒窗口
   const now = Date.now()
   if (now - lastBackAt < 2000) {

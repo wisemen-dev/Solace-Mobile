@@ -254,12 +254,12 @@ if (sharedText.includes('  const d = now\n')) {
 
 
 
-/* ---- 4.6 桥/perfect-freehand 兜底拷贝 ----
-   build-bridge 在换入 www 之后才运行；staging 本身不含这两个 bundle。
+/* ---- 4.6 vendor bundle 兜底拷贝 ----
+   build-bridge 在换入 www 之后才运行；staging 本身不含这些 bundle。
    先把当前 www 的产物复制进 staging：即使随后 esbuild 失败/依赖缺失，
    新 www 也不会变成 window.solace 不存在的无桥树（旧桥可能陈旧，但脚本
    会以非零退出明确报错）。首次构建无旧产物时仍由 build-bridge 负责。 */
-for (const f of ['solace-bridge.js', 'perfect-freehand.js']) {
+for (const f of ['solace-bridge.js', 'perfect-freehand.js', 'three.js']) {
   const src = join(WWW, 'vendor', f)
   if (existsSync(src)) cpSync(src, join(STAGING, 'vendor', f))
 }

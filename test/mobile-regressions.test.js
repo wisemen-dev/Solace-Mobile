@@ -5496,3 +5496,50 @@ test('样式规范哨兵：.ink-seg-btn 满足 44px 触控目标且 .ink-pop-pan
   assert.ok(/\.ink-seg-btn\s*\{[^}]*min-height:\s*44px/.test(block), '.ink-seg-btn 必须保证 44px 触控高度')
   assert.equal(/#fff\b|rgba\(\s*255\s*,\s*255\s*,\s*255\b/i.test(block), false, '.ink-pop-panel 应统一使用主题浮层色温令牌，不得硬编码纯白')
 })
+
+test('SPINE-3D 规范哨兵：44px 触控目标、全令牌配色与 reduced-motion 全覆盖', () => {
+  const css = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
+  const start = css.indexOf('/* ---------- 3D 书脊档案阵列（spine-3d.js） ----------')
+  const end = css.indexOf('@media (prefers-reduced-motion: reduce)', start)
+  assert.ok(start > 0 && end > start, '应定位到 .spine-3d 样式段')
+  const block = css.slice(start, end)
+  assert.equal(/#fff\b|rgba\(\s*255\s*,\s*255\s*,\s*255\b/i.test(block), false, '3D HUD 不得硬编码纯白')
+  for (const sel of ['.spine-3d-pill', '.spine-3d-rail-btn', '.spine-3d-open-btn']) {
+    const re = new RegExp(`\\${sel}\\s*\\{[^}]*min-height:\\s*44px`)
+    assert.ok(re.test(block), `${sel} 必须保证 44px 触控高度`)
+  }
+  assert.ok(/\.spine-3d-info-btn\s*\{[^}]*width:\s*44px[^}]*height:\s*44px/.test(block), '.spine-3d-info-btn 必须为 44×44px')
+
+  const reduced = cssRules(css, { reduced: true })
+  const still = (prop) => new Set(reduced.filter(r => new RegExp(`(^|;)\\s*${prop}:\\s*none\\b`).test(r.decl)).map(r => r.sel))
+  const noTransition = still('transition')
+  const noAnimation = still('animation')
+  const gaps = []
+  for (const r of cssRules(css)) {
+    if (!/^\.spine-3d-/.test(r.sel)) continue
+    if (/(?:^|;)\s*transition:\s*[^;]*\dm?s/.test(r.decl) && !noTransition.has(r.sel)) gaps.push(`${r.sel} → transition`)
+    if (/(?:^|;)\s*animation:\s*[^;]*\dm?s/.test(r.decl) && !noAnimation.has(r.sel)) gaps.push(`${r.sel} → animation`)
+  }
+  assert.deepEqual(gaps, [], '3D 书脊视图所有过渡/动画均须在 reduced-motion 中压掉')
+})
+
+test('SPINE-3D 返回键分层合约与 doc-info 书脊模式委托', () => {
+  const bootSrc = readFileSync(new URL('../bridge/boot.mjs', import.meta.url), 'utf8')
+  const sidebarIdx = bootSrc.indexOf("sidebar.classList.contains('open')")
+  const backIdx = bootSrc.indexOf('window.__spine3dBack?.()')
+  const exitIdx = bootSrc.indexOf('App.exitApp()')
+  assert.ok(sidebarIdx > 0 && backIdx > sidebarIdx && exitIdx > backIdx, '__spine3dBack 须排在抽屉收起之后、退出提示之前')
+
+  const docInfoSrc = readFileSync(new URL('../mobile-web/js/mobile/doc-info.js', import.meta.url), 'utf8')
+  assert.match(docInfoSrc, /export async function openDocInfo/)
+  assert.match(docInfoSrc, /window\.__openDocInfo = openDocInfo/)
+  assert.match(docInfoSrc, /getCoverUrl/)
+  assert.match(docInfoSrc, /finally\s*\{\s*window\.__docInfoBypass = false/)
+
+  // 防回归：spine-3d.js 监听 #docGrid 的 MutationObserver，绝不可回写 grid.classList/setAttribute（会导致 Blink 微任务死循环卡死首屏）
+  const spine3dSrc = readFileSync(new URL('../mobile-web/js/mobile/spine-3d.js', import.meta.url), 'utf8')
+  assert.equal(/grid\.classList\.(?:add|remove|toggle)|grid\.setAttribute/.test(spine3dSrc), false, 'spine-3d.js 不得修改被监听的 #docGrid 属性')
+  assert.match(spine3dSrc, /finally\s*\{\s*window\.__docInfoBypass = false/)
+  const cssSrc = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
+  assert.match(cssSrc, /\.main\.spine-3d-on #docGrid\s*\{\s*display:\s*none\s*!important;\s*\}/)
+})
