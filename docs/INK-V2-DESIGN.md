@@ -757,4 +757,4 @@ CSS × dpr，纵向再加状态栏 70px（用页面内贴一个固定定位色�
   `test/ink-live.test.js` 逐点对拍 perfect-freehand 与 `easePenPressure`，
   `test/mobile-regressions.test.js` 锁两套书写引擎的接线。
 - **书写体验专项优化**（2026-12-24，详见 `docs/WRITING-EXPERIENCE.md`）
-  PDF 和画板共用采样、增量描边和钢笔临时线头。活动层采用标准 2D 画布。真实末点在抬笔时写入笔迹。粗细弹层提供连续笔宽、0%–100% 稳定器和三态手指书写策略。非默认稳定器参数随笔迹保存。
+  PDF 和画板共用采样、增量描边和钢笔临时线头（`stroke-input.mjs` + `writing-panel.mjs`）。活动层采用标准 2D 画布。真实末点在抬笔时写入笔迹。粗细弹层提供连续笔宽、0%–100% 稳定器和三态手指书写策略。非默认稳定器参数（`stabilizer` / `stabilizerScale`）与实体钢笔低压校准曲线版本（`pressureCurve: 1`）作为可选字段随笔迹保存，向后兼容旧笔迹。

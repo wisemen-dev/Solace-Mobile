@@ -21,7 +21,6 @@ import {
   setTouchWriteMode,
   recordPenSeen,
   consumeAutoPenHint,
-  placeWritingPanel,
   clearPenSeen,
   canPointerWrite,
   clampToolWidth,
@@ -33,6 +32,7 @@ import {
   collectMoveSamples,
   evictTouchPointers
 } from '../mobile-web/js/mobile/stroke-input.mjs'
+import { placeWritingPanel, buildWritingWidthPanel } from '../mobile-web/js/mobile/writing-panel.mjs'
 import { LIGHT_PRESSURE_CURVE, penPressureStep, liveWidth, sampleMinDist } from '../mobile-web/js/mobile/ink-live.mjs'
 
 test('rawEventPressure：仅真手写笔在 pen 工具下读取硬件压感，其余与异常值统一归 0.5', () => {
@@ -445,8 +445,54 @@ test('实时笔采样先吃 rawupdate，再合并 pointermove 的迟到批次，
   const sample = (x, t, type = 'pointermove') => ({ pointerType: 'pen', type, clientX: x, clientY: 10, timeStamp: t, pressure: 0.12 })
   const raw = sample(16, 16, 'pointerrawupdate')
   collectMoveSamples(d, { ...raw, getCoalescedEvents: () => [sample(14, 8), raw] }, rect, 100, 100)
-  const later = sample(18, 20)
+  // 同毫秒连续到达的第二次 pointerrawupdate 不应被 previousRawStamp <= 误删
+  collectMoveSamples(d, sample(17, 16, 'pointerrawupdate'), rect, 100, 100)
+  const later = sample(19, 20)
   collectMoveSamples(d, { ...later, getCoalescedEvents: () => [sample(14, 8), sample(16, 16), later] }, rect, 100, 100)
-  collectMoveSamples(d, sample(20, 28), rect, 100, 100)
-  assert.deepEqual(d.pts.map(({ x }) => +x.toFixed(6)), [10, 14, 16, 18, 20])
+  collectMoveSamples(d, sample(21, 28), rect, 100, 100)
+  assert.deepEqual(d.pts.map(({ x }) => +x.toFixed(6)), [10, 14, 16, 17, 19, 21])
+})
+
+test('writing-panel：统一装配粗细预设、滑杆与手指书写三态，缺省预览色走主题令牌', () => {
+  const makeEl = (tag) => ({
+    tag,
+    className: '',
+    innerHTML: '',
+    textContent: '',
+    dataset: {},
+    style: {},
+    children: [],
+    listeners: {},
+    classList: {
+      set: new Set(),
+      add (c) { this.set.add(c) },
+      toggle (c, on) { if (on) this.set.add(c); else this.set.delete(c) }
+    },
+    appendChild (c) { this.children.push(c); return c },
+    addEventListener (t, fn) { (this.listeners[t] ||= []).push(fn) }
+  })
+  const container = makeEl('div')
+  const doc = { createElement: makeEl }
+  let picked = null
+  let slid = null
+  buildWritingWidthPanel(container, doc, {
+    tool: 'pen',
+    color: '',
+    presets: [1.8, 2.8, 4.2],
+    current: 2.3,
+    isEraser: false,
+    onPresetSelect: w => { picked = w },
+    onWidthInput: w => { slid = w }
+  })
+  assert.equal(container.classList.set.has('ink-pop-panel'), true)
+  assert.equal(container.children.length, 4, '预设行 + 笔宽滑杆 + 稳定器滑杆 + 手指书写三态')
+  // 验证无指定笔色时回退到主题令牌 var(--on-dark) 而非硬编码 #fff
+  const previewBar = container.children[1].children[1].children[0].children[0]
+  assert.equal(previewBar.style.background, 'var(--on-dark)')
+  container.children[0].children[2].listeners.click[0]()
+  assert.equal(picked, 4.2)
+  const wInput = container.children[1].children[1].children[1]
+  wInput.value = '3.5'
+  wInput.listeners.input[0]({ stopPropagation () {} })
+  assert.equal(slid, 3.5)
 })

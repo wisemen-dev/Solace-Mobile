@@ -77,7 +77,7 @@ SolaceLibrary/boards/
 }
 ```
 
-- **stroke 结构与 `annotations/` 完全一致**：`{ tool: 'pen' | 'hl', color, width, pressure: 0 | 1, pts: [x, y(, p)…] }`，共用 `bridge/stroke-schema.mjs` 校验与 `ink-render.mjs` / `ink-erase.mjs`。
+- **stroke 结构与 `annotations/` 完全一致**：`{ tool: 'pen' | 'hl', color, width, pressure: 0 | 1, pressureCurve?, stabilizer?, stabilizerScale?, pts: [x, y(, p)…] }`，共用 `bridge/stroke-schema.mjs` 校验与 `ink-render.mjs` / `ink-erase.mjs`。
 - **坐标系**：页面单位空间（左上原点，y 向下）。竖版 A4 为 `1000 × 1414`，横版为 `1414 × 1000`；渲染时按 `k = 画布设备像素宽 / size.w` 等比映射。
 - `origin` 可选，由 F2 保存时写入来源书目与页码；`bg` 仅存参数，换背景不改动已有笔迹。
 

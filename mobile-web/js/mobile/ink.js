@@ -26,7 +26,8 @@ import { askConfirm } from '../dialog.js'
 import { jumpPage } from './page-jump.mjs'
 import { splitStroke } from './ink-erase.mjs'
 import { eraserRadiusForScale, boxFor, boxContains, clipBox, growBox } from './ink-live.mjs'
-import { eventToPagePoint, beginStrokeState, collectMoveSamples, evictTouchPointers, getLiveCanvasContext, restorePredictionPatch, paintLivePen, paintLiveHighlighter, appendReleasePoint, consumeAutoPenHint, recordPenSeen, clearPenSeen, canPointerWrite, mountTouchModeControl, clampToolWidth, isValidToolWidth, toolbarWidthBarPx, mountStrokeSliders, placeWritingPanel } from './stroke-input.mjs'
+import { eventToPagePoint, beginStrokeState, collectMoveSamples, evictTouchPointers, getLiveCanvasContext, restorePredictionPatch, paintLivePen, paintLiveHighlighter, appendReleasePoint, consumeAutoPenHint, recordPenSeen, canPointerWrite, clampToolWidth, isValidToolWidth, toolbarWidthBarPx } from './stroke-input.mjs'
+import { buildWritingWidthPanel, placeWritingPanel } from './writing-panel.mjs'
 import { encodeStroke, createInkRenderer } from './ink-render.mjs'
 import { pinchFrame, clampFrame, settleScroll, computeRegion, needShift, gestureK, smoothPinchSample, MARGIN_RATIO } from './ink-zoom.mjs'
 
@@ -42,17 +43,16 @@ const TOOLS = {
 }
 const LEGACY_PEN_WIDTH_MAP = { 1.5: 1.8, 2.5: 2.8, 4: 4.2 }
 const TOOL_STATE_KEY = 'solace.ink.tools'
-// M5：应用冷启动复位手写笔会话时间戳，「自动」模式在本次会话首次检测到笔前允许手指书写
-clearPenSeen(typeof localStorage !== 'undefined' ? localStorage : null)
 // 工具/颜色/粗细记忆：各工具一套，跨会话保留（localStorage，不进 library.json）
 const toolMemo = { tool: 'pen', pen: { color: '#e03131', width: 2.8 }, hl: { color: '#fff00a', width: 12 }, eraser: { r: 14 } }
 {
   try {
     const raw = JSON.parse(localStorage.getItem(TOOL_STATE_KEY) || '{}')
+    const legacyWidths = !(raw.v >= 2)
     if (TOOLS[raw.tool]) toolMemo.tool = raw.tool
     for (const t of ['pen', 'hl']) {
       const m = raw[t]
-      const w = m && t === 'pen' ? (LEGACY_PEN_WIDTH_MAP[m.width] ?? m.width) : m?.width
+      const w = m && t === 'pen' && legacyWidths ? (LEGACY_PEN_WIDTH_MAP[m.width] ?? m.width) : m?.width
       if (m && TOOLS[t].colors.includes(m.color) && isValidToolWidth(t, w)) toolMemo[t] = { color: m.color, width: clampToolWidth(t, w) }
     }
     const em = raw.eraser
@@ -61,7 +61,7 @@ const toolMemo = { tool: 'pen', pen: { color: '#e03131', width: 2.8 }, hl: { col
 }
 let tool = toolMemo.tool
 function saveToolState () {
-  try { localStorage.setItem(TOOL_STATE_KEY, JSON.stringify(toolMemo)) } catch { /* 存不进则仅本次会话生效 */ }
+  try { localStorage.setItem(TOOL_STATE_KEY, JSON.stringify({ v: 2, ...toolMemo })) } catch { /* 存不进则仅本次会话生效 */ }
 }
 function curTool () { return toolMemo[tool] }
 
@@ -156,6 +156,14 @@ function ensureDom () {
   layer.addEventListener('pointerleave', () => { if (cursorEl) cursorEl.style.display = 'none' })
   // 静态层视口化后，滚动让可见区域走出余量的外半区时重算区域（rAF 节流）
   host.addEventListener('scroll', onScroll, { passive: true })
+  // 落定快照 pointer-events: none 且 .ink-layer 此时保持旧尺寸区域：放大落定时新扩出的
+  // 页面区落在 .ink-layer 之外，由宿主滚动容器兜底承接并按 snapRect.client 精准过滤。
+  host.addEventListener('pointerdown', onHostSettleDown)
+  host.addEventListener('pointermove', onHostSettleMove)
+  host.addEventListener('pointerrawupdate', onHostSettleMove)
+  host.addEventListener('pointerup', onHostSettleUp)
+  host.addEventListener('pointercancel', onHostSettleUp)
+  host.addEventListener('lostpointercapture', onHostSettleUp)
 
   toolbar = document.createElement('div')
   toolbar.className = 'ink-toolbar'
@@ -261,55 +269,36 @@ function buildPops () {
     }
   }
   const ws = document.getElementById('inkWidths')
-  ws.innerHTML = ''
-  ws.classList.add('ink-pop-panel')
-  const presetRow = document.createElement('div')
-  presetRow.className = 'ink-width-presets'
   // 带尺寸档的工具（橡皮）：擦拭半径（页面单位），展示为圆点而非横条
   const hasSizes = !!TOOLS[tool].sizes
   const sizes = hasSizes ? TOOLS[tool].sizes : TOOLS[tool].widths
   const curSize = hasSizes ? curTool().r : curTool().width
-  const presetBtns = []
-  sizes.forEach((w, i) => {
-    const b = document.createElement('button')
-    b.className = 'ink-width' + (Math.abs(w - curSize) < 0.05 ? ' on' : '')
-    b.dataset.width = String(w)
-    b.innerHTML = hasSizes
-      ? `<i class="ink-erase-dot" style="width:${[6, 10, 15, 21][i] || 12}px;height:${[6, 10, 15, 21][i] || 12}px"></i>`
-      : `<i style="height:${[4, 6, 9][i] || 5}px"></i>`
-    b.title = String(w)
-    b.addEventListener('click', () => {
+  buildWritingWidthPanel(ws, document, {
+    tool,
+    color: curTool().color,
+    presets: sizes,
+    current: curSize,
+    isEraser: hasSizes,
+    storage: typeof localStorage !== 'undefined' ? localStorage : null,
+    onPresetSelect (w) {
       if (hasSizes) curTool().r = w
       else curTool().width = w
       saveToolState()
       closePops()
       syncToolbarUI()
       syncCursorSize()
-    })
-    presetBtns.push(b)
-    presetRow.appendChild(b)
+    },
+    onWidthInput (nextW) {
+      curTool().width = nextW
+      saveToolState()
+      syncToolbarUI()
+    }
   })
-  ws.appendChild(presetRow)
-  const storage = typeof localStorage !== 'undefined' ? localStorage : null
-  if (!hasSizes) {
-    mountStrokeSliders(ws, document, {
-      tool,
-      color: curTool().color,
-      width: curTool().width,
-      presetButtons: presetBtns,
-      storage,
-      onWidthInput (nextW) {
-        curTool().width = nextW
-        saveToolState()
-        syncToolbarUI()
-      }
-    })
-  }
-  mountTouchModeControl(ws, document, storage)
 }
 function setTool (t) {
   if (t === tool) return
   if (!TOOLS[t]) return
+  deferredPens.length = 0
   tool = t
   toolMemo.tool = t
   saveToolState()
@@ -845,26 +834,67 @@ function dropTouches (penId) {
   }
 }
 
-function deferPen (e) {
+function deferPen (e, captureEl = layer) {
+  const c = settle?.snapRect?.client
+  if (c && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+    if (e.clientX < c.left || e.clientX > c.right || e.clientY < c.top || e.clientY > c.bottom) return
+  }
   e.preventDefault()
-  try { layer.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
-  if (deferredPens.length < 8) deferredPens.push({ down: e, moves: [], up: null })
+  try { captureEl?.setPointerCapture?.(e.pointerId) } catch { /* 合成事件 */ }
+  // 前一暂存笔尚未收到 up 时先合上合成 cancel，避免重放时双笔叠入 pointers 造成锁死
+  const prev = deferredPens.at(-1)
+  if (prev && !prev.up) {
+    prev.up = { type: 'pointercancel', pointerId: prev.down.pointerId, pointerType: 'pen' }
+  }
+  if (deferredPens.length < 8) deferredPens.push({ down: e, moves: [], up: null, captureEl })
+}
+
+function onHostSettleDown (e) {
+  if (!settling || !settle || settle.acceptPen || !active || !lastLayout || !layoutLive) return
+  if (loadState !== 'ready' || suspendDrawing() || tool !== 'pen') return
+  if (e.pointerType !== 'pen' || (e.button !== undefined && e.button !== 0)) return
+  if (e.target === layer || layer?.contains?.(e.target) || pendingPen(e)) return
+  deferPen(e, host)
+}
+
+function onHostSettleMove (e) {
+  const waiting = pendingPen(e)
+  if (!waiting || waiting.captureEl !== host) return
+  waiting.moves[Math.min(waiting.moves.length, 511)] = e
+}
+
+function onHostSettleUp (e) {
+  const waiting = pendingPen(e)
+  if (!waiting || waiting.captureEl !== host) return
+  waiting.up = e
 }
 
 function pendingPen (e) {
-  const pen = deferredPens.at(-1)
-  return pen && !pen.up && pen.down.pointerId === e.pointerId ? pen : null
+  for (let i = deferredPens.length - 1; i >= 0; i--) {
+    const pen = deferredPens[i]
+    if (!pen.up && pen.down.pointerId === e.pointerId) return pen
+  }
+  return null
 }
 
 function resumeDeferredPens (d) {
   if (!settle?.acceptPen || d.docId !== settle.docId ||
       d.page !== settle.page || currentPage() !== settle.page || !deferredPens.length) return
+  if (!active || suspendDrawing() || tool !== 'pen') {
+    deferredPens.length = 0
+    return
+  }
   const ready = deferredPens.splice(0)
   finishSettle(true)
-  for (const pen of ready) {
+  for (let i = 0; i < ready.length; i++) {
+    const pen = ready[i]
+    if (pen.captureEl === host && !pen.up) {
+      try { host?.releasePointerCapture?.(pen.down.pointerId) } catch { /* 合成事件 */ }
+    }
     onDown(pen.down)
     for (const move of pen.moves) onMove(move)
     if (pen.up) onUp(pen.up)
+    else if (i < ready.length - 1) onUp({ type: 'pointercancel', pointerId: pen.down.pointerId, pointerType: 'pen' })
   }
 }
 
@@ -1662,11 +1692,11 @@ function beginSettle () {
     x: pageLeft() - n.scroll1.left + n.anchor.x + n.dx,
     y: pageTop() - n.scroll1.top + n.anchor.y + n.dy
   }
-  takeSnapshot(inkMetrics(), n)
+  const snapRect = takeSnapshot(inkMetrics(), n)
   teardownTransform()
   nav = null
   settling = true
-  settle = { anchor: n.anchor, target, r: n.r, scroll0: n.scroll0, scroll: null, awaitRender: false, acceptPen: false, timer: 0, page: lastLayout.page, docId: lastLayout.docId }
+  settle = { anchor: n.anchor, target, r: n.r, scroll0: n.scroll0, scroll: null, awaitRender: false, acceptPen: false, timer: 0, page: lastLayout.page, docId: lastLayout.docId, snapRect }
   if (!window.__previewZoomTo?.(n.scale)) {
     // 钩子缺席（上游未同步）：没有重渲染可等，按取消处理——撤快照、滚回手势前
     finishSettle()
@@ -1738,11 +1768,13 @@ function takeSnapshot (m, n) {
   // 图层局部 (0,0) 经「origin + d + r × (p − origin)」变换后，相对滚动窗口的位置
   const boxX = (n.box ? n.box.x : pageLeft() - n.scroll1.left)
   const boxY = (n.box ? n.box.y : pageTop() - n.scroll1.top)
+  const x = boxX + n.dx + (1 - n.r) * n.anchor.x
+  const y = boxY + n.dy + (1 - n.r) * n.anchor.y
+  const w = lastLayout.cssW * n.r
+  const h = lastLayout.cssH * n.r
   const put = (src) => {
-    const x = boxX + n.dx + (1 - n.r) * n.anchor.x
-    const y = boxY + n.dy + (1 - n.r) * n.anchor.y
     ctx.setTransform(m.dpr, 0, 0, m.dpr, x * m.dpr, y * m.dpr)
-    ctx.drawImage(src, 0, 0, lastLayout.cssW * n.r, lastLayout.cssH * n.r)
+    ctx.drawImage(src, 0, 0, w, h)
   }
   if ('imageSmoothingEnabled' in ctx) {
     ctx.imageSmoothingEnabled = true
@@ -1758,6 +1790,13 @@ function takeSnapshot (m, n) {
       put(gestureCv)
       ctx.restore()
     }
+  }
+  return {
+    left: host.scrollLeft + x,
+    top: host.scrollTop + y,
+    width: w,
+    height: h,
+    client: { left: p.left + x, top: p.top + y, right: p.left + x + w, bottom: p.top + y + h }
   }
 }
 

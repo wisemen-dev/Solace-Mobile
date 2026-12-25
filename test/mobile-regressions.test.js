@@ -12,6 +12,7 @@ import { makeLru } from '../mobile-web/js/mobile/lru-cache.mjs'
 import { groupRectsToBands } from '../mobile-web/js/mobile/bands.mjs'
 import * as inkLive from '../mobile-web/js/mobile/ink-live.mjs'
 import * as strokeInput from '../mobile-web/js/mobile/stroke-input.mjs'
+import * as writingPanel from '../mobile-web/js/mobile/writing-panel.mjs'
 import * as inkRender from '../mobile-web/js/mobile/ink-render.mjs'
 import * as inkZoom from '../mobile-web/js/mobile/ink-zoom.mjs'
 import * as chapPrompt from '../mobile-web/js/mobile/chapter-prompt.mjs'
@@ -133,7 +134,7 @@ function uiHarness (name, expose, solace, sourceOverride) {
   const timers = new Map()
   const context = {
     window, document, console, generateRecordMd, parseRecordMd, splitStroke, makeLru, groupRectsToBands,
-    makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, offsetToItem, ...radialCore, ...inkLive, ...strokeInput, ...inkRender, ...inkZoom, ...chapPrompt,
+    makeFreeSelection, findRangeByText, placePopoverRect, buildPageText, splitSentences, offsetToItem, ...radialCore, ...inkLive, ...strokeInput, ...writingPanel, ...inkRender, ...inkZoom, ...chapPrompt,
     pdfjsLib: {
       TextLayer: class {
         constructor ({ textContentSource }) {
@@ -183,6 +184,7 @@ function inkHarness (solace) {
       onDown(e); onUp(e);
     },
     down(e) { onDown(e) }, move(e) { onMove(e) }, up(e) { onUp(e) },
+    hostDown(e) { onHostSettleDown(e) }, hostMove(e) { onHostSettleMove(e) }, hostUp(e) { onHostSettleUp(e) },
     pick(t) { setTool(t) },
     undo() { doUndo() }, redo() { doRedo() },
     stack() { return [undoStack.length, redoStack.length] },
@@ -2623,7 +2625,8 @@ test('scratch-pad.js：把手显隐、轻点展开/退出标注收起、清空�
     createSketchSurface: mockSurfaceFactory,
     ...sketchBg,
     ...scratchCore,
-    ...strokeInput
+    ...strokeInput,
+    ...writingPanel
   })
 
   // 确保所需按钮在 querySelector 可达
@@ -2972,7 +2975,7 @@ test('board-editor.js：书写远离底栏时不闪动；邻近底栏连写期�
         resize () {}, resetView () {}, destroy () {}, renderThumbnail: () => 'data:image/jpeg;base64,AA=='
       }
     },
-    ...sketchBg, ...sketchZoom, ...boardTitle, ...strokeInput
+    ...sketchBg, ...sketchZoom, ...boardTitle, ...strokeInput, ...writingPanel
   })
 
   await mod.openBoardEditor(ID)
@@ -3113,7 +3116,7 @@ test('board-editor.js：openBoardEditor 防重入、写失败重排重试、关�
         resize () {}, resetView () {}, destroy () { destroySurfaceCalls++ }, renderThumbnail: () => 'data:image/jpeg;base64,AA=='
       }
     },
-    ...sketchBg, ...sketchZoom, ...boardTitle, ...strokeInput
+    ...sketchBg, ...sketchZoom, ...boardTitle, ...strokeInput, ...writingPanel
   })
 
   // 1. 并发连点 openBoardEditor：防重入只打开一次
@@ -3310,7 +3313,7 @@ test('scratch-pad.js：首次读盘整体保护 bg/size/strokes，存为画板�
         renderThumbnail: () => 'data:image/jpeg;base64,AA=='
       }
     },
-    ...sketchBg, ...scratchCore, ...strokeInput
+    ...sketchBg, ...scratchCore, ...strokeInput, ...writingPanel
   })
 
   const tab = byId.get('scratchTab')
@@ -3443,7 +3446,7 @@ test('scratch-pad.js：沉浸阅读态（非画笔态）下双指下滑直接呼
     CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
     MutationObserver: class { observe () {} },
     createSketchSurface: () => ({ setPage () {}, getPage: () => [], setBg () {}, setSize () {}, resize () {}, canUndo: () => false, canRedo: () => false }),
-    ...sketchBg, ...scratchCore, ...strokeInput
+    ...sketchBg, ...scratchCore, ...strokeInput, ...writingPanel
   })
 
   const tab = byId.get('scratchTab')
@@ -3936,7 +3939,7 @@ test('审查修复：小画板读盘前禁写、退出预览释放显存、返�
         destroy () { destroyCount++ }
       }
     },
-    ...sketchBg, ...scratchCore, ...strokeInput
+    ...sketchBg, ...scratchCore, ...strokeInput, ...writingPanel
   })
 
   // 打开草稿（首次 readScratch EIO 失败），落一笔再收起：不得覆盖或清空磁盘原草稿
@@ -4183,7 +4186,7 @@ function scratchVm (solaceOverrides = {}) {
         destroy () { h.destroyed++ }
       }
     },
-    ...sketchBg, ...scratchCore, ...strokeInput
+    ...sketchBg, ...scratchCore, ...strokeInput, ...writingPanel
   })
   h.tab = byId.get('scratchTab')
   h.panel = byId.get('scratchPanel')
@@ -4661,7 +4664,7 @@ test('下拉草稿阅读中收起保存成功不得销毁书写面，仅在退�
         destroy () { destroyCount++ }
       }
     },
-    ...sketchBg, ...scratchCore, ...strokeInput
+    ...sketchBg, ...scratchCore, ...strokeInput, ...writingPanel
   })
 
   // 打开草稿、落一笔，然后在阅读中收起抽屉（未关预览）
@@ -5366,4 +5369,130 @@ test('M5 仅笔书写模式：自动检测手写笔后手指自动转为单指�
   api.move(touch(28, 45))
   api.up(touch(28, 45))
   assert.equal(api.strokes().length, 4, '切换为 allow 后手指恢复可写')
+})
+
+test('PDF 捏合落定审查修复：切工具清队列防误擦、图层对齐快照拒灰边、重叠落笔不锁 pointers', async () => {
+  const triggerSettle = (api, frame, zoomIn = true) => {
+    api.down(finger(1, 30, 50))
+    api.down(finger(2, 70, 50))
+    if (zoomIn) {
+      api.move(finger(1, 10, 50)); api.move(finger(2, 110, 50)); frame()
+      api.move(finger(1, -10, 60)); api.move(finger(2, 190, 60)); frame()
+      api.up(finger(1, -10, 60)); api.up(finger(2, 190, 60))
+    } else {
+      api.move(finger(1, 40, 50)); api.move(finger(2, 60, 50)); frame()
+      api.move(finger(1, 45, 50)); api.move(finger(2, 55, 50)); frame()
+      api.up(finger(1, 45, 50)); api.up(finger(2, 55, 50))
+    }
+    assert.equal(api.settling(), true)
+  }
+  const penEv = (type, id, x, y, t) => ({
+    type, pointerType: 'pen', pointerId: id, button: 0, clientX: x, clientY: y,
+    timeStamp: t, pressure: 0.08, preventDefault () {}
+  })
+
+  // 1. settling 期间落笔入队后切换橡皮：新布局到达不得把原钢笔笔迹误重放为橡皮擦除已有标注
+  {
+    const { api, frame } = await navHarness()
+    assert.equal(api.strokes().length, 1)
+    triggerSettle(api, frame, true)
+    api.down(penEv('pointerdown', 7, 50, 60, 10))
+    api.move(penEv('pointermove', 7, 60, 60, 20))
+    api.up(penEv('pointerup', 7, 60, 60, 30))
+    api.pick('eraser')
+    api.fire('solace-ink-layout', { ...layout, w: 150, h: 150, cssW: 150, cssH: 150 })
+    assert.equal(api.strokes().length, 1, '切橡皮后原暂存钢笔手势必须作废，不得误擦已有笔迹')
+  }
+
+  // 2. settling 期间记录快照页面矩形：放大新增区经宿主兜底入队，页外灰边落笔不入队
+  {
+    const { api, frame } = await navHarness({ blank: true })
+    triggerSettle(api, frame, true)
+    const snap = api.settle()?.snapRect?.client
+    assert.ok(snap && (snap.right - snap.left) > 100, '落定态应记录放大后的快照页面客户端矩形')
+    // 2a. 页外灰边落笔不入队
+    api.down(penEv('pointerdown', 8, snap.left - 20, snap.top - 20, 10))
+    api.move(penEv('pointermove', 8, snap.left - 10, snap.top - 20, 20))
+    api.up(penEv('pointerup', 8, snap.left - 10, snap.top - 20, 30))
+    // 2b. 放大后落在旧 .ink-layer 之外但仍在快照页面内的笔迹，由宿主容器兜底入队并按新布局提交
+    const ex = snap.right - 10
+    const ey = snap.top + 30
+    assert.ok(ex > 118, '该落点位于旧 .ink-layer 之外的放大新增区')
+    api.hostDown({ ...penEv('pointerdown', 9, ex, ey, 40), target: api.host() })
+    api.hostMove(penEv('pointermove', 9, ex - 6, ey, 48))
+    api.hostUp(penEv('pointerup', 9, ex - 12, ey, 56))
+    api.fire('solace-ink-layout', { ...layout, w: 150, h: 150, cssW: 150, cssH: 150 })
+    assert.equal(api.strokes().length, 1, '仅放大新增区内的笔迹入队落盘，页外灰边被过滤')
+  }
+
+  // 3. settling 期间前笔缺 up 又收到新 pointerId 落笔：重放不锁死 pointers，后续单笔照常可写
+  {
+    const { api, frame } = await navHarness({ blank: true })
+    triggerSettle(api, frame, true)
+    api.down(penEv('pointerdown', 11, 50, 60, 10))
+    api.move(penEv('pointermove', 11, 55, 60, 16))
+    // 11 未收 up，新 pointerId 12 落笔并正常抬起
+    api.down(penEv('pointerdown', 12, 60, 65, 24))
+    api.move(penEv('pointermove', 12, 70, 65, 32))
+    api.up(penEv('pointerup', 12, 70, 65, 40))
+    api.fire('solace-ink-layout', { ...layout, w: 150, h: 150, cssW: 150, cssH: 150 })
+    assert.equal(api.settling(), false)
+    assert.equal(api.strokes().length, 2, '两笔均按顺序结算且不互相阻塞')
+    // 后续正常单笔不受幽灵 pointerId 锁死
+    api.down(penEv('pointerdown', 13, 30, 30, 60))
+    api.move(penEv('pointermove', 13, 50, 30, 70))
+    api.up(penEv('pointerup', 13, 50, 30, 80))
+    assert.equal(api.strokes().length, 3, '后续单笔应正常提交，pointers 无残留')
+  }
+})
+
+test('连续笔宽持久化（v:2 保留 1.5/2.5/4.0、旧存值继续迁移）与草稿继承 PDF 连续笔宽', () => {
+  // 1. ink.js：v:2 保存的 1.5 / 2.5 / 4.0 不再被 LEGACY_PEN_WIDTH_MAP 覆盖；旧无 v 存值仍迁移
+  const runInkInit = (savedJson) => {
+    const src = readFileSync(new URL('../mobile-web/js/mobile/ink.js', import.meta.url), 'utf8')
+      .replace(/^import\s+[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '')
+    const store = new Map(savedJson ? [['solace.ink.tools', savedJson]] : [])
+    const win = {
+      addEventListener () {},
+      dispatchEvent () {},
+      devicePixelRatio: 1
+    }
+    const doc = {
+      body: { classList: { add () {}, remove () {}, toggle () {} }, style: { setProperty () {}, removeProperty () {} } },
+      getElementById: () => null,
+      querySelector: () => null,
+      addEventListener () {}
+    }
+    const ctx = {
+      window: win, document: doc, console,
+      localStorage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) },
+      CustomEvent: class { constructor (t, o = {}) { this.type = t; Object.assign(this, o) } },
+      getStroke: () => [], splitStroke,
+      askConfirm: async () => true, jumpPage () {},
+      ...inkLive, ...strokeInput, ...writingPanel, ...inkRender, ...inkZoom
+    }
+    runInNewContext(`${src}\n;globalThis.__pen = () => window.__inkPenState()`, ctx)
+    return ctx.__pen()
+  }
+  assert.equal(runInkInit(JSON.stringify({ tool: 'pen', pen: { color: '#e03131', width: 2.5 } })).width, 2.8, '旧版无 v 存值 2.5 迁移到 2.8')
+  assert.equal(runInkInit(JSON.stringify({ v: 2, tool: 'pen', pen: { color: '#e03131', width: 2.5 } })).width, 2.5, 'v:2 连续滑杆值 2.5 保持原值')
+  assert.equal(runInkInit(JSON.stringify({ v: 2, tool: 'pen', pen: { color: '#e03131', width: 1.5 } })).width, 1.5, 'v:2 连续滑杆值 1.5 保持原值')
+  assert.equal(runInkInit(JSON.stringify({ v: 2, tool: 'pen', pen: { color: '#e03131', width: 4 } })).width, 4, 'v:2 连续滑杆值 4.0 保持原值')
+
+  // 2. scratch-pad.js：从 PDF 标注态打开草稿时继承非预设连续笔宽（如 2.3）
+  const h = scratchVm()
+  h.win.inkActive = true
+  h.win.__inkPenState = () => ({ color: '#e03131', width: 2.3 })
+  h.open()
+  assert.equal(h.surfaceCfg.getTool().width, 2.3, '草稿应继承 PDF 滑杆连续笔宽而非退回预设')
+})
+
+test('样式规范哨兵：.ink-seg-btn 满足 44px 触控目标且 .ink-pop-panel 不含硬编码纯白', () => {
+  const css = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
+  const start = css.indexOf('.ink-pop.ink-pop-panel {')
+  const end = css.indexOf('/* 橡皮光圈：', start)
+  assert.ok(start > 0 && end > start, '应定位到 .ink-pop-panel 样式段')
+  const block = css.slice(start, end)
+  assert.ok(/\.ink-seg-btn\s*\{[^}]*min-height:\s*44px/.test(block), '.ink-seg-btn 必须保证 44px 触控高度')
+  assert.equal(/#fff\b|rgba\(\s*255\s*,\s*255\s*,\s*255\b/i.test(block), false, '.ink-pop-panel 应统一使用主题浮层色温令牌，不得硬编码纯白')
 })

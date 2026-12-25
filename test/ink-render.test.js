@@ -262,7 +262,7 @@ test('M6 稳定器与连续笔宽存档兼容：35% 默认等于基准手感、0
   const legacyStroke = { tool: 'pen', color: '#212529', width: 2.3, pressure: 1, pts: [0, 0, 0.5, 40, 0, 0.5] }
   const optBefore = strokeOpts(legacyStroke)
 
-  // 4. 新笔（笔宽 2.3 连续滑杆值 + 95% 强稳定）落盘后仍为纯净 5 字段并严格通过 validateStroke
+  // 4. 新笔（笔宽 2.3 连续滑杆值 + 95% 强稳定）落盘后携带可选稳定器与压感曲线字段并严格通过 validateStroke
   const dNew = beginStrokeState({
     ptr: 1,
     pt: { x: 0, y: 0, p: 0.6 },
@@ -326,4 +326,77 @@ test('低压力钢笔：重开与橡皮切段保留曲线，旧笔迹仍按原�
   const split = splitStroke(saved, 8, 0, 1)
   assert.equal(split.length, 2)
   assert.ok(split.every(segment => segment.pressureCurve === 1))
+})
+
+test('恒压 0.5 实体笔：落盘保留 pressure:1 与 pressureCurve，抬笔不收缩；手指钢笔仍省空间存 pressure:0', () => {
+  const penD = beginStrokeState({ pt: { x: 0, y: 0, p: 0.5 }, baseWidth: 2.8, pointerType: 'pen' })
+  appendStrokeSample(penD, { x: 20, y: 0, p: 0.5 })
+  const penSaved = encodeStroke(penD)
+  assert.equal(penSaved.pressure, 1)
+  assert.equal(penSaved.pressureCurve, 1)
+  assert.equal(penSaved.pts.length, 6)
+  assert.doesNotThrow(() => validateStroke(penSaved))
+  assert.equal(strokeOpts(penSaved).thinning, PEN_TUNING.thinning)
+
+  const touchD = beginStrokeState({ pt: { x: 0, y: 0, p: 0.5 }, baseWidth: 2.8, pointerType: 'touch' })
+  appendStrokeSample(touchD, { x: 20, y: 0, p: 0.5 })
+  const touchSaved = encodeStroke(touchD)
+  assert.equal(touchSaved.pressure, 0)
+  assert.equal(touchSaved.pressureCurve, undefined)
+  assert.equal(touchSaved.pts.length, 4)
+})
+
+test('橡皮切割短残段与细笔单点：轮廓宽度不因 perfect-freehand 3 单位阈值膨胀成墨团', () => {
+  const { strokeOutline } = createInkRenderer(getStroke)
+  const distToSeg = (px, py, ax, ay, bx, by) => {
+    const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy
+    if (l2 < 1e-12) return Math.hypot(px - ax, py - ay)
+    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2))
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+  }
+  const maxRadiusRatio = (s) => {
+    const pts = decodePts(s)
+    const poly = strokeOutline(s)
+    assert.ok(Array.isArray(poly) && poly.length > 0)
+    let maxD = 0
+    for (const [x, y] of poly) {
+      let best = Infinity
+      if (pts.length === 1) best = Math.hypot(x - pts[0].x, y - pts[0].y)
+      else for (let i = 1; i < pts.length; i++) best = Math.min(best, distToSeg(x, y, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y))
+      if (best > maxD) maxD = best
+    }
+    return maxD / (s.width / 2)
+  }
+
+  // 1. 真机复现样本：细笔（w=1.071）被橡皮切出的 1~3 单位短残段不得膨胀成 3~5× 墨团
+  const boardStroke = {
+    tool: 'pen', color: '#212529', width: 1.071, pressure: 1, pressureCurve: 1, stabilizer: 100, stabilizerScale: 0.431,
+    pts: [
+      638.05, 572.82, 0.07, 637.69, 571.54, 0.10, 637.76, 571.22, 0.10,
+      637.98, 571.04, 0.10, 638.01, 570.57, 0.10, 637.76, 569.75, 0.10,
+      637.51, 568.93, 0.10, 637.26, 568.36, 0.09, 636.98, 567.86, 0.09,
+      636.58, 567.04, 0.08, 636.44, 566.08, 0.07, 636.23, 564.40, 0.07
+    ]
+  }
+  const bpts = decodePts(boardStroke)
+  for (let k = 0; k < bpts.length; k++) {
+    const segs = splitStroke(boardStroke, bpts[k].x, bpts[k].y, 4) || []
+    for (const seg of segs) {
+      const ratio = maxRadiusRatio(seg)
+      assert.ok(ratio <= 1.45, `橡皮切段 k=${k} 半径比不应膨胀，实际 ${ratio.toFixed(2)}`)
+    }
+  }
+
+  // 2. 真机 PDF 第 65 页 3 点短笔（len=2.97 < 3, w=1.386）不得扫出半圆墨团
+  const pdfShort = {
+    tool: 'pen', color: '#e03131', width: 1.386, pressure: 0,
+    pts: [532.17, 48.87, 532.57, 50.77, 532.48, 51.79]
+  }
+  const pdfRatio = maxRadiusRatio(pdfShort)
+  assert.ok(pdfRatio <= 1.45, `短笔半径比应正常，实际 ${pdfRatio.toFixed(2)}`)
+
+  // 3. 放大态细笔单点（w=0.5）不因 [1,1] 虚拟偏移膨胀成 6× 圆团
+  const fineDot = { tool: 'pen', color: '#000', width: 0.5, pressure: 0, pts: [100, 100] }
+  const dotRatio = maxRadiusRatio(fineDot)
+  assert.ok(dotRatio <= 1.45, `细笔单点半径比应正常，实际 ${dotRatio.toFixed(2)}`)
 })

@@ -2,7 +2,8 @@
 // 换背景、横竖版（空白单页）、自动保存与缩略图生成。
 import { askChoice, askConfirm, askText } from '../dialog.js'
 import { createSketchSurface } from './sketch-surface.js'
-import { mountTouchModeControl, clampToolWidth, isValidToolWidth, toolbarWidthBarPx, mountStrokeSliders, placeWritingPanel } from './stroke-input.mjs'
+import { clampToolWidth, isValidToolWidth, toolbarWidthBarPx } from './stroke-input.mjs'
+import { buildWritingWidthPanel, placeWritingPanel } from './writing-panel.mjs'
 import { promptBoardRename } from './board-title.mjs'
 import { isPointNearRect } from './sketch-zoom.mjs'
 import {
@@ -27,9 +28,10 @@ const toolMemo = {
 }
 try {
   const raw = JSON.parse(localStorage.getItem(TOOL_STATE_KEY) || '{}')
+  const legacyWidths = !(raw.v >= 2)
   if (TOOL_CFG[raw.tool]) toolMemo.tool = raw.tool
   if (raw.pen && typeof raw.pen.color === 'string') {
-    const w = LEGACY_PEN_WIDTH_MAP[raw.pen.width] ?? raw.pen.width
+    const w = legacyWidths ? (LEGACY_PEN_WIDTH_MAP[raw.pen.width] ?? raw.pen.width) : raw.pen.width
     if (isValidToolWidth('pen', w)) toolMemo.pen = { color: raw.pen.color, width: clampToolWidth('pen', w) }
   }
   if (raw.hl && HL_COLORS.includes(raw.hl.color) && isValidToolWidth('hl', raw.hl.width)) {
@@ -41,7 +43,7 @@ try {
 } catch { /* 存值损坏回默认 */ }
 
 function saveToolState () {
-  try { localStorage.setItem(TOOL_STATE_KEY, JSON.stringify(toolMemo)) } catch { /* 忽略 */ }
+  try { localStorage.setItem(TOOL_STATE_KEY, JSON.stringify({ v: 2, ...toolMemo })) } catch { /* 忽略 */ }
 }
 
 const TOOLBAR_RESTORE_DELAY_MS = 950
@@ -291,48 +293,29 @@ function buildToolPops () {
   }
 
   const ws = dlg.querySelector('#boardWidths')
-  ws.innerHTML = ''
-  ws.classList.add('ink-pop-panel')
-  const presetRow = document.createElement('div')
-  presetRow.className = 'ink-width-presets'
   const isEraser = toolMemo.tool === 'eraser'
   const list = isEraser ? TOOL_CFG.eraser.sizes : TOOL_CFG[toolMemo.tool].widths
   const cur = isEraser ? toolMemo.eraser.r : toolMemo[toolMemo.tool].width
-  const presetBtns = []
-  list.forEach((w, i) => {
-    const b = document.createElement('button')
-    b.className = 'ink-width' + (Math.abs(w - cur) < 0.05 ? ' on' : '')
-    b.dataset.width = String(w)
-    b.innerHTML = isEraser
-      ? `<i class="ink-erase-dot" style="width:${[6, 10, 15, 21][i] || 12}px;height:${[6, 10, 15, 21][i] || 12}px"></i>`
-      : `<i style="height:${[4, 6, 9][i] || 5}px"></i>`
-    b.addEventListener('click', () => {
+  buildWritingWidthPanel(ws, document, {
+    tool: toolMemo.tool,
+    color: isEraser ? '' : toolMemo[toolMemo.tool].color,
+    presets: list,
+    current: cur,
+    isEraser,
+    storage: typeof localStorage !== 'undefined' ? localStorage : null,
+    onPresetSelect (w) {
       if (isEraser) toolMemo.eraser.r = w
       else toolMemo[toolMemo.tool].width = w
       saveToolState()
       closeToolPops()
       syncToolbarUI()
-    })
-    presetBtns.push(b)
-    presetRow.appendChild(b)
+    },
+    onWidthInput (nextW) {
+      toolMemo[toolMemo.tool].width = nextW
+      saveToolState()
+      syncToolbarUI()
+    }
   })
-  ws.appendChild(presetRow)
-  const storage = typeof localStorage !== 'undefined' ? localStorage : null
-  if (!isEraser) {
-    mountStrokeSliders(ws, document, {
-      tool: toolMemo.tool,
-      color: toolMemo[toolMemo.tool].color,
-      width: toolMemo[toolMemo.tool].width,
-      presetButtons: presetBtns,
-      storage,
-      onWidthInput (nextW) {
-        toolMemo[toolMemo.tool].width = nextW
-        saveToolState()
-        syncToolbarUI()
-      }
-    })
-  }
-  mountTouchModeControl(ws, document, storage)
 }
 
 function syncToolbarUI () {

@@ -1,12 +1,10 @@
-// 书写输入共享纯函数层（M1 抽出，Node 可直接单测）：
+// 书写输入共享纯函数与活动层描边模块（M1 抽出，无 DOM 创建依赖，Node 可直接单测）：
 // 统一 ink.js（PDF 手写标注）与 sketch-surface.js（空白画板 / 下拉草稿）的输入管线：
 // 1. 指针事件坐标换算与原始压感归一（rawEventPressure / eventToPagePoint）
 // 2. 合并采样展开与预测事件提取（coalescedSamples / predictedSamples）
-// 3. 笔画状态建模与增量采样入列（beginStrokeState / appendStrokeSample / collectMoveSamples）
-// 4. 手写笔优先与掌触清场辅助（evictTouchPointers）
-//
-// 纯函数无 DOM 依赖，后续预测笔迹（M2）、平滑对齐（M3）、自适应抽稀（M4）、
-// 仅笔书写（M5）与稳定器（M6）统一在此收敛，彻底消除两套书写面逻辑漂移。
+// 3. 笔画状态建模、增量采样入列与活动层描边（beginStrokeState / appendStrokeSample / collectMoveSamples / paintLive*）
+// 4. 手写笔优先、掌触清场、会话仅笔策略与工具参数范围（evictTouchPointers / canPointerWrite / clampToolWidth）
+// 弹层 DOM 装配与视口定位见同目录 writing-panel.mjs。
 import {
   STREAMLINE,
   LIGHT_PRESSURE_CURVE,
@@ -278,8 +276,9 @@ export function collectMoveSamples (d, e, rect, baseW, baseH, clamp = false) {
   for (const sample of coalescedSamples(e, true)) {
     const stamp = sample.timeStamp
     if (Number.isFinite(stamp)) {
-      // pointermove 可能再次带来 rawupdate 已交付的一整批按时间排序的采样。
-      if (stamp < d.sampleStamp || stamp <= previousRawStamp) continue
+      // pointermove 可能再次带来 rawupdate 已交付的一整批按时间排序的采样；
+      // 同毫秒连续到达的 pointerrawupdate 不应互相误删。
+      if (stamp < d.sampleStamp || (!isRaw && stamp <= previousRawStamp)) continue
       d.sampleStamp = stamp
       if (isRaw) d.rawStamp = stamp
     }
@@ -440,32 +439,6 @@ export function paintLivePen (ctx, d, from, canvas, getBackupCanvas, kx, ky, ori
   paintLivePenTip(ctx, d, canvas, getBackupCanvas, kx, ky, originX, originY)
 }
 
-// 复合弹层优先置于工具栏上方，空间不足时沿可见视口向下翻转并限制滚动高度。
-export function placeWritingPanel (panel, viewport) {
-  if (!panel?.classList?.contains('ink-pop-panel') || !panel.parentElement?.getBoundingClientRect) return
-  const visible = viewport.visualViewport
-  const left = (visible?.offsetLeft || 0) + 8
-  const top = (visible?.offsetTop || 0) + 8
-  const right = left + (visible?.width || viewport.innerWidth) - 16
-  const bottom = top + (visible?.height || viewport.innerHeight) - 16
-  const anchor = panel.parentElement.getBoundingClientRect()
-  panel.style.setProperty('--ink-pop-max-width', Math.max(0, right - left) + 'px')
-  panel.style.setProperty('--ink-pop-max-height', 'none')
-  panel.style.setProperty('--ink-pop-shift', '0px')
-  const rect = panel.getBoundingClientRect()
-  const above = Math.max(0, anchor.top - top - 10)
-  // 草稿窄屏工具栏会换行。向下展开时避开整张草稿的按钮和拖条。
-  const sheet = panel.closest?.('.scratch-panel')?.getBoundingClientRect()
-  const belowGap = Math.max(10, sheet ? sheet.bottom - anchor.bottom + 8 : 10)
-  const below = Math.max(0, bottom - anchor.bottom - belowGap)
-  const flip = above < rect.height && below > above
-  const x = Math.max(left, Math.min(rect.left, right - rect.width))
-  panel.classList.toggle('ink-pop-below', flip)
-  panel.style.setProperty('--ink-pop-below-gap', belowGap + 'px')
-  panel.style.setProperty('--ink-pop-max-height', (flip ? below : above) + 'px')
-  panel.style.setProperty('--ink-pop-shift', (x - rect.left) + 'px')
-}
-
 /* ---- M5 仅笔书写（手指书写策略：自动 / 允许 / 仅笔） ---- */
 
 export const TOUCH_MODE_KEY = 'solace.writing.touchMode'
@@ -526,39 +499,7 @@ export function canPointerWrite (pointerType, storage, now = Date.now(), hasTouc
   return !hasTouchNavigation || !isPenRecentlySeen(storage, now)
 }
 
-// 在粗细设置弹层底部挂载紧凑的「手指书写：自动 | 允许 | 仅笔」三段开关（不增加顶层按钮）
-export function mountTouchModeControl (container, doc, storage, onChange) {
-  if (!container || !doc || typeof doc.createElement !== 'function') return
-  const row = doc.createElement('div')
-  row.className = 'ink-setting-row ink-touch-row'
-  const lbl = doc.createElement('span')
-  lbl.className = 'ink-setting-lbl'
-  lbl.textContent = '手指书写'
-  const grp = doc.createElement('div')
-  grp.className = 'ink-seg-group'
-  const cur = getTouchWriteMode(storage)
-  const btns = []
-  for (const m of TOUCH_MODES) {
-    const btn = doc.createElement('button')
-    btn.type = 'button'
-    btn.className = 'ink-seg-btn' + (m === cur ? ' on' : '')
-    btn.dataset.touchMode = m
-    btn.textContent = TOUCH_MODE_LABELS[m]
-    btn.addEventListener('click', (e) => {
-      e?.stopPropagation?.()
-      const next = setTouchWriteMode(m, storage)
-      for (const b of btns) b.className = 'ink-seg-btn' + (b.dataset.touchMode === next ? ' on' : '')
-      onChange?.(next)
-    })
-    btns.push(btn)
-    grp.appendChild(btn)
-  }
-  row.appendChild(lbl)
-  row.appendChild(grp)
-  container.appendChild(row)
-}
-
-/* ---- M6 笔宽连续范围、稳定器持久化与滑杆控件 ---- */
+/* ---- M6 笔宽连续范围与稳定器持久化 ---- */
 
 export const STABILIZER_KEY = 'solace.writing.stabilizer'
 export const WIDTH_LIMITS = Object.freeze({
@@ -601,105 +542,4 @@ export function setStabilizerLevel (level, storage) {
   const next = clampStabilizer(level)
   try { storage?.setItem?.(STABILIZER_KEY, String(next)) } catch { /* 忽略 */ }
   return next
-}
-
-function formatWidthText (tool, w) {
-  return tool === 'pen' ? Number(w).toFixed(1) : String(Math.round(w))
-}
-
-// 在粗细设置弹层挂载连续笔宽滑杆（带实时视觉粗细预览条）与稳定器滑杆（0~100%）
-export function mountStrokeSliders (container, doc, {
-  tool = 'pen',
-  color = '#212529',
-  width = 2.8,
-  presetButtons = [],
-  storage = null,
-  onWidthInput
-}) {
-  if (!container || !doc || typeof doc.createElement !== 'function') return
-  const cfg = WIDTH_LIMITS[tool]
-  if (!cfg) return
-
-  // 1. 笔宽连续滑杆 + 实时笔触预览点/条
-  const wRow = doc.createElement('div')
-  wRow.className = 'ink-setting-row ink-width-slider-row'
-  const wLbl = doc.createElement('span')
-  wLbl.className = 'ink-setting-lbl'
-  wLbl.textContent = '笔宽'
-  const wWrap = doc.createElement('div')
-  wWrap.className = 'ink-slider-wrap'
-  const preview = doc.createElement('span')
-  preview.className = 'ink-width-live'
-  const previewBar = doc.createElement('i')
-  preview.appendChild(previewBar)
-  const wInput = doc.createElement('input')
-  wInput.type = 'range'
-  wInput.className = 'ink-range ink-width-range'
-  wInput.min = String(cfg.min)
-  wInput.max = String(cfg.max)
-  wInput.step = String(cfg.step)
-  const initW = clampToolWidth(tool, width)
-  wInput.value = String(initW)
-  const wVal = doc.createElement('span')
-  wVal.className = 'ink-setting-val'
-
-  const syncPreview = (w) => {
-    wVal.textContent = formatWidthText(tool, w)
-    const px = tool === 'hl' ? Math.max(4, Math.round(w * 0.65)) : Math.max(1.5, Math.round(w * 1.6 * 10) / 10)
-    previewBar.style.height = px + 'px'
-    previewBar.style.background = color || '#fff'
-    previewBar.style.opacity = tool === 'hl' ? '0.7' : '1'
-    for (const btn of presetButtons) {
-      const pw = Number(btn.dataset?.width)
-      const match = Number.isFinite(pw) && Math.abs(pw - w) < (cfg.step * 0.45)
-      if (btn.classList?.toggle) btn.classList.toggle('on', match)
-      else btn.className = 'ink-width' + (match ? ' on' : '')
-    }
-  }
-  syncPreview(initW)
-
-  wInput.addEventListener('input', (e) => {
-    e?.stopPropagation?.()
-    const nextW = clampToolWidth(tool, wInput.value)
-    syncPreview(nextW)
-    onWidthInput?.(nextW)
-  })
-  wWrap.appendChild(preview)
-  wWrap.appendChild(wInput)
-  wWrap.appendChild(wVal)
-  wRow.appendChild(wLbl)
-  wRow.appendChild(wWrap)
-  container.appendChild(wRow)
-
-  // 2. 稳定器强度滑杆（钢笔专属，0%~100%，默认 35%）
-  if (tool === 'pen') {
-    const sRow = doc.createElement('div')
-    sRow.className = 'ink-setting-row ink-stab-slider-row'
-    const sLbl = doc.createElement('span')
-    sLbl.className = 'ink-setting-lbl'
-    sLbl.textContent = '稳定'
-    const sWrap = doc.createElement('div')
-    sWrap.className = 'ink-slider-wrap'
-    const sInput = doc.createElement('input')
-    sInput.type = 'range'
-    sInput.className = 'ink-range ink-stab-range'
-    sInput.min = '0'
-    sInput.max = '100'
-    sInput.step = '5'
-    const curStab = getStabilizerLevel(storage)
-    sInput.value = String(curStab)
-    const sVal = doc.createElement('span')
-    sVal.className = 'ink-setting-val'
-    sVal.textContent = curStab + '%'
-    sInput.addEventListener('input', (e) => {
-      e?.stopPropagation?.()
-      const nextS = setStabilizerLevel(sInput.value, storage)
-      sVal.textContent = nextS + '%'
-    })
-    sWrap.appendChild(sInput)
-    sWrap.appendChild(sVal)
-    sRow.appendChild(sLbl)
-    sRow.appendChild(sWrap)
-    container.appendChild(sRow)
-  }
 }

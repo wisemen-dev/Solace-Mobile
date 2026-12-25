@@ -23,9 +23,10 @@ export function decodePts (s) {
   return out
 }
 
-// 压感省空间：点的压力全为 0.5（手指/鼠标）时扁平存 [x,y]，否则存 [x,y,p]
+// 压感省空间：手指/鼠标且压力全为 0.5 时扁平存 [x,y]；实体笔（带 pressureCurve）
+// 即使全程上报恒定 0.5 也保留 pressure: 1 与曲线版本，避免抬笔后退回人造压感导致线宽收缩
 export function encodeStroke ({ tool, color, width, pts, stabilizer, pressureCurve }) {
-  const uniform = pts.every(pt => pt.p === 0.5)
+  const uniform = !(tool === 'pen' && pressureCurve !== undefined) && pts.every(pt => pt.p === 0.5)
   const flat = []
   for (const pt of pts) {
     flat.push(pt.x, pt.y)
@@ -290,6 +291,35 @@ export function strokePoly (ctx, poly) {
   ctx.stroke()
 }
 
+// perfect-freehand 内部有两处写死的像素级常量：getStrokeOutlinePoints 里 `F - b < 3`
+// （整段弧长 < 3 单位会跳过全部非末点，使起笔圆帽以整笔长度为半径扫出 3~15 倍粗的半圆墨团），
+// 以及单点补 `[1, 1]` 虚拟偏移。它们按屏幕像素标定，而在 PDF/画板页面坐标系下（尤其放大细笔
+// width ≈ 0.5~2.8）3 单位远大于笔宽，橡皮切出的短残段会突然膨胀成墨团。
+// 求解前将坐标与 size/taper 同步放大到 size ≥ 24 空间再等比缩回，其余比例参数严格不变。
+const PERFECT_FREEHAND_REF_SIZE = 24
+
+function computeStrokePoly (getStroke, s, pts) {
+  const opts = strokeOpts(s, pts)
+  // 2 点真压感残段（常见于橡皮切段）在 perfect-freehand 内补点时 vec.lrp 会丢弃压感回落 0.5；
+  // 先补中点保留两端插值压感，避免轻压细笔切段变粗。
+  let inPts = pts
+  if (pts.length === 2 && s.tool !== 'hl' && s.pressure) {
+    const [a, b] = pts
+    inPts = [a, { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5, p: (a.p + b.p) * 0.5 }, b]
+  }
+  const size = Number(opts.size) || 0
+  const scale = size > 0 && size < PERFECT_FREEHAND_REF_SIZE ? PERFECT_FREEHAND_REF_SIZE / size : 1
+  if (scale === 1) return getStroke(inPts.map(p => [p.x, p.y, p.p]), opts)
+  const scaledOpts = {
+    ...opts,
+    size: size * scale,
+    start: opts.start ? { ...opts.start, taper: typeof opts.start.taper === 'number' ? opts.start.taper * scale : opts.start.taper } : opts.start,
+    end: opts.end ? { ...opts.end, taper: typeof opts.end.taper === 'number' ? opts.end.taper * scale : opts.end.taper } : opts.end
+  }
+  const raw = getStroke(inPts.map(p => [p.x * scale, p.y * scale, p.p]), scaledOpts)
+  return raw.map(([x, y]) => [x / scale, y / scale])
+}
+
 // 渲染器工厂：按注入的 getStroke 缓存平滑二次贝塞尔轮廓 Path2D（或坐标多边形）并绘制笔迹。
 export function createInkRenderer (getStroke) {
   const outlineCache = new WeakMap()
@@ -301,7 +331,7 @@ export function createInkRenderer (getStroke) {
       pts = denoiseStrokePoints(pts, s.width)
       pts = easePenPressure(pts, !!s.pressure, s.pressureCurve)
     }
-    const rawPoly = pts.length ? getStroke(pts.map(p => [p.x, p.y, p.p]), strokeOpts(s, pts)) : []
+    const rawPoly = pts.length ? computeStrokePoly(getStroke, s, pts) : []
     let outline = null
     if (rawPoly.length) {
       if (typeof Path2D === 'function') {
