@@ -10,7 +10,7 @@ import {
   rubberBand, createVelocityTracker, projectSnapTarget,
   stepSpring, stepAngleSpring, stepFocusPhysics, shortestAngleDelta,
   applyWheelDelta, settleWheelFocus, resolveTapTarget,
-  computeBookWaveTargets, clampOrbitState, pinchRadiusRubber,
+  computeBookWaveTargets, computeSlotParting, computeSpinSnapTarget, pickBookByRay, clampOrbitState, pinchRadiusRubber,
   computeOrbitCamera, isOrbitDeviated, createGestureController,
   overviewPosition, overviewOrbit, inspectionMotion, inspectionOrbit, inspectionTarget
 } from '../mobile-web/js/mobile/spine-3d-core.mjs'
@@ -141,6 +141,23 @@ test('细节窗口限制纹理数量，优先保留远处刚选中的书', () =>
   assert.ok(ids.has('0-117'), '尚未放回的远处书要保留独立网格')
   assert.ok(!ids.has('0-0'))
   assert.equal(layout.itemsById.size, 960)
+})
+
+test('细节窗口在 60 本多列前后滑行时始终保留邻近可视列的首本封面', () => {
+  const layout = layoutArchiveMatrix({
+    groups: Array.from({ length: 5 }, (_, c) => ({
+      key: `c${c}`,
+      name: `Col ${c}`,
+      docs: Array.from({ length: 12 }, (_, r) => makeDoc(`${c}-${r}`, `c${c}`))
+    }))
+  })
+  for (const row of [0, 3, 6, 9, 11]) {
+    const ids = new Set(selectDetailedBooks(layout, 2, row, 32).map(it => it.id))
+    assert.equal(ids.size, 32)
+    for (let c = 0; c < 5; c++) {
+      assert.ok(ids.has(`${c}-11`), `row=${row} 时第 ${c} 列首本封面不得被驱逐成空白板`)
+    }
+  }
 })
 
 test('rubberBand / velocityTracker / projectSnapTarget: 越界阻尼与甩动必进一格', () => {
@@ -397,7 +414,8 @@ test('切列结束使用起始机位的有符号投影，转过 90° 后垂直�
     assert.equal(g.move({ pointerId: 1, clientX: 100, clientY: 100 + delta, timeStamp: 50 }), 'col-swipe')
     g.up({ pointerId: 1, clientX: 100, clientY: 100 + delta, timeStamp: 100 })
   }
-  assert.deepEqual(endEvents, [[-100, -1000, false], [100, 1000, false]])
+  // 使用瞬时速度追踪器：0→50ms 内位移 ±100px，瞬时速度为 ±2000px/s（比旧全程均值 ±1000 更准确反映甩动手感）
+  assert.deepEqual(endEvents, [[-100, -2000, false], [100, 2000, false]])
 })
 
 test('清理手势会取消队列、切列、旋书或环绕，并吞掉旧指针的抬手', () => {
@@ -506,4 +524,147 @@ test('createGestureController: 3 指误触与 3→2 抬指不污染双指环绕�
   assert.ok(Math.abs(moves[0].dMidX - 2) < 1e-6 && Math.abs(moves[0].dMidY - 1) < 1e-6)
   assert.ok(Math.abs(moves[1].dMidX - 2) < 1e-6 && Math.abs(moves[1].dMidY - 1) < 1e-6)
   assert.ok(Math.abs(moves[1].radius - 7) < 1e-4, '间距未变时半径不得跳变')
+})
+
+test('渐进长列快甩、张槽净距不变量与 0°/180° 磁吸旋书', () => {
+  const shortJump = projectSnapTarget(10, 6, 150)
+  const longJump = projectSnapTarget(10, 60, 150)
+  assert.ok(longJump - 10 > 25, `150 本快甩应跨过 25+ 本，实际 ${longJump - 10}`)
+  assert.ok(shortJump - 10 <= 2, '低速段保持 1:1 精密手感')
+
+  const cols = layoutArchiveMatrix({
+    groups: [{ key: 'c1', name: 'AI', docs: Array.from({ length: 12 }, (_, r) => makeDoc(`a${r}`, 'c1', 90 * 1048576)) }]
+  }, cats, 'ink').columns
+  const part = computeSlotParting(cols, { activeCol: 0, focusIndex: 5, scrollSpeed: 8 })
+  assert.ok(part.get('a4').depth < 0 && part.get('a6').depth > 0, '前后邻书对称让开封面视窗')
+  for (let i = 1; i < 12; i++) {
+    const prevD = part.get(`a${i - 1}`)?.depth || 0
+    const curD = part.get(`a${i}`)?.depth || 0
+    assert.ok(BOOK_PITCH + curD - prevD - BOOK_MAX_THICK >= 0.03, '张槽必须保留 >=0.03 净距')
+  }
+  assert.equal(computeSlotParting(cols, { activeCol: 0, focusIndex: 5, switches: [{ from: 0, to: 1, age: 0.1 }] }).size, 0)
+
+  // 旋书磁吸与快甩翻面
+  assert.equal(computeSpinSnapTarget(0.22, 0.3, 0), 0)
+  assert.equal(computeSpinSnapTarget(Math.PI - 0.15, 0.1, Math.PI), Math.PI)
+  assert.equal(computeSpinSnapTarget(Math.PI / 2, 0, 0), null, '侧看厚度角度不强拉回正')
+  assert.equal(computeSpinSnapTarget(0.3, 4.5, 0), Math.PI, '快甩直接翻到背面')
+})
+
+test('逆变斜轴仲裁、长按计时器与双向 book-vertical 上拉直开', () => {
+  // 竖屏 4+ 列（theta = -0.95）：纯竖直向下拖动必须判为 queue-scroll 而非 col-swipe
+  const axesPortrait = screenAxesForOrbit({ theta: -0.95, phi: 0.91, radius: 10 })
+  let gMode = ''
+  const gp = createGestureController({ onQueueStart: () => { gMode = 'queue' }, onColSwipeStart: () => { gMode = 'col' } })
+  gp.down({ pointerId: 1, clientX: 200, clientY: 200, timeStamp: 0 }, { axes: axesPortrait })
+  gp.move({ pointerId: 1, clientX: 200, clientY: 260, timeStamp: 40 })
+  assert.equal(gMode, 'queue')
+
+  // 抬升态向上拉 = open，不误关书
+  const vEv = []
+  const gv = createGestureController({
+    onBookVerticalMove: (m) => vEv.push(['move', m.pullOpen > 0]),
+    onBookVerticalEnd: (r) => vEv.push(['end', r.action])
+  })
+  gv.down({ pointerId: 1, clientX: 100, clientY: 200, timeStamp: 0 }, { onElevated: true })
+  gv.move({ pointerId: 1, clientX: 102, clientY: 110, timeStamp: 50 })
+  gv.up({ pointerId: 1, clientX: 102, clientY: 110, timeStamp: 90 })
+  assert.deepEqual(vEv, [['move', true], ['end', 'open']])
+
+  // 长按 320ms 触发并吞掉抬手 tap
+  const timers = []
+  const lpEv = []
+  const gl = createGestureController({
+    schedule: (fn, ms) => { timers.push({ fn, ms, alive: true }); return timers.length - 1 },
+    cancelSchedule: (idx) => { if (timers[idx]) timers[idx].alive = false },
+    onLongPressStart: () => lpEv.push('start'),
+    onLongPressCommit: () => lpEv.push('commit'),
+    onTap: () => lpEv.push('tap')
+  })
+  gl.down({ pointerId: 1, clientX: 100, clientY: 100, timeStamp: 0 })
+  for (const t of timers) if (t.alive) t.fn()
+  gl.up({ pointerId: 1, clientX: 100, clientY: 100, timeStamp: 350 })
+  assert.deepEqual(lpEv, ['start', 'commit'])
+
+  // 停顿 1 秒抬手：传 t 后 spin/orbit 不误甩
+  let endT = -1
+  const gt = createGestureController({ onBookSpinEnd: (_c, t) => { endT = t } })
+  gt.down({ pointerId: 1, clientX: 100, clientY: 100, timeStamp: 10 }, { onElevated: true })
+  gt.move({ pointerId: 1, clientX: 160, clientY: 100, timeStamp: 40 })
+  gt.up({ pointerId: 1, clientX: 160, clientY: 100, timeStamp: 1040 })
+  assert.equal(endT, 1040)
+})
+
+test('pickBookByRay: 解析网格准确命中且 4500+ 本库极快', () => {
+  const layout = layoutArchiveMatrix({
+    groups: Array.from({ length: 9 }, (_, c) => ({
+      key: `c${c}`,
+      name: `列 ${c}`,
+      docs: Array.from({ length: 500 }, (_, r) => makeDoc(`${c}-${r}`))
+    }))
+  })
+  const hit = pickBookByRay(layout, {
+    cameraPos: { x: 0, y: 1.5, z: 5 },
+    cameraTarget: { x: 0, y: 0.81, z: 0 },
+    fovDeg: CAMERA_FOV_DEG,
+    aspect: 1.6,
+    ndcX: 0,
+    ndcY: 0
+  })
+  assert.ok(hit && hit.startsWith('4-'), `奇数 9 列正中射线应命中第 4 列，实际 ${hit}`)
+  // 瞄准两列之间的走道（x = COL_PITCH/2）应准确返回 null
+  const miss = pickBookByRay(layout, {
+    cameraPos: { x: COL_PITCH / 2, y: 1.5, z: 5 },
+    cameraTarget: { x: COL_PITCH / 2, y: 0.81, z: 0 },
+    fovDeg: CAMERA_FOV_DEG,
+    aspect: 1.6,
+    ndcX: 0,
+    ndcY: 0
+  })
+  assert.equal(miss, null)
+  const t0 = performance.now()
+  for (let i = 0; i < 20; i++) {
+    pickBookByRay(layout, {
+      cameraPos: { x: 0, y: 1.5, z: 5 },
+      cameraTarget: { x: 0, y: 0.81, z: 0 },
+      fovDeg: CAMERA_FOV_DEG,
+      aspect: 1.6,
+      ndcX: (i % 5 - 2) * 0.2,
+      ndcY: 0
+    })
+  }
+  assert.ok(performance.now() - t0 < 50, '4500 本库 20 次拾取应远低于 50ms')
+})
+
+test('pickBookByRay: 旋转抽起书 OBB 命中与 allowLongPress:false 拦截长按', () => {
+  const layout = layoutArchiveMatrix({
+    groups: [{ key: 'c1', name: '物理', docs: [makeDoc('rot-0', 'c1')] }]
+  })
+  const item = layout.itemsById.get('rot-0')
+  const extractions = new Map([['rot-0', {
+    item,
+    pose: { lift: 1.8, forward: 0.25, spin: Math.PI / 3 }
+  }]])
+  const hit = pickBookByRay(layout, {
+    cameraPos: { x: 0, y: 2.6, z: 3.5 },
+    cameraTarget: { x: 0, y: 2.6, z: 0.25 },
+    fovDeg: CAMERA_FOV_DEG,
+    aspect: 1.6,
+    ndcX: 0,
+    ndcY: 0,
+    extractions
+  })
+  assert.equal(hit, 'rot-0')
+
+  const timers = []
+  let committed = false
+  const g = createGestureController({
+    schedule: (fn) => { timers.push(fn); return timers.length - 1 },
+    cancelSchedule: () => {},
+    onLongPressCommit: () => { committed = true }
+  })
+  g.down({ pointerId: 1, clientX: 50, clientY: 50, timeStamp: 0 }, { allowLongPress: false })
+  for (const fn of timers) fn()
+  assert.equal(committed, false, 'allowLongPress:false 时不得注册长按提交定时器')
+  assert.equal(timers.length, 0)
 })

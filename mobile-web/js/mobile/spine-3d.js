@@ -1,52 +1,32 @@
-// 3D 书脊档案阵列（SPINE-3D）：零桌面补丁接管 #docGrid.spine-mode。
+// 3D 书脊档案阵列协调层（SPINE-3D）：零桌面补丁接管 #docGrid.spine-mode。
 //
-// 职责：
-// - 从 spine-group.js 接收书目/分类/平铺状态，保留 2D .doc-card
-//   DOM 以复用 app.js 打开 PDF、搜索命中跳页、简介编辑和删除链路；
-// - Three.js（离线树摇 www/vendor/three.js）构建三主题 PBR 建筑档案阵列，
-//   支持单指波浪浏览、跨列切分类、单击抬升、再次点击直开、单书 360° 旋看、
-//   双指全域 360° 环绕缩放与一键复位视角；
-// - 按需渲染（Demand-Driven rAF）：静止后自动停帧；预览打开、
-//   对话框覆盖、页面切后台、非书脊视图或 2D 回退态下立即停帧并清手势。
-import * as THREE from '../../vendor/three.js'
+// 架构分层：
+// - spine-3d-core.mjs     纯数学、解析拾取、张槽微倾与手势仲裁状态机（Node 直测）
+// - spine-3d-state.mjs    纯状态机与物理模拟（Node 直测）
+// - spine-3d-scene.js     WebGL/Three.js 渲染引擎（仅在 3D 开启时懒加载，2D 模式 0 KB Three.js）
+// - spine-3d.js（本文件） 薄 DOM/HUD/无障碍/音效震动/生命周期协调器
 import { ensureCover } from '../covers.js'
 import { textHit } from '../textindex.js'
 import { normText } from '../util.js'
 import {
-  BOOK_WIDTH, BOOK_HEIGHT, BOOK_REFERENCE_THICK, BOOK_PITCH, COL_PITCH, CAMERA_FOV_DEG,
-  DEFAULT_ORBIT, BROWSE_TARGET_Y, PHI_MIN, PHI_MAX, RADIUS_MIN, RADIUS_MAX,
-  COLUMN_WAVE_DURATION, INSPECT_PHI_MAX,
-  fmtBytes, layoutArchiveMatrix, selectDetailedBooks, screenAxesForOrbit, projectScreenDeltaToWorld,
-  rubberBand, createVelocityTracker, projectSnapTarget,
-  stepSpring, stepAngleSpring, stepFocusPhysics, shortestAngleDelta,
-  applyWheelDelta, settleWheelFocus, resolveTapTarget,
-  overviewPosition, overviewOrbit, inspectionMotion, inspectionOrbit, inspectionTarget,
-  computeBookWaveTargets, computeOrbitCamera, clampOrbitState,
-  isOrbitDeviated, createGestureController
+  CAMERA_FOV_DEG,
+  fmtBytes, screenAxesForOrbit, pickBookByRay, createGestureController
 } from './spine-3d-core.mjs'
-import { presetForTheme, createSpineTexturePool } from './spine-3d-textures.mjs'
+import { createSpine3dState } from './spine-3d-state.mjs'
+import { presetForTheme } from './spine-3d-textures.mjs'
 import { createDialSoundPlayer, normalizeDialSound, DEFAULT_DIAL_SOUND } from './dial-sound.mjs'
 import { openDocInfo } from './doc-info.js'
 
 const MODE_KEY = 'solace.spine3d.enabled'
-const DETAIL_BOOK_LIMIT = 32
-const INSPECT_DURATION = 0.61
-const RETURN_DURATION = 0.53
+const IDLE_DISPOSE_MS = 30000
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v)
-const mix = (a, b, t) => a + (b - a) * t
 
 function readModePref () {
-  try {
-    return localStorage.getItem(MODE_KEY) !== '0'
-  } catch {
-    return true
-  }
+  try { return localStorage.getItem(MODE_KEY) !== '0' } catch { return true }
 }
 
 function writeModePref (enabled) {
-  try {
-    localStorage.setItem(MODE_KEY, enabled ? '1' : '0')
-  } catch { /* ignore */ }
+  try { localStorage.setItem(MODE_KEY, enabled ? '1' : '0') } catch { /* ignore */ }
 }
 
 function getCurrentTheme () {
@@ -64,19 +44,34 @@ export function initSpine3d () {
 
   let mode3d = readModePref()
   let webglAvailable = true
+  let contextLost = false
   let stageActive = false
-  let contextLostFallback = false
-  let userOrbited = false
   let lastSpinePayload = null
-  let matrixDirty = true
-  let recentElevateTap = null
+  let layoutDirty = true
+  let currentTheme = getCurrentTheme()
+  let sceneCtrl = null
+  let sceneLoading = null
+  let idleDisposeTimer = 0
+  let stageW = 0
+  let stageH = 0
+  let cachedRect = null
+  let rafId = 0
+  let lastFrameMs = 0
+  let wheelTimer = 0
+  let fontRefreshTimer = 0
+  let lastHapticAt = 0
+  let armColNotified = false
 
-  // 音效联动（复用 dial-sound.mjs）
+  const state = createSpine3dState({ theme: currentTheme })
+
+  // 音效与触觉反馈联动
   let tickOn = false
   let soundStyle = DEFAULT_DIAL_SOUND
+  let soundUserUpdated = false
   const sound = createDialSoundPlayer()
-  const applySoundSettings = (s) => {
+  const applySoundSettings = (s, fromEvent = false) => {
     if (!s || typeof s !== 'object') return
+    if (fromEvent) soundUserUpdated = true
     if ('dialTick' in s) tickOn = s.dialTick === true
     if ('dialSound' in s) soundStyle = normalizeDialSound(s.dialSound)
   }
@@ -84,10 +79,16 @@ export function initSpine3d () {
     if (!tickOn) return
     sound.play(kind, soundStyle)
   }
-  window.addEventListener('solace-settings', (e) => applySoundSettings(e.detail))
-  window.solace?.getLibrary?.().then((d) => applySoundSettings(d?.settings)).catch((err) => {
-    console.warn('3D 书脊音效设置读取失败：', err)
-  })
+  const haptic = (pattern, force = false) => {
+    const now = performance.now()
+    if (!force && now - lastHapticAt < 45) return
+    lastHapticAt = now
+    try { navigator.vibrate?.(pattern) } catch { /* ignore */ }
+  }
+  window.addEventListener('solace-settings', (e) => applySoundSettings(e.detail, true))
+  window.solace?.getLibrary?.().then((d) => {
+    if (!soundUserUpdated) applySoundSettings(d?.settings, false)
+  }).catch((err) => { console.warn('3D 书脊音效设置读取失败：', err) })
 
   /* ---- DOM 挂载（兄弟节点放在 .main 内，绝不破坏 #docGrid 内部结构） ---- */
   const stage = document.createElement('div')
@@ -95,9 +96,9 @@ export function initSpine3d () {
   stage.className = 'spine-3d-stage'
   stage.hidden = true
   stage.innerHTML = `
-    <canvas class="spine-3d-canvas" tabindex="0" aria-label="3D 书脊档案阵列" aria-describedby="spine3dKeys spine3dCurrent"></canvas>
-    <div class="spine-3d-sr-only" id="spine3dKeys">上下方向键浏览图书，左右切换分类，回车检视或打开当前书。</div>
-    <div class="spine-3d-sr-only" id="spine3dCurrent" role="status"></div>
+    <canvas class="spine-3d-canvas" tabindex="0" role="application" aria-label="3D 书脊档案阵列" aria-describedby="spine3dKeys spine3dCurrent"></canvas>
+    <div class="spine-3d-sr-only" id="spine3dKeys">上下方向键浏览图书，左右切换分类，回车或空格检视与打开，F 键翻转封底，I 键打开简介，R 键复位视角，Escape 返回。</div>
+    <div class="spine-3d-sr-only" id="spine3dCurrent" role="status" aria-live="polite" aria-atomic="true"></div>
     <div class="spine-3d-hud-tl" aria-hidden="true">
       <div class="spine-3d-summary" id="spine3dSummary"></div>
     </div>
@@ -106,13 +107,21 @@ export function initSpine3d () {
       <button type="button" id="btnSpine3dMode" class="spine-3d-pill" aria-label="切换 2D 书脊">2D 书脊</button>
     </div>
     <div class="spine-3d-hud-bl">
-      <div class="spine-3d-cat-label" id="spine3dCatLabel"></div>
-      <div class="spine-3d-counter">
+      <div class="spine-3d-cat-label" id="spine3dCatLabel" aria-hidden="true"></div>
+      <div class="spine-3d-counter" aria-hidden="true">
         <span class="spine-3d-idx" id="spine3dIdx">01</span>
         <span class="spine-3d-total" id="spine3dTotal">/ 01</span>
       </div>
+      <button type="button" class="spine-3d-focus-btn" id="spine3dFocusBtn" aria-label="打开当前聚焦书籍">
+        <span class="spine-3d-focus-title" id="spine3dFocusTitle"></span>
+        <span class="spine-3d-focus-meta" id="spine3dFocusMeta"></span>
+      </button>
+      <div class="spine-3d-scrub" id="spine3dScrub" hidden aria-hidden="true">
+        <div class="spine-3d-scrub-track"><i class="spine-3d-scrub-thumb" id="spine3dScrubThumb"></i></div>
+        <div class="spine-3d-scrub-badge" id="spine3dScrubBadge" hidden></div>
+      </div>
       <div class="spine-3d-rail" id="spine3dRail" role="group" aria-label="切换分类"></div>
-      <div class="spine-3d-hint">滑动浏览 · 点选检视 · 双指环绕或缩放</div>
+      <div class="spine-3d-hint" aria-hidden="true">滑动浏览 · 长按直开 · 点选检视 · 双指环绕缩放</div>
     </div>
     <div class="spine-3d-nav" role="group" aria-label="浏览当前分类的图书" aria-describedby="spine3dCurrent">
       <button type="button" class="spine-3d-pill" data-step="-1">上一本</button>
@@ -121,7 +130,7 @@ export function initSpine3d () {
       <button type="button" class="spine-3d-pill" data-open>打开</button>
     </div>
     <aside class="spine-3d-inspect" id="spine3dInspect" hidden aria-label="当前书籍详情">
-      <div class="spine-3d-inspect-card">
+      <div class="spine-3d-inspect-card" id="spine3dInspectCard">
         <div class="spine-3d-inspect-head">
           <div class="spine-3d-inspect-code" id="spine3dInspectCode"></div>
           <button type="button" id="btnSpine3dClose" class="spine-3d-info-btn" aria-label="放回书籍">×</button>
@@ -147,17 +156,24 @@ export function initSpine3d () {
   grid.insertAdjacentElement('afterend', stage)
   mainEl.appendChild(restoreBtn)
 
-  const canvas = stage.querySelector('.spine-3d-canvas')
+  let canvas = stage.querySelector('.spine-3d-canvas')
   const summaryEl = stage.querySelector('#spine3dSummary')
   const resetBtn = stage.querySelector('#btnSpine3dReset')
   const modeBtn = stage.querySelector('#btnSpine3dMode')
   const catLabelEl = stage.querySelector('#spine3dCatLabel')
   const idxEl = stage.querySelector('#spine3dIdx')
   const totalEl = stage.querySelector('#spine3dTotal')
+  const focusBtn = stage.querySelector('#spine3dFocusBtn')
+  const focusTitleEl = stage.querySelector('#spine3dFocusTitle')
+  const focusMetaEl = stage.querySelector('#spine3dFocusMeta')
+  const scrubEl = stage.querySelector('#spine3dScrub')
+  const scrubThumbEl = stage.querySelector('#spine3dScrubThumb')
+  const scrubBadgeEl = stage.querySelector('#spine3dScrubBadge')
   const railEl = stage.querySelector('#spine3dRail')
   const navEl = stage.querySelector('.spine-3d-nav')
   const currentEl = stage.querySelector('#spine3dCurrent')
   const inspectEl = stage.querySelector('#spine3dInspect')
+  const inspectCardEl = stage.querySelector('#spine3dInspectCard')
   const inspectCodeEl = stage.querySelector('#spine3dInspectCode')
   const inspectTitleEl = stage.querySelector('#spine3dInspectTitle')
   const inspectFillEl = stage.querySelector('#spine3dInspectFill')
@@ -166,157 +182,47 @@ export function initSpine3d () {
   const infoBtn = stage.querySelector('#btnSpine3dInfo')
   const closeBtn = stage.querySelector('#btnSpine3dClose')
 
-  /* ---- 场景与状态 ---- */
-  let renderer = null
-  let scene = null
-  let camera = null
-  let hemiLight = null
-  let keyLight = null
-  let fillLight = null
-  let rimLight = null
-  let shadowPlane = null
-  let booksGroup = null
-  let distantBooks = null
-  let distantMat = null
-  let itemsByIndex = []
-  let detailKey = null
-  let categoryNames = new Map()
-  let bookGeo = null
-  let distantGeo = null
-  let stripGeo = null
-  let sideMat = null
-  let skirtMat = null
-  let texPool = null
-  let currentTheme = getCurrentTheme()
-  let layout = { columns: [], itemsById: new Map(), flat: false }
-  const bookEntries = new Map()
-  const bookWaves = new Map()
-  const extractions = new Map()
-  let columnSwitches = []
-  let swipe = null
-  let overview = overviewPosition(layout.columns)
-  let centeredOverview = true
-  let activeCol = 0
-  let elevatedId = null
-  let plaqueId = null
-  let inspection = null
-  let inspectFrame = null
-  let lastTickRow = 0
-  let stageW = 0
-  let stageH = 0
-  let rafId = 0
-  let lastFrameMs = 0
+  let inspectFrame = { width: 1000, height: 650, left: 32, top: 68, right: 640, bottom: 560 }
+  let lastSrKey = ''
 
-  const focus = { count: 0, dragging: false, rawFocus: 0, current: 0, velocity: 0, snapTarget: 0 }
-  const camTarget = { x: 0, y: BROWSE_TARGET_Y, z: 0, vx: 0, vy: 0, vz: 0 }
-  const orbit = { ...DEFAULT_ORBIT, vTheta: 0, vPhi: 0, vRadius: 0 }
-  const targetOrbit = { ...DEFAULT_ORBIT }
-  const colParallax = { value: 0, vel: 0, target: 0 }
-  const spin = { angle: 0, vel: 0, dragging: false }
-  const orbitDrag = { active: false, target: null, velTheta: createVelocityTracker(90, 100), velPhi: createVelocityTracker(90, 100) }
-  const focusVel = createVelocityTracker(95, 105)
-  const spinVel = createVelocityTracker(90, 100)
-  const raycaster = new THREE.Raycaster()
-  const ndc = new THREE.Vector2()
-  const bookMatrix = new THREE.Matrix4()
-  let dragStartFocus = 0
-  let wheelTimer = 0
-
-  const defaultOrbitForViewport = () => overviewOrbit(stageW || 1000, stageH || 650, layout.columns, overview)
-
-  function ensureRenderer () {
-    if (renderer || !webglAvailable) return !!renderer
-    try {
-      renderer = new THREE.WebGLRenderer({
-        canvas,
-        antialias: true,
-        powerPreference: 'high-performance',
-        alpha: false
-      })
-    } catch {
-      webglAvailable = false
-      return false
-    }
-
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
-    renderer.shadowMap.enabled = true
-    renderer.shadowMap.type = THREE.PCFShadowMap
-    renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.04
-    renderer.outputColorSpace = THREE.SRGBColorSpace
-
-    scene = new THREE.Scene()
-    camera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, 1, 0.2, 80)
-
-    hemiLight = new THREE.HemisphereLight()
-    scene.add(hemiLight)
-
-    keyLight = new THREE.DirectionalLight()
-    keyLight.castShadow = true
-    keyLight.shadow.mapSize.set(1024, 1024)
-    keyLight.shadow.camera.near = 1
-    keyLight.shadow.camera.far = 26
-    keyLight.shadow.camera.left = -6.5
-    keyLight.shadow.camera.right = 6.5
-    keyLight.shadow.camera.top = 6.5
-    keyLight.shadow.camera.bottom = -6.5
-    keyLight.shadow.bias = -0.00014
-    keyLight.shadow.normalBias = 0.008
-    keyLight.shadow.radius = 1.7
-    scene.add(keyLight)
-    scene.add(keyLight.target)
-
-    fillLight = new THREE.DirectionalLight()
-    fillLight.position.set(5.4, 3.2, 4.6)
-    rimLight = new THREE.DirectionalLight()
-    rimLight.position.set(3.4, 5.5, -7.4)
-    scene.add(fillLight, rimLight)
-
-    const p = presetForTheme(currentTheme)
-    shadowPlane = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial())
-    shadowPlane.rotation.x = -Math.PI / 2
-    shadowPlane.position.y = -0.002
-    shadowPlane.receiveShadow = true
-    shadowPlane.material.depthWrite = false
-    scene.add(shadowPlane)
-
-    sideMat = new THREE.MeshStandardMaterial({ color: p.cassetteSide, roughness: p.roughness, metalness: p.metalness })
-    skirtMat = new THREE.MeshStandardMaterial({ color: p.cassetteSkirt, roughness: p.roughness + 0.08, metalness: p.metalness })
-    distantMat = new THREE.MeshStandardMaterial({ roughness: p.roughness, metalness: p.metalness })
-    bookGeo = new THREE.RoundedBoxGeometry(BOOK_WIDTH, BOOK_HEIGHT, BOOK_REFERENCE_THICK, 2, 0.012)
-    distantGeo = new THREE.BoxGeometry(BOOK_WIDTH, BOOK_HEIGHT, BOOK_REFERENCE_THICK)
-    stripGeo = new THREE.BoxGeometry(0.009, 1, 1)
-
-    booksGroup = new THREE.Group()
-    scene.add(booksGroup)
-
-    texPool = createSpineTexturePool({
-      THREE,
-      getCoverUrl: (id) => window.solace?.getCoverUrl?.(id) ?? null,
-      generateCoverImage,
-      coverCap: DETAIL_BOOK_LIMIT,
-      spineCap: DETAIL_BOOK_LIMIT,
-      backCap: 1,
-      maxAnisotropy: Math.min(8, renderer.capabilities?.getMaxAnisotropy?.() || 4),
-      onTextureUpdated: () => { if (stageActive) wakeLoop() }
-    })
-
-    applyThemeToScene(currentTheme)
-    return true
+  /* ---- 辅助动作 ---- */
+  function findDocCard (docId) {
+    return docId ? grid.querySelector(`.doc-card[data-id="${CSS.escape(docId)}"]`) : null
   }
 
-  function onContextLost (e) {
-    e.preventDefault()
-    const wasActive = stageActive
-    contextLostFallback = true
-    if (wasActive) mode3d = false
-    syncVisibility()
-    if (wasActive) window.toast?.('3D 视图上下文已回收，已自动切回经典书脊')
+  function hitPageFor (doc, cardEl) {
+    const direct = Number(cardEl?.dataset?.hit) || 0
+    if (direct) return direct
+    const kw = state.getKeyword()
+    if (!kw || !doc) return 0
+    if (normText(doc.title).includes(kw) || normText(doc.fileName).includes(kw)) return 0
+    return textHit(doc.id, kw) || 0
+  }
+
+  function progressShortText (item, hitPage) {
+    if (hitPage) return `命中 P.${hitPage}`
+    if (item.progressPct >= 100) return '已读完'
+    if (item.progressPct > 0) return `${item.progressPct}%`
+    return ''
+  }
+
+  function openDocInApp (docId) {
+    if (!docId) return
+    const action = findDocCard(docId)?.querySelector('[data-action="preview-doc"]')
+    if (!action) {
+      window.toast?.('书目已变化，请重试')
+      return
+    }
+    try {
+      window.__docInfoBypass = true
+      action.click()
+    } finally {
+      window.__docInfoBypass = false
+    }
   }
 
   function generateCoverImage (doc, signal) {
     if (!doc || signal.aborted) return null
-    // 上游封面队列通过文档内同 ID 的 .doc-cover-img 回填生成结果。
     return new Promise((resolve) => {
       const img = document.createElement('img')
       img.className = 'doc-cover-img'
@@ -347,515 +253,141 @@ export function initSpine3d () {
     })
   }
 
-  function applyThemeToScene (theme) {
-    currentTheme = theme
-    if (!scene) return
-    const p = presetForTheme(theme)
-    stage.style.background = p.bg
-    scene.background = new THREE.Color(p.bg)
-    scene.fog = new THREE.Fog(p.bg, p.fogNear, p.fogFar)
-    hemiLight.color.setHex(p.hemiSky)
-    hemiLight.groundColor.setHex(p.hemiGround)
-    hemiLight.intensity = p.hemiIntensity
-    keyLight.color.setHex(p.keyLight)
-    keyLight.intensity = p.keyIntensity
-    fillLight.color.setHex(p.fillLight)
-    fillLight.intensity = p.fillIntensity
-    rimLight.color.setHex(p.rimColor)
-    rimLight.intensity = p.rimIntensity
-    shadowPlane.material.color.set(p.shadowColor)
-    shadowPlane.material.opacity = p.shadowOpacity
-    sideMat.color.set(p.cassetteSide)
-    sideMat.roughness = p.roughness
-    sideMat.metalness = p.metalness
-    skirtMat.color.set(p.cassetteSkirt)
-    skirtMat.roughness = p.roughness + 0.08
-    skirtMat.metalness = p.metalness
-    distantMat.roughness = p.roughness
-    distantMat.metalness = p.metalness
-  }
-
-  function removeBookDetail (entry) {
-    entry.group.removeFromParent()
-    for (const mat of entry.ownMats) {
-      mat.map = null
-      mat.dispose()
-    }
-    texPool.releaseBook(entry.item.id)
-    bookEntries.delete(entry.item.id)
-  }
-
-  function clearBooks () {
-    for (const entry of bookEntries.values()) removeBookDetail(entry)
-    distantBooks?.removeFromParent()
-    distantBooks?.dispose()
-    distantBooks = null
-    itemsByIndex = []
-    detailKey = null
-    plaqueId = null
-    bookWaves.clear()
-  }
-
-  function releaseRenderer () {
-    if (!renderer) return
-    clearBooks()
-    extractions.clear()
-    columnSwitches = []
-    elevatedId = null
-    inspection = null
-    spin.angle = spin.vel = 0
-    texPool?.disposeAll()
-    texPool = null
-    for (const resource of [bookGeo, distantGeo, stripGeo, shadowPlane?.geometry, shadowPlane?.material,
-      sideMat, skirtMat, distantMat, keyLight?.shadow]) {
-      resource?.dispose()
-    }
-    scene?.clear()
-    renderer.dispose()
-    renderer = scene = camera = null
-    hemiLight = keyLight = fillLight = rimLight = null
-    shadowPlane = booksGroup = null
-    bookGeo = distantGeo = stripGeo = sideMat = skirtMat = distantMat = null
-    canvas.width = canvas.height = 1
-    stageW = stageH = 0
-    matrixDirty = true
-  }
-
-  function setDistantBookVisible (item, visible) {
-    const scale = visible ? 1 : 0
-    const wave = bookWaves.get(item.id)
-    bookMatrix.makeScale(scale, scale, scale * item.thickness / BOOK_REFERENCE_THICK)
-    bookMatrix.setPosition(item.x, BOOK_HEIGHT / 2 + (wave?.lift || 0), item.z + (wave?.depth || 0))
-    distantBooks.setMatrixAt(item.globalIndex, bookMatrix)
-    distantBooks.instanceMatrix.addUpdateRange(item.globalIndex * 16, 16)
-  }
-
-  function rebuildDistantBooks () {
-    itemsByIndex = [...layout.itemsById.values()]
-    distantBooks = new THREE.InstancedMesh(distantGeo, distantMat, itemsByIndex.length)
-    distantBooks.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
-    distantBooks.receiveShadow = true
-    distantBooks.castShadow = true
-    const color = new THREE.Color()
-    const tint = new THREE.Color()
-    const base = presetForTheme(currentTheme).cassetteBody
-    for (const item of itemsByIndex) {
-      setDistantBookVisible(item, true)
-      distantBooks.setColorAt(item.globalIndex, color.set(base).lerp(tint.set(item.color), 0.10))
-    }
-    distantBooks.instanceMatrix.clearUpdateRanges()
-    distantBooks.instanceMatrix.needsUpdate = true
-    distantBooks.computeBoundingSphere()
-    distantBooks.boundingSphere.radius += 0.8 // 纳入远景波峰及纵深滑移
-    booksGroup.add(distantBooks)
-    const farZ = layout.columns.reduce((maxZ, col) => Math.max(maxZ, col.items.at(-1).z), 0)
-    shadowPlane.position.z = farZ / 2
-    shadowPlane.scale.set(Math.max(90, layout.columns.length * COL_PITCH + 64), farZ + 90, 1)
-  }
-
-  function addBookDetail (item) {
-    const p = presetForTheme(currentTheme)
-    const col = layout.columns[item.colIndex]
-    const catName = categoryNames.get(item.doc?.categoryId) || col.name
-    const topMat = new THREE.MeshStandardMaterial({
-      map: texPool.getTopSpineTexture(item, currentTheme),
-      roughness: p.roughness - 0.08,
-      metalness: p.metalness * 0.6
-    })
-    const frontMat = new THREE.MeshStandardMaterial({
-      map: texPool.getFrontCoverTexture(item, catName, currentTheme),
-      roughness: p.roughness - 0.05,
-      metalness: 0.04
-    })
-    const backMat = new THREE.MeshStandardMaterial({
-      color: p.cassetteBody,
-      roughness: p.roughness,
-      metalness: p.metalness
-    })
-    // 圆角盒继承 BoxGeometry 的 UV 与材质顺序：+X, -X, 顶, 底, 正, 背
-    const body = new THREE.Mesh(bookGeo, [sideMat, sideMat, topMat, skirtMat, frontMat, backMat])
-    body.scale.z = item.thickness / BOOK_REFERENCE_THICK
-    body.castShadow = true
-    body.receiveShadow = true
-    body.userData.docId = item.id
-
-    const stripColor = item.progressPct >= 100 ? p.done : (item.progressPct > 0 ? p.accent : item.color)
-    const stripMat = new THREE.MeshStandardMaterial({
-      color: stripColor,
-      emissive: stripColor,
-      emissiveIntensity: item.progressPct > 0 ? p.emissiveBoost : 0.025,
-      roughness: 0.42,
-      metalness: 0.1
-    })
-    const stripH = item.progressPct > 0
-      ? Math.max(0.15, (BOOK_HEIGHT - 0.24) * (item.progressPct / 100))
-      : BOOK_HEIGHT * 0.115
-    const strip = new THREE.Mesh(stripGeo, stripMat)
-    strip.scale.set(1, stripH, item.thickness * 0.30)
-    strip.position.set(-BOOK_WIDTH / 2 + 0.003, -BOOK_HEIGHT / 2 + 0.085 + stripH / 2, 0)
-
-    const group = new THREE.Group()
-    group.position.set(item.x, BOOK_HEIGHT / 2, item.z)
-    group.add(body, strip)
-    booksGroup.add(group)
-    bookEntries.set(item.id, {
-      item, catName, group, body, backMat,
-      ownMats: [topMat, frontMat, backMat, stripMat]
+  function hitTest (clientX, clientY) {
+    const rect = cachedRect || canvas.getBoundingClientRect()
+    if (!(rect.width > 0) || !(rect.height > 0)) return null
+    const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1
+    const ndcY = -((clientY - rect.top) / rect.height) * 2 + 1
+    const pose = state.getCamPose()
+    return pickBookByRay(state.getLayout(), {
+      cameraPos: pose.position,
+      cameraTarget: pose.target,
+      fovDeg: CAMERA_FOV_DEG,
+      aspect: rect.width / rect.height,
+      ndcX,
+      ndcY,
+      waveState: state.getBookWaves(),
+      extractions: state.getExtractions()
     })
   }
 
-  function syncDetailWindow () {
-    if (!distantBooks) return
-    const col = clamp(Math.round((camTarget.x - layout.columns[0].x) / COL_PITCH), 0, layout.columns.length - 1)
-    const row = Math.max(0, Math.round(camTarget.z / BOOK_PITCH))
-    const currentId = focusedItem()?.id
-    const returningIds = [...extractions.keys()]
-    const key = JSON.stringify([col, row, currentId, elevatedId, returningIds])
-    if (key === detailKey) return
-    detailKey = key
-    const detailItems = selectDetailedBooks(layout, col, row, DETAIL_BOOK_LIMIT, [elevatedId, currentId, ...returningIds])
-    const wanted = new Set(detailItems.map(item => item.id))
-    let changed = false
-    for (const entry of bookEntries.values()) {
-      if (wanted.has(entry.item.id)) continue
-      setDistantBookVisible(entry.item, true)
-      removeBookDetail(entry)
-      changed = true
-    }
-    for (const item of detailItems) {
-      if (bookEntries.has(item.id)) continue
-      addBookDetail(item)
-      setDistantBookVisible(item, false)
-      changed = true
-    }
-    if (changed) distantBooks.instanceMatrix.needsUpdate = true
-  }
-
-  function rebuildMatrix () {
-    if (!lastSpinePayload) return
-    clearWheelTimer(false)
-    recentElevateTap = null
-    const hadSceneBooks = !!distantBooks
-    const previousItem = focusedItem()
-    const prevColKey = layout.columns[activeCol]?.key
-
-    clearBooks()
-    columnSwitches = []
-    swipe = null
-
-    const { categories, res } = lastSpinePayload
-    layout = layoutArchiveMatrix(res, categories, currentTheme)
-    overview = overviewPosition(layout.columns)
-    categoryNames = new Map(categories.map(c => [c.id, c.name]))
-    matrixDirty = false
-
-    if (!layout.columns.length) {
-      activeCol = 0
-      focus.count = 0
-      focus.current = focus.rawFocus = focus.snapTarget = focus.velocity = 0
-      elevatedId = null
-      inspection = null
-      extractions.clear()
-      centeredOverview = true
-      updateHud()
-      return
-    }
-
-    const survivingItem = layout.itemsById.get(previousItem?.id)
-    const survivingCol = prevColKey == null ? -1 : layout.columns.findIndex(c => c.key === prevColKey)
-    if (!survivingItem && survivingCol < 0) centeredOverview = true
-    activeCol = centeredOverview ? overview.colIndex : (survivingItem?.colIndex ?? survivingCol)
-    const curItems = layout.columns[activeCol].items
-    const keptRow = survivingItem?.colIndex === activeCol ? survivingItem.rowIndex : undefined
-    const nextRow = keptRow ?? (centeredOverview ? overview.rowIndex : previousItem?.rowIndex ?? 0)
-    focus.count = curItems.length
-    focus.current = focus.rawFocus = focus.snapTarget = clamp(nextRow, 0, curItems.length - 1)
-    focus.velocity = 0
-    lastTickRow = focus.snapTarget
-
-    for (const [id, extraction] of extractions) {
-      const item = layout.itemsById.get(id)
-      if (item) extraction.item = item
-      else extractions.delete(id)
-    }
-    if (!extractions.has(inspection?.item.id)) inspection = null
-    if (!extractions.has(elevatedId)) {
-      elevatedId = null
-      spin.angle = 0
-      spin.vel = 0
-    }
-
-    rebuildDistantBooks()
-
-    if (!userOrbited) Object.assign(targetOrbit, defaultOrbitForViewport())
-    if (!hadSceneBooks) {
-      Object.assign(camTarget, browseTarget(), { vx: 0, vy: 0, vz: 0 })
-      Object.assign(orbit, targetOrbit, { vTheta: 0, vPhi: 0, vRadius: 0 })
-    }
-    syncDetailWindow()
-    if (elevatedId) ensureBackPlaque(elevatedId)
-    updateHud()
-    wakeLoop()
-  }
-
-  function ensureBackPlaque (docId) {
-    const entry = bookEntries.get(docId)
-    if (!entry || entry.backMat.map) return
-    releaseBackPlaque()
-    const backTex = texPool.getBackPlaqueTexture(entry.item, entry.catName, currentTheme)
-    entry.backMat.map = backTex
-    entry.backMat.color.set('#ffffff')
-    entry.backMat.needsUpdate = true
-    plaqueId = docId
-    texPool.requestMissingCover(docId)
-  }
-
-  function releaseBackPlaque () {
-    if (!plaqueId) return
-    const entry = bookEntries.get(plaqueId)
-    if (entry) {
-      entry.backMat.map = null
-      entry.backMat.color.set(presetForTheme(currentTheme).cassetteBody)
-      entry.backMat.needsUpdate = true
-      texPool.releasePlaque(plaqueId)
-    }
-    plaqueId = null
-  }
-
-  function clearElevation () {
-    recentElevateTap = null
-    if (!elevatedId) return false
-    const extraction = extractions.get(elevatedId)
-    const spinFraction = inspectionMotion(extraction.amount, 1).spin
-    extraction.returnSpin = spinFraction ? shortestAngleDelta(0, extraction.pose.spin) / spinFraction : 0
-    extraction.closing = true
-    elevatedId = null
-    spin.angle = 0
-    spin.vel = 0
-    return true
-  }
-
-  /* ---- 辅助动作 ---- */
-  function findDocCard (docId) {
-    return grid.querySelector(`.doc-card[data-id="${CSS.escape(docId)}"]`)
-  }
-
-  function hitPageFor (doc, cardEl) {
-    const direct = Number(cardEl?.dataset?.hit) || 0
-    if (direct) return direct
-    const kw = lastSpinePayload?.keyword || ''
-    if (!kw || !doc) return 0
-    if (normText(doc.title).includes(kw) || normText(doc.fileName).includes(kw)) return 0
-    return textHit(doc.id, kw) || 0
-  }
-
-  function openDocInApp (docId) {
-    if (!docId) return
-    const action = findDocCard(docId)?.querySelector('[data-action="preview-doc"]')
-    if (!action) {
-      window.toast?.('书目已变化，请重试')
-      return
-    }
-    try {
-      window.__docInfoBypass = true
-      action.click()
-    } finally {
-      window.__docInfoBypass = false
-    }
-  }
-
-  function focusedItem () {
-    const items = layout.columns[activeCol]?.items
-    if (!items?.length) return null
-    const index = focus.dragging ? focus.current : focus.snapTarget
-    return items[clamp(Math.round(index), 0, items.length - 1)]
-  }
-
-  function browseTarget () {
-    return {
-      x: (centeredOverview ? overview.x : (layout.columns[activeCol]?.x || 0)) + colParallax.value,
-      y: BROWSE_TARGET_Y,
-      z: focus.current * BOOK_PITCH
-    }
+  function inInspectZone (clientX, clientY) {
+    const rect = cachedRect || canvas.getBoundingClientRect()
+    const x = clientX - rect.left
+    const y = clientY - rect.top
+    return x >= inspectFrame.left - 16 && x <= inspectFrame.right + 16 &&
+      y >= inspectFrame.top - 16 && y <= inspectFrame.bottom + 16
   }
 
   function refreshInspectionFrame () {
     const width = stageW || 1000
     const height = stageH || 650
-    const compact = width < 600 || width < height * 1.06
+    const compact = width < 600 || width < height * 1.06 || height < 420
     stage.classList.toggle('is-compact-inspect', compact)
-    const edge = compact ? 18 : 32
+    const edge = compact ? 16 : 32
     const top = Math.min(68, height * 0.19)
-    const bottom = compact ? height - inspectEl.offsetHeight - 28 : height - Math.min(90, height * 0.16)
+    const cardH = Math.min(inspectEl.offsetHeight || 200, height * 0.56)
+    const bottom = compact ? Math.max(top + 80, height - cardH - 22) : height - Math.min(86, height * 0.15)
     inspectFrame = {
       width, height, left: edge, top,
-      right: compact ? width - edge : Math.max(width * 0.43, width - inspectEl.offsetWidth - 54),
-      bottom: Math.max(top + 40, bottom)
+      right: compact ? width - edge : Math.max(width * 0.43, width - (inspectEl.offsetWidth || 305) - 52),
+      bottom: Math.max(top + 60, bottom)
     }
+    state.setInspectFrame(inspectFrame)
   }
 
-  function inspectOrbitTarget () {
-    return inspection?.manualOrbit || inspectionOrbit(inspectFrame)
-  }
-
-  function clearWheelTimer (settle = false) {
-    if (!wheelTimer) return
-    clearTimeout(wheelTimer)
-    wheelTimer = 0
-    if (settle) settleWheelFocus(focus)
-  }
-
-  function stepBook (delta) {
-    clearWheelTimer(false)
-    const inspected = elevatedId ? layout.itemsById.get(elevatedId) : null
-    const item = inspected || focusedItem()
-    if (!item) return
-    const col = layout.columns[item.colIndex]
-    if (!col?.items.length) return
-    const index = clamp(item.rowIndex + delta, 0, col.items.length - 1)
-    if (index === item.rowIndex) return
-    if (inspected && inspected.colIndex !== activeCol) {
-      centeredOverview = false
-      activeCol = inspected.colIndex
-      focus.count = col.items.length
-      focus.current = inspected.rowIndex
-    }
-    clearElevation()
-    focus.snapTarget = focus.rawFocus = index
-    focus.velocity = 0
-    updateHud()
-    wakeLoop()
-  }
-
-  function selectColumn (colIdx, playSound = true) {
-    clearWheelTimer(false)
-    if (!layout.columns.length) return
-    const next = clamp(colIdx, 0, layout.columns.length - 1)
-    if (next === activeCol) {
-      if (elevatedId) lowerBook()
-      return
-    }
-    const from = activeCol
-    const prevRow = Math.round(focus.current)
-    clearElevation()
-    centeredOverview = false
-    activeCol = next
-    const items = layout.columns[activeCol].items
-    focus.count = items.length
-    const nearRow = clamp(prevRow, 0, items.length - 1)
-    focus.snapTarget = nearRow
-    focus.rawFocus = nearRow
-    focus.velocity = 0
-    lastTickRow = nearRow
-    if (!isReducedMotion()) {
-      const sweep = swipe?.from === from && swipe.to === next
-        ? swipe
-        : { from, to: next, fromRow: prevRow, toRow: nearRow, age: 0 }
-      columnSwitches.push(sweep)
-      if (columnSwitches.length > 5) columnSwitches.shift()
-    }
-    swipe = null
-    if (playSound) playSfx('major')
-    updateHud()
-    wakeLoop()
-  }
-
-  function elevateBook (docId) {
-    const item = layout.itemsById.get(docId)
-    if (!item || docId === elevatedId) return
-    clearElevation()
-    const previous = extractions.get(docId)
-    const entryOrbit = { theta: orbit.theta, phi: orbit.phi, radius: orbit.radius }
-    const entryTarget = { x: camTarget.x, y: camTarget.y, z: camTarget.z }
-    inspection = {
-      item, entryOrbit, entryTarget,
-      amount: previous?.amount || 0,
-      pose: previous?.pose || inspectionMotion(0),
-      closing: false,
-      manualOrbit: previous?.manualOrbit || null,
-      returnSpin: 0
-    }
-    extractions.set(docId, inspection)
-    spin.angle = previous?.returnSpin || 0
-    elevatedId = docId
-    syncDetailWindow()
-    ensureBackPlaque(docId)
-    playSfx('chapter')
-    updateHud()
-    wakeLoop()
-  }
-
-  function lowerBook () {
-    if (!clearElevation()) return false
-    updateHud()
-    wakeLoop()
-    return true
-  }
-
-  function resetCameraView () {
-    if (elevatedId && inspection) {
-      inspection.manualOrbit = null
-      spin.angle = spin.vel = 0
-      updateResetBtn()
-      wakeLoop()
-      return
-    }
-    userOrbited = false
-    const def = defaultOrbitForViewport()
-    Object.assign(targetOrbit, def)
-    orbitDrag.active = false
-    orbit.vTheta = 0
-    orbit.vPhi = 0
-    orbit.vRadius = 0
-    updateResetBtn()
-    wakeLoop()
-  }
-
-  /* ---- HUD 刷新 ---- */
   function updateResetBtn () {
-    const deviated = elevatedId && inspection
-      ? isOrbitDeviated(inspection.manualOrbit, inspectionOrbit(inspectFrame))
-      : isOrbitDeviated(targetOrbit, defaultOrbitForViewport())
-    resetBtn.hidden = !deviated
+    const show = state.isResettable()
+    if (!show && document.activeElement === resetBtn) canvas.focus({ preventScroll: true })
+    resetBtn.hidden = !show
   }
 
-  function updateHud () {
-    const cols = layout.columns
-    const totalBooks = layout.itemsById.size
-    summaryEl.textContent = `${totalBooks} 本 · ${cols.length} 列`
-    if (!cols.length) {
+  function openInfoFor (docId) {
+    if (!docId) return
+    const it = state.getLayout().itemsById.get(docId)
+    openDocInfo(docId, null, { hitPage: it ? hitPageFor(it.doc, findDocCard(docId)) : 0 })
+  }
+
+  function updateVerticalCssVars (dismissP = 0, openP = 0, armedOpen = false) {
+    stage.style.setProperty('--dismiss-p', String(dismissP.toFixed(3)))
+    stage.style.setProperty('--open-pull', String(openP.toFixed(3)))
+    openBtn.classList.toggle('is-armed', !!armedOpen)
+  }
+
+  function updateScrubUi (col, rowIndex, scrubbing = false) {
+    const show = !!col && col.items.length >= 10 && !state.getElevatedId()
+    scrubEl.hidden = !show
+    if (!show) return
+    const pct = col.items.length > 1 ? (rowIndex / (col.items.length - 1)) * 100 : 0
+    scrubThumbEl.style.left = `${pct.toFixed(2)}%`
+    if (scrubbing) {
+      const it = col.items[rowIndex]
+      scrubBadgeEl.hidden = false
+      scrubBadgeEl.textContent = `${String(rowIndex + 1).padStart(2, '0')} · ${it?.doc?.title || '未命名'}`
+    } else {
+      scrubBadgeEl.hidden = true
+    }
+  }
+
+  function announceSr (model, extra = '') {
+    if (model.empty) { currentEl.textContent = ''; lastSrKey = ''; return }
+    // 序号与书名/进度统一取目标书，避免滑行中播报“新序号 + 旧书名”
+    const srItem = model.targetItem || model.item
+    const hitPage = srItem ? hitPageFor(srItem.doc, findDocCard(srItem.id)) : 0
+    const modeTag = model.inspected ? '检视中，' : ''
+    const prog = srItem ? progressShortText(srItem, hitPage) : ''
+    const srKey = `${modeTag}|${model.displayColIndex}|${model.targetRow}|${srItem?.id}|${extra}`
+    if (srKey === lastSrKey) return
+    lastSrKey = srKey
+    const base = `${modeTag}${model.col.name}，第 ${model.targetRow + 1} 本，共 ${model.col.items.length} 本，${srItem?.doc?.title || '未命名'}`
+    currentEl.textContent = [base, prog, extra].filter(Boolean).join('，')
+  }
+
+  function updateHud (srExtra = '') {
+    const model = state.deriveHudModel()
+    summaryEl.textContent = `${model.totalBooks} 本 · ${model.colCount} 列`
+    if (model.empty) {
       catLabelEl.textContent = ''
       idxEl.textContent = '00'
       totalEl.textContent = '/ 00'
+      focusTitleEl.textContent = ''
+      focusMetaEl.textContent = ''
+      focusBtn.hidden = true
+      scrubEl.hidden = true
       railEl.innerHTML = ''
+      railEl.hidden = true
       delete railEl.dataset.sig
-      currentEl.textContent = ''
+      if (inspectEl.contains(document.activeElement)) canvas.focus({ preventScroll: true })
       inspectEl.hidden = true
       stage.classList.remove('is-inspecting')
+      updateVerticalCssVars(0, 0)
+      announceSr(model)
       updateResetBtn()
       return
     }
-    const inspectedItem = elevatedId ? layout.itemsById.get(elevatedId) : null
-    const displayColIndex = inspectedItem ? inspectedItem.colIndex : activeCol
-    const col = cols[displayColIndex] || cols[0]
-    const item = inspectedItem || focusedItem()
-    if (!item) return
-    const curRow = item.rowIndex
-    catLabelEl.textContent = col.name
-    idxEl.textContent = String(curRow + 1).padStart(2, '0')
-    totalEl.textContent = `/ ${String(col.items.length).padStart(2, '0')}`
-    const status = `${col.name}，第 ${curRow + 1} 本，共 ${col.items.length} 本，${item.doc?.title || '未命名'}`
-    if (currentEl.textContent !== status) currentEl.textContent = status
-    navEl.querySelector('[data-step="-1"]').setAttribute('aria-disabled', String(curRow === 0))
-    navEl.querySelector('[data-step="1"]').setAttribute('aria-disabled', String(curRow === col.items.length - 1))
 
-    // 分类列快速切换点
-    const sig = cols.map((c, i) => `${i}:${c.key}:${c.name}:${c.color}:${c.items.length}`).join('|')
+    const { col, item, displayColIndex, displayRow, inspected, columns } = model
+    const hitPage = item ? hitPageFor(item.doc, findDocCard(item.id)) : 0
+    catLabelEl.textContent = col.name
+    idxEl.textContent = String(displayRow + 1).padStart(2, '0')
+    totalEl.textContent = `/ ${String(col.items.length).padStart(2, '0')}`
+    focusBtn.hidden = !!inspected
+    focusTitleEl.textContent = item?.doc?.title || '未命名'
+    focusMetaEl.textContent = progressShortText(item, hitPage)
+    updateScrubUi(col, displayRow, scrubActive)
+    announceSr(model, srExtra)
+
+    navEl.querySelector('[data-step="-1"]').setAttribute('aria-disabled', String(displayRow === 0))
+    navEl.querySelector('[data-step="1"]').setAttribute('aria-disabled', String(displayRow === col.items.length - 1))
+
+    // 极简分类轨（单列时隐藏，避免空 group 进入无障碍树）
+    railEl.hidden = columns.length <= 1
+    const sig = columns.map((c, i) => `${i}:${c.key}:${c.name}:${c.color}:${c.items.length}`).join('|')
     if (railEl.dataset.sig !== sig) {
       railEl.dataset.sig = sig
       railEl.innerHTML = ''
-      if (cols.length > 1) {
-        cols.forEach((c, i) => {
+      if (columns.length > 1) {
+        columns.forEach((c, i) => {
           const btn = document.createElement('button')
           btn.type = 'button'
           btn.className = 'spine-3d-rail-btn'
@@ -865,37 +397,42 @@ export function initSpine3d () {
           dot.style.background = c.color
           const label = document.createElement('span')
           label.textContent = c.name
-          btn.appendChild(dot)
-          btn.appendChild(label)
-          btn.addEventListener('click', () => selectColumn(i, true))
+          btn.append(dot, label)
+          btn.addEventListener('click', () => {
+            if (state.selectColumn(i, isReducedMotion())) {
+              playSfx('major'); haptic(8)
+              updateHud(); wakeLoop()
+            }
+          })
           railEl.appendChild(btn)
         })
       }
     }
     railEl.querySelectorAll('.spine-3d-rail-btn').forEach((b, i) => {
-      b.classList.toggle('is-active', i === displayColIndex)
-      b.setAttribute('aria-pressed', String(i === displayColIndex))
+      const active = i === displayColIndex
+      b.classList.toggle('is-active', active)
+      b.setAttribute('aria-pressed', String(active))
+      if (active && !railEl.hidden) b.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
     })
 
-    // 抬升检视卡片
-    const elEntry = elevatedId ? bookEntries.get(elevatedId) : null
-    if (!elEntry) {
+    // 抬升检视详情卡
+    if (!inspected) {
+      if (inspectEl.contains(document.activeElement)) canvas.focus({ preventScroll: true })
       inspectEl.hidden = true
       stage.classList.remove('is-inspecting')
+      updateVerticalCssVars(0, 0)
     } else {
-      const it = elEntry.item
-      const cardEl = findDocCard(it.id)
-      const hitPage = hitPageFor(it.doc, cardEl)
-      const pr = it.doc?.progress
-      const sizeStr = fmtBytes(it.doc?.size)
-      inspectCodeEl.textContent = `${elEntry.catName} · ${it.indexLabel}`
-      inspectTitleEl.textContent = it.doc?.title || '未命名'
-      inspectFillEl.style.width = `${it.progressPct}%`
-      inspectFillEl.dataset.done = it.progressPct >= 100 ? '1' : '0'
+      const pr = inspected.doc?.progress
+      const sizeStr = fmtBytes(inspected.doc?.size)
+      const colLabel = state.getCategoryName(inspected)
+      inspectCodeEl.textContent = `${colLabel} · ${inspected.indexLabel} / ${String(col.items.length).padStart(2, '0')}`
+      inspectTitleEl.textContent = inspected.doc?.title || '未命名'
+      inspectFillEl.style.width = `${inspected.progressPct}%`
+      inspectFillEl.dataset.done = inspected.progressPct >= 100 ? '1' : '0'
       const parts = []
       if (hitPage) parts.push(`全文命中 P.${hitPage}`)
-      else if (it.progressPct >= 100) parts.push('已读完')
-      else if (pr?.totalPages) parts.push(`读到 ${pr.page}/${pr.totalPages} 页（${it.progressPct}%）`)
+      else if (inspected.progressPct >= 100) parts.push('已读完')
+      else if (pr?.totalPages) parts.push(`读到 ${pr.page}/${pr.totalPages} 页（${inspected.progressPct}%）`)
       else parts.push('尚未开始')
       if (sizeStr) parts.push(sizeStr)
       inspectMetaEl.textContent = parts.join(' · ')
@@ -907,229 +444,415 @@ export function initSpine3d () {
     updateResetBtn()
   }
 
-  /* ---- 射线拾取 ---- */
-  function hitTestBook (clientX, clientY) {
-    if (!camera || !distantBooks) return null
-    const rect = canvas.getBoundingClientRect()
-    if (!(rect.width > 0) || !(rect.height > 0)) return null
-    ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1
-    ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1
-    raycaster.setFromCamera(ndc, camera)
-    const bodies = Array.from(bookEntries.values(), entry => entry.body)
-    const hits = raycaster.intersectObjects([...bodies, distantBooks], false)
-    for (const hit of hits) {
-      if (hit.object !== distantBooks) return hit.object.userData.docId
-      const id = itemsByIndex[hit.instanceId]?.id
-      if (id && !bookEntries.has(id)) return id
-    }
-    return null
+  /* ---- 懒加载 WebGL 渲染引擎 ---- */
+  function clearIdleDispose () {
+    if (idleDisposeTimer) { clearTimeout(idleDisposeTimer); idleDisposeTimer = 0 }
   }
 
-  /* ---- 单/双指手势绑定 ---- */
-  const gestures = createGestureController({
-    getOrbitRadius: () => elevatedId ? inspectOrbitTarget().radius : targetOrbit.radius,
-    onTap: (x, y, t) => {
-      const res = resolveTapTarget({
-        hitId: hitTestBook(x, y),
-        elevatedId,
-        x,
-        y,
-        t,
-        recentTap: recentElevateTap
+  function scheduleIdleDispose () {
+    clearIdleDispose()
+    idleDisposeTimer = setTimeout(() => {
+      idleDisposeTimer = 0
+      if (!stageActive && sceneCtrl) {
+        sceneCtrl.dispose()
+        sceneCtrl = null
+        layoutDirty = true
+      }
+    }, IDLE_DISPOSE_MS)
+  }
+
+  function bindCanvasEvents (el) {
+    el.addEventListener('pointerdown', onCanvasPointerDown)
+    el.addEventListener('pointermove', onCanvasPointerMove)
+    el.addEventListener('pointerup', onPtrUp)
+    el.addEventListener('pointercancel', onPtrCancel)
+    el.addEventListener('lostpointercapture', onPtrCancel)
+    el.addEventListener('wheel', onCanvasWheel, { passive: false })
+    el.addEventListener('keydown', onCanvasKeyDown)
+  }
+
+  function unbindCanvasEvents (el) {
+    el.removeEventListener('pointerdown', onCanvasPointerDown)
+    el.removeEventListener('pointermove', onCanvasPointerMove)
+    el.removeEventListener('pointerup', onPtrUp)
+    el.removeEventListener('pointercancel', onPtrCancel)
+    el.removeEventListener('lostpointercapture', onPtrCancel)
+    el.removeEventListener('wheel', onCanvasWheel)
+    el.removeEventListener('keydown', onCanvasKeyDown)
+  }
+
+  function recreateCanvasNode () {
+    const next = canvas.cloneNode(false)
+    unbindCanvasEvents(canvas)
+    canvas.replaceWith(next)
+    canvas = next
+    bindCanvasEvents(canvas)
+    try {
+      sceneCtrl?.replaceCanvas(canvas)
+    } catch (err) {
+      sceneCtrl = null
+      webglAvailable = false
+      contextLost = false
+      mode3d = false
+      window.toast?.('3D 视图恢复失败，已切回经典书脊')
+      console.warn('3D 书脊重建 WebGL 画布失败', err)
+      return false
+    }
+    contextLost = false
+    layoutDirty = true
+    cachedRect = null
+    return true
+  }
+
+  async function ensureScene () {
+    if (sceneCtrl) return sceneCtrl
+    if (!webglAvailable) return null
+    if (sceneLoading) return sceneLoading
+    sceneLoading = import('./spine-3d-scene.js').then(({ createSpine3dScene }) => {
+      if (!webglAvailable) return null
+      sceneCtrl = createSpine3dScene({
+        canvas,
+        theme: currentTheme,
+        getCoverUrl: (id) => window.solace?.getCoverUrl?.(id) ?? null,
+        generateCoverImage,
+        onTextureUpdated: () => { if (stageActive) wakeLoop() },
+        onContextLost: () => {
+          contextLost = true
+          if (!isOccluded() && stageActive) {
+            mode3d = false
+            window.toast?.('3D 视图上下文已回收，可点「3D 视角」恢复')
+          }
+          syncVisibility()
+        },
+        onContextRestored: () => {
+          contextLost = false
+          layoutDirty = true
+          syncVisibility()
+        }
       })
+      stage.style.background = presetForTheme(currentTheme).bg
+      return sceneCtrl
+    }).catch((err) => {
+      webglAvailable = false
+      console.warn('3D 书脊渲染模块加载失败', err)
+      syncVisibility()
+      return null
+    }).finally(() => { sceneLoading = null })
+    return sceneLoading
+  }
+
+  /* ---- 单/双指手势控制器 ---- */
+  let longPressTargetId = null
+  const gestures = createGestureController({
+    getOrbitRadius: () => state.getElevatedId() ? state.getInspectOrbit().radius : state.getTargetOrbit().radius,
+    onTap: (x, y, t) => {
+      const hitId = hitTest(x, y)
+      const res = state.handleTap(hitId, x, y, t)
       if (res.action === 'open') {
-        recentElevateTap = null
         openDocInApp(res.docId)
       } else if (res.action === 'elevate') {
-        elevateBook(res.docId)
-        // elevateBook 内部 clearElevation 会清零 recentElevateTap，必须在之后记录
-        recentElevateTap = elevatedId === res.docId ? res.recentTap : null
+        playSfx('chapter'); haptic(8)
+        updateHud(); wakeLoop()
+      } else if (res.action === 'lower') {
+        updateHud(); wakeLoop()
+      }
+    },
+    onLongPressStart: (x, y, onElevated) => {
+      if (onElevated) {
+        longPressTargetId = state.getElevatedId()
       } else {
-        recentElevateTap = null
-        lowerBook()
+        longPressTargetId = hitTest(x, y)
+        if (longPressTargetId) state.setLongPress(longPressTargetId, true)
+      }
+      wakeLoop()
+    },
+    onLongPressCancel: () => {
+      longPressTargetId = null
+      state.setLongPress(null, false)
+      wakeLoop()
+    },
+    onLongPressCommit: (x, y, onElevated) => {
+      const targetId = onElevated ? state.getElevatedId() : (longPressTargetId || hitTest(x, y))
+      longPressTargetId = null
+      state.setLongPress(null, false)
+      if (!targetId) return
+      haptic(12, true); playSfx('chapter')
+      if (onElevated) {
+        openInfoFor(targetId)
+      } else {
+        openDocInApp(targetId)
       }
     },
     onQueueStart: (t) => {
       clearWheelTimer(false)
-      if (elevatedId) lowerBook()
-      dragStartFocus = focus.current
-      focus.dragging = true
-      focus.rawFocus = dragStartFocus
-      focusVel.reset()
-      focusVel.push(dragStartFocus, t)
-      wakeLoop()
+      state.startQueueDrag(t)
+      updateHud(); wakeLoop()
     },
-    onQueueMove: (dxTotal, dyTotal, t) => {
-      const d = projectScreenDeltaToWorld(dxTotal, dyTotal, orbit, stageH, CAMERA_FOV_DEG)
-      const nextRaw = dragStartFocus + d.deltaFocus
-      focus.rawFocus = nextRaw
-      focusVel.push(rubberBand(nextRaw, 0, Math.max(0, focus.count - 1), 1.5, 0.42), t)
+    onQueueMove: (dx, dy, t) => {
+      if (state.moveQueueDrag(dx, dy, t)) { playSfx('dock'); haptic([4, 20, 3]) }
       wakeLoop()
     },
     onQueueEnd: (t, cancelled) => {
-      focus.dragging = false
-      const reduced = isReducedMotion()
-      const v = cancelled || reduced ? 0 : focusVel.velocity(t)
-      const anchor = !cancelled && reduced ? focus.rawFocus : focus.current
-      focus.velocity = v
-      focus.snapTarget = projectSnapTarget(anchor, v, focus.count, 5.2)
-      updateHud()
-      wakeLoop()
+      state.endQueueDrag(t, cancelled, isReducedMotion())
+      updateHud(); wakeLoop()
     },
     onColSwipeStart: () => {
-      colParallax.target = 0
-      swipe = null
+      armColNotified = false
+      state.startColSwipe()
       wakeLoop()
     },
     onColSwipeMove: (distance) => {
-      colParallax.target = clamp(-distance * 0.0028, -0.58, 0.58)
-      const to = activeCol - Math.sign(distance)
-      const col = layout.columns[to]
-      const fromRow = Math.round(focus.current)
-      swipe = to !== activeCol && col?.items.length
-        ? {
-            from: activeCol, to, fromRow,
-            toRow: clamp(fromRow, 0, col.items.length - 1),
-            age: COLUMN_WAVE_DURATION * 0.42 * clamp(Math.abs(distance) / 108, 0, 1)
-          }
-        : null
+      const r = state.moveColSwipe(distance, isReducedMotion())
+      if (r.armed && !armColNotified) { armColNotified = true; haptic(4) }
+      else if (!r.armed) armColNotified = false
+      if (r.hitBound) { playSfx('dock'); haptic([4, 20, 3]) }
       wakeLoop()
     },
     onColSwipeEnd: (distance, velocity, cancelled) => {
-      colParallax.target = 0
-      if (!cancelled && layout.columns.length > 1) {
-        if (Math.abs(distance) >= 36 || Math.abs(velocity) > 320) {
-          selectColumn(activeCol - Math.sign(distance))
-        }
+      armColNotified = false
+      if (state.endColSwipe(distance, velocity, cancelled, isReducedMotion())) {
+        playSfx('major'); haptic(8)
       }
-      swipe = null
-      wakeLoop()
+      updateHud(); wakeLoop()
     },
     onBookSpinStart: () => {
-      spin.dragging = true
-      spin.vel = 0
-      spinVel.reset()
+      state.startBookSpin()
       wakeLoop()
     },
     onBookSpinMove: (dxStep, t) => {
-      spin.angle += dxStep * 0.012
-      spinVel.push(spin.angle, t)
+      state.moveBookSpin(dxStep, t)
+      updateResetBtn(); wakeLoop()
+    },
+    onBookSpinEnd: (cancelled, t) => {
+      state.endBookSpin(cancelled, t, isReducedMotion())
+      updateResetBtn(); wakeLoop()
+    },
+    onBookVerticalMove: ({ pullDismiss, pullOpen }) => {
+      const r = state.updateVerticalPull({ pullDismiss, pullOpen })
+      if (isReducedMotion()) {
+        updateVerticalCssVars(0, 0, r.armedOpen)
+      } else {
+        updateVerticalCssVars(pullDismiss, pullOpen, r.armedOpen)
+      }
+      if (r.dismissArmedNow) haptic(6)
+      if (r.openArmedNow) { playSfx('major'); haptic(12, true) }
       wakeLoop()
     },
-    onBookSpinEnd: (cancelled) => {
-      spin.dragging = false
-      spin.vel = cancelled || isReducedMotion() ? 0 : clamp(spinVel.velocity(), -14, 14)
-      wakeLoop()
-    },
-    onBookDismiss: () => {
-      lowerBook()
+    onBookVerticalEnd: ({ action }) => {
+      const elevated = state.getElevatedId()
+      state.endVerticalPull(action)
+      updateVerticalCssVars(0, 0)
+      if (action === 'open' && elevated) {
+        openDocInApp(elevated)
+        return
+      }
+      updateHud(); wakeLoop()
     },
     onOrbitStart: () => {
-      orbitDrag.active = true
-      if (elevatedId && inspection) {
-        inspection.manualOrbit ??= inspectionOrbit(inspectFrame)
-        orbitDrag.target = inspection.manualOrbit
-      } else {
-        orbitDrag.target = targetOrbit
-      }
-      orbitDrag.velTheta.reset()
-      orbitDrag.velPhi.reset()
-      orbit.vTheta = 0
-      orbit.vPhi = 0
-      orbit.vRadius = 0
+      state.startOrbit()
       wakeLoop()
     },
-    onOrbitMove: ({ dMidX, dMidY, radius, t }) => {
-      const view = orbitDrag.target
-      if (!view) return
-      if (view === targetOrbit) userOrbited = true
-      const maxPhi = view === targetOrbit ? PHI_MAX : INSPECT_PHI_MAX
-      view.theta -= dMidX * 0.0072
-      view.phi = rubberBand(view.phi - dMidY * 0.0062, PHI_MIN, maxPhi, 0.10, 0.5)
-      view.radius = radius
-      orbitDrag.velTheta.push(view.theta, t)
-      orbitDrag.velPhi.push(view.phi, t)
-      updateResetBtn()
-      wakeLoop()
+    onOrbitMove: (payload) => {
+      state.moveOrbit(payload)
+      updateResetBtn(); wakeLoop()
     },
-    onOrbitEnd: (cancelled) => {
-      const view = orbitDrag.target
-      orbitDrag.active = false
-      orbitDrag.target = null
-      if (!view) return
-      const drift = !cancelled && !isReducedMotion()
-      const vt = drift ? clamp(orbitDrag.velTheta.velocity(), -4.5, 4.5) : 0
-      const vp = drift ? clamp(orbitDrag.velPhi.velocity(), -3.0, 3.0) : 0
-      const maxPhi = view === targetOrbit ? PHI_MAX : INSPECT_PHI_MAX
-      Object.assign(view, clampOrbitState({
-        theta: view.theta + vt * 0.08,
-        phi: view.phi + vp * 0.06,
-        radius: view.radius
-      }, maxPhi))
-      updateResetBtn()
-      wakeLoop()
+    onOrbitEnd: (cancelled, t) => {
+      state.endOrbit(cancelled, t, isReducedMotion())
+      updateResetBtn(); wakeLoop()
     }
   })
 
-  canvas.addEventListener('pointerdown', (e) => {
+  function onCanvasPointerDown (e) {
     if (!stageActive || isOccluded()) return
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    // 若搜索框正聚焦则收起软键盘，防键盘持续劫持方向键
+    if (document.activeElement && document.activeElement !== canvas && /INPUT|TEXTAREA/.test(document.activeElement.tagName)) {
+      document.activeElement.blur?.()
+    }
     e.preventDefault()
     try { canvas.setPointerCapture?.(e.pointerId) } catch { /* ignore */ }
-    const hitId = gestures.pointerCount() === 0 ? hitTestBook(e.clientX, e.clientY) : null
+    const braked = gestures.pointerCount() === 0 ? state.onPointerDownBrake() : false
+    const elevated = !!state.getElevatedId()
+    const onEl = elevated && gestures.pointerCount() === 0 &&
+      (inInspectZone(e.clientX, e.clientY) || hitTest(e.clientX, e.clientY) === state.getElevatedId())
     gestures.down(e, {
-      onElevated: !!(elevatedId && hitId === elevatedId),
-      axes: screenAxesForOrbit(orbit)
+      onElevated: onEl,
+      allowLongPress: !braked,
+      axes: screenAxesForOrbit(state.getOrbit())
     })
-  })
-  canvas.addEventListener('pointermove', (e) => {
+  }
+
+  function onCanvasPointerMove (e) {
     if (!stageActive || !gestures.pointerCount()) return
     e.preventDefault()
     gestures.move(e)
-  })
-  const onPtrUp = (e) => {
-    if (!gestures.pointerCount()) return
-    gestures.up(e)
   }
-  const onPtrCancel = (e) => {
-    if (!gestures.pointerCount()) return
-    gestures.cancel(e)
-  }
-  canvas.addEventListener('pointerup', onPtrUp)
-  canvas.addEventListener('pointercancel', onPtrCancel)
-  canvas.addEventListener('lostpointercapture', onPtrCancel)
-  window.addEventListener('pointerup', onPtrUp)
-  window.addEventListener('pointercancel', onPtrCancel)
 
-  // 外接鼠标/触控板滚轮支持
-  canvas.addEventListener('wheel', (e) => {
-    if (!stageActive || isOccluded() || !layout.columns.length) return
+  const onPtrUp = (e) => { if (gestures.pointerCount()) gestures.up(e) }
+  const onPtrCancel = (e) => { if (gestures.pointerCount()) gestures.cancel(e) }
+
+  function clearWheelTimer (settle = false) {
+    if (!wheelTimer) return
+    clearTimeout(wheelTimer)
+    wheelTimer = 0
+    if (settle) state.settleWheel()
+  }
+
+  function onCanvasWheel (e) {
+    if (!stageActive || isOccluded() || !state.getLayout().columns.length) return
     e.preventDefault()
     if (e.ctrlKey || e.metaKey) {
-      if (elevatedId && inspection) {
-        inspection.manualOrbit ??= inspectionOrbit(inspectFrame)
-        const view = inspection.manualOrbit
-        view.radius = clamp(view.radius * (1 + e.deltaY * 0.0014), RADIUS_MIN, RADIUS_MAX)
-      } else {
-        userOrbited = true
-        targetOrbit.radius = clamp(targetOrbit.radius * (1 + e.deltaY * 0.0014), RADIUS_MIN, RADIUS_MAX)
-      }
+      state.applyWheelZoom(e.deltaY)
       updateResetBtn()
     } else {
-      if (elevatedId) lowerBook()
-      applyWheelDelta(focus, e.deltaX, e.deltaY, e.deltaMode, !!wheelTimer)
+      state.applyWheelScroll(e.deltaX, e.deltaY, e.deltaMode, !!wheelTimer)
       clearTimeout(wheelTimer)
       wheelTimer = setTimeout(() => {
         wheelTimer = 0
-        settleWheelFocus(focus)
-        updateHud()
-        wakeLoop()
+        state.settleWheel()
+        updateHud(); wakeLoop()
       }, 110)
     }
     wakeLoop()
-  }, { passive: false })
+  }
+
+  function onCanvasKeyDown (e) {
+    if (!stageActive || isOccluded() || e.altKey || e.ctrlKey || e.metaKey) return
+    const elevated = state.getElevatedId()
+    const model = state.deriveHudModel()
+    switch (e.key) {
+      case 'ArrowLeft':
+        if (state.selectColumn(model.displayColIndex - 1, isReducedMotion())) { playSfx('major'); updateHud(); wakeLoop() }
+        break
+      case 'ArrowRight':
+        if (state.selectColumn(model.displayColIndex + 1, isReducedMotion())) { playSfx('major'); updateHud(); wakeLoop() }
+        break
+      case 'ArrowUp':
+        if (state.stepBook(-1)) { updateHud(); wakeLoop() }
+        break
+      case 'ArrowDown':
+        if (state.stepBook(1)) { updateHud(); wakeLoop() }
+        break
+      case 'PageUp':
+        if (state.stepBook(-5)) { updateHud(); wakeLoop() }
+        break
+      case 'PageDown':
+        if (state.stepBook(5)) { updateHud(); wakeLoop() }
+        break
+      case 'Home':
+        if (state.jumpToRow(0)) { updateHud(); wakeLoop() }
+        break
+      case 'End':
+        if (model.col && state.jumpToRow(model.col.items.length - 1)) { updateHud(); wakeLoop() }
+        break
+      case 'Enter':
+      case ' ':
+        if (e.repeat) break
+        if (elevated) openDocInApp(elevated)
+        else if (model.targetItem && state.elevateBook(model.targetItem.id)) { playSfx('chapter'); haptic(8); updateHud(); wakeLoop() }
+        break
+      case 'f':
+      case 'F':
+        if (state.flipInspected(isReducedMotion())) { playSfx('tick'); updateResetBtn(); wakeLoop() }
+        break
+      case 'i':
+      case 'I':
+        openInfoFor(elevated || model.targetItem?.id)
+        break
+      case 'r':
+      case 'R':
+      case '0':
+        if (state.resetCameraView(isReducedMotion())) { updateHud('视角已复位'); wakeLoop() }
+        break
+      default: return
+    }
+    e.preventDefault()
+  }
+
+  /* ---- 详情卡左右轻扫切邻书（保持检视打开） ---- */
+  let cardSwipe = null
+  inspectCardEl.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    if (e.target.closest('button')) return
+    cardSwipe = { id: e.pointerId, x0: e.clientX, y0: e.clientY, t0: e.timeStamp }
+    try { inspectCardEl.setPointerCapture?.(e.pointerId) } catch { /* ignore */ }
+  })
+  inspectCardEl.addEventListener('pointerup', (e) => {
+    if (!cardSwipe || cardSwipe.id !== e.pointerId) return
+    const dx = e.clientX - cardSwipe.x0
+    const dy = e.clientY - cardSwipe.y0
+    const dt = Math.max(10, e.timeStamp - cardSwipe.t0)
+    cardSwipe = null
+    if (Math.abs(dx) < Math.abs(dy) * 1.2) return
+    const vx = (dx / dt) * 1000
+    if (Math.abs(dx) >= 36 || Math.abs(vx) > 320) {
+      if (state.stepBook(dx < 0 ? 1 : -1)) {
+        playSfx('chapter'); haptic(6)
+        updateHud(); wakeLoop()
+      }
+    }
+  })
+  inspectCardEl.addEventListener('pointercancel', () => { cardSwipe = null })
+  inspectCardEl.addEventListener('lostpointercapture', () => { cardSwipe = null })
+
+  /* ---- 底部微型进度拖动条（长列单手直达 + 上移精细档） ---- */
+  let scrubActive = false
+  let scrubOrigin = null
+  const scrubFromClient = (clientX, clientY) => {
+    const col = state.deriveHudModel().col
+    if (!col || col.items.length < 2) return
+    const rect = scrubEl.getBoundingClientRect()
+    if (!(rect.width > 0)) return
+    const fine = scrubOrigin && scrubOrigin.y - clientY > 36
+    let nextFloat
+    if (fine) {
+      const dxRatio = (clientX - scrubOrigin.x) / rect.width
+      nextFloat = scrubOrigin.baseRow + dxRatio * (col.items.length - 1) * 0.25
+    } else {
+      const ratio = clamp((clientX - rect.left) / rect.width, 0, 1)
+      nextFloat = ratio * (col.items.length - 1)
+      if (scrubOrigin) { scrubOrigin.x = clientX; scrubOrigin.baseRow = nextFloat }
+    }
+    state.moveScrub(nextFloat)
+    const idx = clamp(Math.round(nextFloat), 0, col.items.length - 1)
+    idxEl.textContent = String(idx + 1).padStart(2, '0')
+    focusTitleEl.textContent = col.items[idx]?.doc?.title || '未命名'
+    updateScrubUi(col, idx, true)
+    wakeLoop()
+  }
+  scrubEl.addEventListener('pointerdown', (e) => {
+    if (!stageActive || isOccluded()) return
+    e.preventDefault(); e.stopPropagation()
+    try { scrubEl.setPointerCapture?.(e.pointerId) } catch { /* ignore */ }
+    scrubActive = true
+    scrubOrigin = { id: e.pointerId, x: e.clientX, y: e.clientY, baseRow: state.getFocus().current }
+    state.beginScrub()
+    scrubFromClient(e.clientX, e.clientY)
+  })
+  scrubEl.addEventListener('pointermove', (e) => {
+    if (!scrubActive || !scrubOrigin || scrubOrigin.id !== e.pointerId) return
+    e.preventDefault()
+    scrubFromClient(e.clientX, e.clientY)
+  })
+  const endScrubPtr = () => {
+    if (!scrubActive) return
+    scrubActive = false
+    scrubOrigin = null
+    state.endScrub()
+    updateHud(); wakeLoop()
+  }
+  scrubEl.addEventListener('pointerup', endScrubPtr)
+  scrubEl.addEventListener('pointercancel', endScrubPtr)
 
   /* ---- 按钮事件 ---- */
-  resetBtn.addEventListener('click', resetCameraView)
+  bindCanvasEvents(canvas)
+  window.addEventListener('pointerup', onPtrUp)
+  window.addEventListener('pointercancel', onPtrCancel)
+
+  resetBtn.addEventListener('click', () => {
+    state.resetCameraView(isReducedMotion())
+    updateHud('视角已复位'); wakeLoop()
+  })
   modeBtn.addEventListener('click', () => {
     mode3d = false
     writeModePref(false)
@@ -1138,43 +861,37 @@ export function initSpine3d () {
   restoreBtn.addEventListener('click', () => {
     mode3d = true
     writeModePref(true)
+    if (contextLost && !recreateCanvasNode()) {
+      syncVisibility()
+      return
+    }
     syncVisibility()
     if (stageActive) canvas.focus({ preventScroll: true })
   })
-  openBtn.addEventListener('click', () => openDocInApp(elevatedId))
+  focusBtn.addEventListener('click', () => {
+    const it = state.deriveHudModel().item
+    if (it) openDocInApp(it.id)
+  })
+  openBtn.addEventListener('click', () => openDocInApp(state.getElevatedId()))
   closeBtn.addEventListener('click', () => {
-    if (lowerBook()) canvas.focus({ preventScroll: true })
+    if (state.lowerBook()) { updateHud(); wakeLoop(); canvas.focus({ preventScroll: true }) }
   })
-  infoBtn.addEventListener('click', () => {
-    if (!elevatedId) return
-    const item = layout.itemsById.get(elevatedId)
-    const hitPage = item ? hitPageFor(item.doc, findDocCard(elevatedId)) : 0
-    openDocInfo(elevatedId, null, { hitPage })
-  })
+  infoBtn.addEventListener('click', () => openInfoFor(state.getElevatedId()))
   navEl.addEventListener('click', (e) => {
     const button = e.target.closest('button')
     if (!button || isOccluded() || !stageActive) return
-    const activeId = elevatedId || focusedItem()?.id
-    if (button.dataset.step) stepBook(Number(button.dataset.step))
-    else if (button.hasAttribute('data-inspect')) elevateBook(activeId)
-    else openDocInApp(activeId)
-  })
-  canvas.addEventListener('keydown', (e) => {
-    if (!stageActive || isOccluded() || e.altKey || e.ctrlKey || e.metaKey) return
-    const baseCol = (elevatedId && layout.itemsById.get(elevatedId)?.colIndex) ?? activeCol
-    switch (e.key) {
-      case 'ArrowLeft': selectColumn(baseCol - 1); break
-      case 'ArrowRight': selectColumn(baseCol + 1); break
-      case 'ArrowUp': stepBook(-1); break
-      case 'ArrowDown': stepBook(1); break
-      case 'Enter':
-        if (e.repeat) break
-        if (elevatedId) openDocInApp(elevatedId)
-        else elevateBook(focusedItem()?.id)
-        break
-      default: return
+    const activeId = state.getElevatedId() || state.deriveHudModel().targetItem?.id
+    if (button.dataset.step) {
+      if (state.stepBook(Number(button.dataset.step))) { updateHud(); wakeLoop() }
+    } else if (button.hasAttribute('data-inspect')) {
+      if (activeId && state.elevateBook(activeId)) {
+        playSfx('chapter'); haptic(8)
+        updateHud(); wakeLoop()
+        openBtn.focus({ preventScroll: true })
+      }
+    } else {
+      openDocInApp(activeId)
     }
-    e.preventDefault()
   })
 
   /* ---- 按需渲染循环 ---- */
@@ -1186,17 +903,14 @@ export function initSpine3d () {
   }
 
   function stopLoop () {
-    if (rafId) {
-      cancelAnimationFrame(rafId)
-      rafId = 0
-    }
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0 }
     lastFrameMs = 0
   }
 
   function pauseInteraction () {
     gestures.reset()
-    recentElevateTap = null
-    spin.vel = 0
+    cardSwipe = null
+    endScrubPtr()
     clearWheelTimer(true)
     stopLoop()
   }
@@ -1207,216 +921,96 @@ export function initSpine3d () {
   }
 
   function wakeLoop () {
-    if (!stageActive || isOccluded() || !renderer || rafId) return
+    if (!stageActive || isOccluded() || !sceneCtrl || rafId) return
     lastFrameMs = performance.now()
     rafId = requestAnimationFrame(tick)
   }
 
   function tick (now) {
     rafId = 0
-    if (!stageActive || isOccluded() || !renderer) return
+    if (!stageActive || isOccluded() || !sceneCtrl) return
     try {
       if (renderFrame(now)) rafId = requestAnimationFrame(tick)
     } catch (error) {
       webglAvailable = false
+      window.toast?.('3D 书脊渲染异常，已切回经典书脊')
       syncVisibility()
       console.warn('3D 书脊绘制失败', error)
     }
   }
 
-  function advanceExtractions (dt, reduced) {
-    let moving = false
-    for (const [id, extraction] of extractions) {
-      const { closing } = extraction
-      const goal = closing ? 0 : 1
-      const delta = closing ? -dt / RETURN_DURATION : dt / INSPECT_DURATION
-      // 连续点选相邻两本时，先让前一本沿原槽对齐，再开始抽新书。
-      const waiting = !reduced && !closing && [...extractions.values()].some(other =>
-        other.closing && (other.pose.forward > 0 || other.pose.spin !== 0) &&
-        other.item.colIndex === extraction.item.colIndex &&
-        Math.abs(other.item.z - extraction.item.z) < BOOK_WIDTH / 2 + 0.38)
-      if (!waiting) extraction.amount = reduced ? goal : clamp(extraction.amount + delta, 0, 1)
-      extraction.pose = inspectionMotion(extraction.amount, closing ? extraction.returnSpin : spin.angle)
-      if (extraction.amount !== goal) moving = true
-      if (closing && extraction.amount === 0) {
-        if (plaqueId === id) releaseBackPlaque()
-        extractions.delete(id)
-        if (inspection === extraction) inspection = null
-      }
-    }
-    return moving
-  }
-
-  function cameraGoal () {
-    const browse = browseTarget()
-    if (!inspection) return { view: targetOrbit, anchor: browse }
-
-    const { item, pose, closing, entryOrbit, entryTarget } = inspection
-    const fromView = closing ? targetOrbit : entryOrbit
-    const fromTarget = closing ? browse : entryTarget
-    const shotView = inspectOrbitTarget()
-    const shotTarget = inspectionTarget(item, pose, shotView, inspectFrame)
-    return {
-      view: {
-        theta: fromView.theta + shortestAngleDelta(fromView.theta, shotView.theta) * pose.turn,
-        phi: mix(fromView.phi, shotView.phi, pose.turn),
-        radius: mix(fromView.radius, shotView.radius, pose.dolly)
-      },
-      anchor: {
-        x: mix(fromTarget.x, shotTarget.x, pose.follow),
-        y: mix(fromTarget.y, shotTarget.y, pose.follow),
-        z: mix(fromTarget.z, shotTarget.z, pose.follow)
-      }
-    }
-  }
-
-  function advanceBookWaves (dt, reduced) {
-    for (const wave of columnSwitches) wave.age += dt
-    columnSwitches = reduced ? [] : columnSwitches.filter(wave => wave.age < COLUMN_WAVE_DURATION)
-    const targets = computeBookWaveTargets(layout.columns, {
-      activeCol, focusIndex: focus.current, scrollSpeed: focus.velocity,
-      elevated: layout.itemsById.get(elevatedId), switches: columnSwitches, swipe, reducedMotion: reduced
-    })
-    for (const id of targets.keys()) {
-      if (!bookWaves.has(id)) bookWaves.set(id, { lift: 0, liftVelocity: 0, depth: 0, depthVelocity: 0 })
-    }
-
-    let moving = columnSwitches.length > 0
-    let distantChanged = false
-    for (const [id, state] of bookWaves) {
-      const goal = targets.get(id)
-      const lift = reduced
-        ? { value: goal?.lift || 0, velocity: 0, settled: true }
-        : stepSpring(state.lift, state.liftVelocity, goal?.lift || 0, 20, dt, 0.0011)
-      const depth = reduced
-        ? { value: goal?.depth || 0, velocity: 0, settled: true }
-        : stepSpring(state.depth, state.depthVelocity, goal?.depth || 0, 24, dt, 0.0007)
-      const changed = lift.value !== state.lift || depth.value !== state.depth
-      state.lift = lift.value
-      state.liftVelocity = lift.velocity
-      state.depth = depth.value
-      state.depthVelocity = depth.velocity
-      if (!lift.settled || !depth.settled) moving = true
-      if (changed && distantBooks && !bookEntries.has(id)) {
-        setDistantBookVisible(layout.itemsById.get(id), true)
-        distantChanged = true
-      }
-      if (lift.settled && depth.settled && !goal) bookWaves.delete(id)
-    }
-    if (distantChanged) distantBooks.instanceMatrix.needsUpdate = true
-
-    for (const entry of bookEntries.values()) {
-      const wave = bookWaves.get(entry.item.id)
-      const pose = extractions.get(entry.item.id)?.pose
-      entry.group.position.y = BOOK_HEIGHT / 2 + Math.max(wave?.lift || 0, pose?.lift || 0)
-      entry.group.position.z = entry.item.z + (wave?.depth || 0) + (pose?.forward || 0)
-      entry.group.rotation.y = pose?.spin || 0
-    }
-    return moving
-  }
-
-  function renderFrame (now) {
+  function renderFrame (now, forceShadow = false) {
     const dt = clamp((now - lastFrameMs) / 1000, 0.001, 0.05)
     lastFrameMs = now
     const reduced = isReducedMotion()
-    let busy = false
+    const step = state.stepFrame(dt, { reduced })
 
-    // 1. 焦点滑动物理
-    if (!stepFocusPhysics(focus, dt, reduced)) busy = true
-    if (focus.dragging) busy = true
-
-    const roundedRow = clamp(Math.round(focus.current), 0, Math.max(0, focus.count - 1))
-    if (roundedRow !== lastTickRow && focus.count > 0) {
-      lastTickRow = roundedRow
-      if (focus.dragging || Math.abs(focus.velocity) > 0.35) playSfx('tick')
-      if (!elevatedId && idxEl.textContent !== String(roundedRow + 1).padStart(2, '0')) {
-        idxEl.textContent = String(roundedRow + 1).padStart(2, '0')
+    for (const ev of step.events) {
+      if (ev.type === 'tick') { playSfx('tick'); if (Math.abs(state.getFocus().velocity) < 6) haptic(3) }
+      else if (ev.type === 'major') { playSfx('major'); haptic(5) }
+      else if (ev.type === 'spinLock') { playSfx('tick'); haptic(5); updateResetBtn() }
+      else if (ev.type === 'seated') {
+        playSfx('dock'); haptic(5)
+        sceneCtrl.releasePlaque(ev.docId)
       }
     }
 
-    // 2. 列视差弹性回位
-    if (reduced) {
-      colParallax.value = colParallax.target
-      colParallax.vel = 0
-    } else {
-      const cp = stepSpring(colParallax.value, colParallax.vel, colParallax.target, 16, dt, 0.001)
-      colParallax.value = cp.value
-      colParallax.vel = cp.velocity
-      if (!cp.settled) busy = true
-    }
-
-    // 3. 旋书惯性阻尼
-    if (elevatedId) {
-      if (spin.dragging) {
-        busy = true
-      } else if (Math.abs(spin.vel) > 0.02) {
-        spin.angle += spin.vel * dt
-        spin.vel *= Math.exp(-5.0 * dt)
-        busy = true
-      } else {
-        spin.vel = 0
+    const model = state.deriveHudModel()
+    if (!model.empty) {
+      const nextIdx = String(model.displayRow + 1).padStart(2, '0')
+      if (idxEl.textContent !== nextIdx) {
+        idxEl.textContent = nextIdx
+        focusTitleEl.textContent = model.item?.doc?.title || '未命名'
+        const hp = model.item ? hitPageFor(model.item.doc, findDocCard(model.item.id)) : 0
+        focusMetaEl.textContent = progressShortText(model.item, hp)
+        updateScrubUi(model.col, model.displayRow, scrubActive)
       }
     }
 
-    // 4. 抽出与放回沿可逆路径，镜头先转正再拉近。
-    if (advanceExtractions(dt, reduced)) busy = true
-    const { view, anchor } = cameraGoal()
-    if (reduced) {
-      Object.assign(orbit, view)
-      orbit.vTheta = orbit.vPhi = orbit.vRadius = 0
-    } else {
-      const omega = orbitDrag.active || inspection ? 25 : 11.5
-      const rT = stepAngleSpring(orbit.theta, orbit.vTheta, view.theta, omega, dt)
-      const rP = stepSpring(orbit.phi, orbit.vPhi, view.phi, omega, dt)
-      const rR = stepSpring(orbit.radius, orbit.vRadius, view.radius, omega, dt, 0.0015)
-      orbit.theta = rT.value; orbit.vTheta = rT.velocity
-      orbit.phi = rP.value; orbit.vPhi = rP.velocity
-      orbit.radius = rR.value; orbit.vRadius = rR.velocity
-      if (!rT.settled || !rP.settled || !rR.settled || orbitDrag.active) busy = true
-    }
+    const hasPendingDetail = sceneCtrl.syncDetailWindow({
+      layout: state.getLayout(),
+      camTarget: state.getCamTarget(),
+      currentId: model.item?.id || null,
+      elevatedId: state.getElevatedId(),
+      extractions: state.getExtractions(),
+      focusVel: state.getFocus().velocity,
+      getCatName: (it) => state.getCategoryName(it),
+      waveState: state.getBookWaves(),
+      forceImmediate: false
+    })
 
-    if (reduced) {
-      Object.assign(camTarget, anchor, { vx: 0, vy: 0, vz: 0 })
-    } else {
-      const omega = inspection ? 23 : 11.5
-      const tx = stepSpring(camTarget.x, camTarget.vx, anchor.x, omega, dt, 0.001)
-      const ty = stepSpring(camTarget.y, camTarget.vy, anchor.y, omega, dt, 0.001)
-      const tz = stepSpring(camTarget.z, camTarget.vz, anchor.z, omega, dt, 0.001)
-      camTarget.x = tx.value; camTarget.vx = tx.velocity
-      camTarget.y = ty.value; camTarget.vy = ty.velocity
-      camTarget.z = tz.value; camTarget.vz = tz.velocity
-      if (!tx.settled || !ty.settled || !tz.settled) busy = true
-    }
-
-    const camPose = computeOrbitCamera(orbit, camTarget)
-    camera.position.set(camPose.position.x, camPose.position.y, camPose.position.z)
-    camera.lookAt(camPose.target.x, camPose.target.y, camPose.target.z)
-
-    // 灯光方向固定，阴影取景范围随焦点平移。
-    keyLight.position.set(camTarget.x - 4.6, 8.5, camTarget.z + 6.1)
-    keyLight.target.position.set(camTarget.x, 0, camTarget.z)
-
-    syncDetailWindow()
-    if (advanceBookWaves(dt, reduced)) busy = true
-
-    renderer.render(scene, camera)
-    return busy
+    sceneCtrl.updateVisualsAndRender({
+      layout: state.getLayout(),
+      waveState: state.getBookWaves(),
+      extractions: state.getExtractions(),
+      changedWaves: step.changedWaves,
+      camPose: step.camPose,
+      camTarget: state.getCamTarget(),
+      orbit: state.getOrbit(),
+      inspectAmount: step.inspectAmount,
+      inspectItem: step.inspectItem,
+      spinVel: step.spinVel,
+      shadowDirty: step.shadowDirty,
+      forceShadow
+    })
+    return step.busy || hasPendingDetail
   }
 
   /* ---- 尺寸与可见性同步 ---- */
   function resizeStage () {
-    if (!stageActive || !renderer || !camera) return
+    if (!stageActive || !sceneCtrl) return
     const rect = stage.getBoundingClientRect()
     const w = Math.max(120, Math.round(rect.width || mainEl.clientWidth || window.innerWidth))
     const h = Math.max(120, Math.round(rect.height || mainEl.clientHeight || window.innerHeight))
+    const flipped = stageW > 0 && stageH > 0 && ((w > h) !== (stageW > stageH))
+    cachedRect = rect
     if (w === stageW && h === stageH) return
+    if (flipped) gestures.reset()
     stageW = w
     stageH = h
-    renderer.setSize(w, h, false)
-    camera.aspect = w / h
-    camera.updateProjectionMatrix()
+    sceneCtrl.resize(w, h)
     refreshInspectionFrame()
-    if (!userOrbited) Object.assign(targetOrbit, defaultOrbitForViewport())
+    state.setViewport(w, h, inspectFrame)
     updateResetBtn()
     wakeLoop()
   }
@@ -1428,92 +1022,105 @@ export function initSpine3d () {
     }
   }
 
+  function rebuildIfNeeded () {
+    if (!layoutDirty || !lastSpinePayload || !sceneCtrl) return false
+    layoutDirty = false
+    clearWheelTimer(false)
+    state.applyLayout(lastSpinePayload, { nextTheme: currentTheme, reduced: isReducedMotion() })
+    sceneCtrl.rebuildBooks(state.getLayout(), state.getBookWaves())
+    const model = state.deriveHudModel()
+    sceneCtrl.syncDetailWindow({
+      layout: state.getLayout(),
+      camTarget: state.getCamTarget(),
+      currentId: model.item?.id || null,
+      elevatedId: state.getElevatedId(),
+      extractions: state.getExtractions(),
+      focusVel: 0,
+      getCatName: (it) => state.getCategoryName(it),
+      waveState: state.getBookWaves(),
+      forceImmediate: true
+    })
+    sceneCtrl.warmup?.()
+    updateHud()
+    wakeLoop()
+    return true
+  }
+
   function syncVisibility () {
     const inSpine = grid.classList.contains('spine-mode')
     const hasBooks = inSpine && !!lastSpinePayload && !!grid.querySelector('.doc-card')
-    const can3d = hasBooks && mode3d && webglAvailable && !contextLostFallback
+    const can3d = hasBooks && mode3d && webglAvailable && !contextLost
 
     if (can3d) {
-      if (isOccluded()) {
-        pauseInteraction()
+      if (isOccluded()) { pauseInteraction(); return }
+      clearIdleDispose()
+      if (!sceneCtrl) {
+        ensureScene().then((ctrl) => { if (ctrl) syncVisibility() })
         return
       }
-      try {
-        if (ensureRenderer()) {
-          const wasActive = stageActive
-          stageActive = true
-          setHostHidden(true)
-          stage.hidden = false
-          restoreBtn.hidden = true
-          if (!wasActive) {
-            resizeStage()
-            if (!userOrbited) {
-              Object.assign(orbit, { ...targetOrbit, vTheta: 0, vPhi: 0, vRadius: 0 })
-            }
-          }
-          if (matrixDirty) {
-            pauseInteraction()
-            rebuildMatrix()
-          }
-          resizeStage()
-          wakeLoop()
-          return
-        }
-      } catch (error) {
-        webglAvailable = false
-        console.warn('3D 书脊初始化失败', error)
+      const wasActive = stageActive
+      stageActive = true
+      setHostHidden(true)
+      stage.hidden = false
+      restoreBtn.hidden = true
+      if (!wasActive) {
+        stageW = stageH = 0
+        resizeStage()
       }
+      const rebuilt = rebuildIfNeeded()
+      if (!wasActive && !rebuilt && !state.getElevatedId()) {
+        state.triggerEntrance(isReducedMotion())
+      }
+      resizeStage()
+      wakeLoop()
+      return
     }
+
     const moveFocus = stage.contains(document.activeElement)
     stageActive = false
     pauseInteraction()
-    releaseRenderer()
     setHostHidden(false)
     stage.hidden = true
-    restoreBtn.hidden = !(hasBooks && webglAvailable && !contextLostFallback)
+    if (!hasBooks) {
+      state.clearForEmpty()
+      inspectEl.hidden = true
+      stage.classList.remove('is-inspecting')
+      layoutDirty = true
+    }
+    if (sceneCtrl) scheduleIdleDispose()
+    // 即使发生过 contextLost 也保留「3D 视角」按钮允许一键重生恢复
+    restoreBtn.hidden = !(hasBooks && webglAvailable)
     if (moveFocus && !restoreBtn.hidden) restoreBtn.focus({ preventScroll: true })
   }
 
   /* ---- 返回键与生命周期 ---- */
   window.__spine3dBack = function () {
     if (!stageActive || isOccluded()) return false
-    if (elevatedId) {
-      lowerBook()
-      return true
-    }
-    if (isOrbitDeviated(targetOrbit, defaultOrbitForViewport())) {
-      resetCameraView()
+    if (state.lowerBook()) { updateHud('已放回书籍'); wakeLoop(); return true }
+    if (state.isResettable()) {
+      state.resetCameraView(isReducedMotion())
+      updateHud('视角已复位'); wakeLoop()
       return true
     }
     return false
   }
 
-  // 供调试与自动化核验使用的只读诊断快照
   window.__spine3dState = () => ({
     active: stageActive,
     mode3d,
     webglAvailable,
+    contextLost,
     rafRunning: !!rafId,
     theme: currentTheme,
-    columns: layout.columns.length,
-    books: layout.itemsById.size,
-    activeCol,
-    focus: focus.current,
-    snapTarget: focus.snapTarget,
-    elevatedId,
-    spinAngle: spin.angle,
-    orbit: { theta: orbit.theta, phi: orbit.phi, radius: orbit.radius },
-    target: { x: camTarget.x, y: camTarget.y, z: camTarget.z },
-    inspection: inspection && { progress: inspection.amount, ...inspection.pose },
-    deviated: isOrbitDeviated(targetOrbit, defaultOrbitForViewport()),
-    detailedBooks: bookEntries.size,
-    textures: texPool?.stats?.() || null
+    ...state.snapshot(),
+    render: sceneCtrl?.stats?.() || null
   })
 
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && stageActive && !isOccluded()) {
-      if (window.__spine3dBack?.()) e.preventDefault()
-    }
+    if (e.key !== 'Escape' || !stageActive || isOccluded()) return
+    // 让侧栏抽屉与顶栏溢出菜单优先消费 Escape
+    if (document.querySelector('.sidebar.open') || document.querySelector('#topbarMore.open')) return
+    if (window.__spine3dBack?.()) e.preventDefault()
   })
 
   const gridObs = new MutationObserver(() => syncVisibility())
@@ -1521,11 +1128,18 @@ export function initSpine3d () {
 
   const themeObs = new MutationObserver(() => {
     const t = getCurrentTheme()
-    if (t !== currentTheme) {
-      applyThemeToScene(t)
-      matrixDirty = true
-      syncVisibility()
+    if (t === currentTheme) return
+    currentTheme = t
+    stage.style.background = presetForTheme(t).bg
+    if (sceneCtrl) {
+      const cats = lastSpinePayload?.categories || []
+      state.updateLayoutColors(cats, t)
+      sceneCtrl.applyTheme(t, state.getLayout())
+      if (stageActive && !isOccluded()) renderFrame(performance.now(), true)
+    } else {
+      layoutDirty = true
     }
+    updateHud()
   })
   themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
 
@@ -1540,32 +1154,38 @@ export function initSpine3d () {
   if (previewOverlay) occlusionObs.observe(previewOverlay, { attributes: true, attributeFilter: ['hidden'] })
 
   if (typeof ResizeObserver === 'function') {
-    const stageSize = new ResizeObserver(resizeStage)
-    stageSize.observe(stage)
-    const inspectSize = new ResizeObserver(() => {
-      if (elevatedId && !inspectEl.hidden) {
+    new ResizeObserver(resizeStage).observe(stage)
+    new ResizeObserver(() => {
+      if (state.getElevatedId() && !inspectEl.hidden) {
         refreshInspectionFrame()
         updateResetBtn()
         wakeLoop()
       }
-    })
-    inspectSize.observe(inspectEl)
+    }).observe(inspectEl)
   }
+
+  document.fonts?.addEventListener?.('loadingdone', () => {
+    if (!sceneCtrl || !stageActive) return
+    clearTimeout(fontRefreshTimer)
+    fontRefreshTimer = setTimeout(() => {
+      sceneCtrl?.refreshFonts(state.getLayout())
+      wakeLoop()
+    }, 120)
+  })
+
   rmMq?.addEventListener?.('change', wakeLoop)
   window.addEventListener('resize', resizeStage)
-  window.addEventListener('orientationchange', () => setTimeout(resizeStage, 120))
+  window.addEventListener('orientationchange', () => {
+    gestures.reset()
+    setTimeout(resizeStage, 120)
+  })
   window.addEventListener('blur', pauseInteraction)
   window.addEventListener('focus', syncVisibility)
   document.addEventListener('visibilitychange', syncOcclusion)
-  canvas.addEventListener('webglcontextlost', onContextLost)
-  canvas.addEventListener('webglcontextrestored', () => {
-    contextLostFallback = false
-    syncVisibility()
-  })
 
   return (payload) => {
     lastSpinePayload = payload
-    matrixDirty = true
+    layoutDirty = true
     queueMicrotask(syncVisibility)
   }
 }

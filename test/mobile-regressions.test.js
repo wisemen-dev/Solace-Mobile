@@ -5504,11 +5504,29 @@ test('SPINE-3D 规范哨兵：44px 触控目标、全令牌配色与 reduced-mot
   assert.ok(start > 0 && end > start, '应定位到 .spine-3d 样式段')
   const block = css.slice(start, end)
   assert.equal(/#fff\b|rgba\(\s*255\s*,\s*255\s*,\s*255\b/i.test(block), false, '3D HUD 不得硬编码纯白')
-  for (const sel of ['.spine-3d-pill', '.spine-3d-rail-btn', '.spine-3d-open-btn']) {
+  for (const sel of ['.spine-3d-pill', '.spine-3d-rail-btn', '.spine-3d-open-btn', '.spine-3d-focus-btn', '.spine-3d-scrub']) {
     const re = new RegExp(`\\${sel}\\s*\\{[^}]*min-height:\\s*44px`)
     assert.ok(re.test(block), `${sel} 必须保证 44px 触控高度`)
   }
+  for (const sel of ['.spine-3d-pill', '.spine-3d-rail-btn', '.spine-3d-focus-btn', '.spine-3d-scrub']) {
+    const re = new RegExp(`\\${sel}\\s*\\{[^}]*min-width:\\s*44px`)
+    assert.ok(re.test(block), `${sel} 必须保证 44px 触控宽度`)
+  }
   assert.ok(/\.spine-3d-info-btn\s*\{[^}]*width:\s*44px[^}]*height:\s*44px/.test(block), '.spine-3d-info-btn 必须为 44×44px')
+
+  // 行内 color-mix() 静态回退哨兵
+  for (const r of cssRules(css)) {
+    if (!/^\.spine-3d-/.test(r.sel) || !r.decl.includes('color-mix(')) continue
+    const decls = r.decl.split(';').map(s => s.trim()).filter(Boolean)
+    decls.forEach((d, idx) => {
+      if (!d.includes('color-mix(')) return
+      const prop = d.slice(0, d.indexOf(':')).trim()
+      const prev = idx > 0 ? decls[idx - 1] : ''
+      const prevProp = prev.includes(':') ? prev.slice(0, prev.indexOf(':')).trim() : ''
+      assert.equal(prevProp, prop, `${r.sel} 的 ${prop}: ...color-mix() 前须声明同属性静态回退`)
+      assert.equal(prev.includes('color-mix('), false, `${r.sel} 的回退声明不得包含 color-mix()`)
+    })
+  }
 
   const reduced = cssRules(css, { reduced: true })
   const still = (prop) => new Set(reduced.filter(r => new RegExp(`(^|;)\\s*${prop}:\\s*none\\b`).test(r.decl)).map(r => r.sel))
@@ -5541,7 +5559,7 @@ test('SPINE-3D 规范哨兵：44px 触控目标、全令牌配色与 reduced-mot
   const supportsIdx = block.indexOf('@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)))')
   assert.ok(supportsIdx > 0, '3D 磨砂浮层须提供 backdrop-filter @supports 降级回退')
   const supportsBlock = block.slice(supportsIdx, block.indexOf('}', block.indexOf('{', supportsIdx) + 1) + 1)
-  for (const sel of ['.spine-3d-pill', '.spine-3d-rail-btn', '.spine-3d-inspect-card']) {
+  for (const sel of ['.spine-3d-pill', '.spine-3d-inspect-card', '.spine-3d-scrub-badge']) {
     assert.ok(supportsBlock.includes(sel), `@supports 回退块须覆盖 ${sel}`)
   }
 })
@@ -5565,12 +5583,29 @@ test('SPINE-3D 返回键分层合约与 doc-info 书脊模式委托', () => {
   assert.match(groupSrc, /else if \(load3d\) pendingPayload = payload/, '加载在途时即使空书单也要更新 pendingPayload')
   assert.match(groupSrc, /keyword:\s*keyword\s*\|\|\s*''/, '须传递搜索词给 3D 书脊计算全文命中')
 
-  // 防回归：spine-3d.js 监听 #docGrid 的 MutationObserver，绝不可回写 grid.classList/setAttribute（会导致 Blink 微任务死循环卡死首屏）
+  // 防回归：spine-3d.js 不静态导入 three.js（2D 模式 0 KB 解析）、不修改被监听的 #docGrid 属性
   const spine3dSrc = readFileSync(new URL('../mobile-web/js/mobile/spine-3d.js', import.meta.url), 'utf8')
+  assert.equal(/from '\.\.\/\.\.\/vendor\/three\.js'/.test(spine3dSrc), false, 'spine-3d.js 须懒加载 spine-3d-scene.js 而非静态导入 three.js')
   assert.equal(/grid\.classList\.(?:add|remove|toggle)|grid\.setAttribute/.test(spine3dSrc), false, 'spine-3d.js 不得修改被监听的 #docGrid 属性')
   assert.equal(spine3dSrc.includes('windowBlurred'), false, '失焦不得阻塞分屏可见态重绘与首击')
-  assert.match(spine3dSrc, /const activeId = elevatedId \|\| focusedItem\(\)\?\.id/, '辅助导航打开/检视按钮应与当前检视书一致')
+  assert.match(spine3dSrc, /const activeId = state\.getElevatedId\(\) \|\| state\.deriveHudModel\(\)\.targetItem\?\.id/, '辅助导航打开/检视按钮应与当前目标书一致')
+  assert.match(spine3dSrc, /return step\.busy \|\| hasPendingDetail/, '分帧细节晋升未清零时不得停帧')
+  assert.match(spine3dSrc, /allowLongPress:\s*!braked/, '急刹按住不得触发长按直开 PDF')
+  assert.match(spine3dSrc, /inspectCardEl\.setPointerCapture/, '详情卡横滑须捕获指针避免滑出丢失 pointerup')
+  assert.match(spine3dSrc, /if \(!hasBooks\) \{\s*state\.clearForEmpty\(\)/, '30s 空闲销毁后空库仍须清理状态')
   assert.match(spine3dSrc, /finally\s*\{\s*window\.__docInfoBypass = false/)
+
+  const sceneSrc = readFileSync(new URL('../mobile-web/js/mobile/spine-3d-scene.js', import.meta.url), 'utf8')
+  assert.equal(sceneSrc.includes('FAST_DETAIL_LIMIT'), false, '高速滚动只节流新增晋升，不得收缩细节窗口驱逐两侧在场封面')
+  for (const snippet of [
+    'stripMesh?.dispose?.()',
+    'shadowCasters?.dispose?.()',
+    'contactAoMesh?.dispose?.()',
+    'texPool?.invalidateAll()',
+    'return pendingPromotions.length > 0'
+  ]) {
+    assert.ok(sceneSrc.includes(snippet), `spine-3d-scene.js 须包含 ${snippet}`)
+  }
   const cssSrc = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
   assert.match(cssSrc, /\.main\.spine-3d-on #docGrid\s*\{\s*display:\s*none\s*!important;\s*\}/)
 })

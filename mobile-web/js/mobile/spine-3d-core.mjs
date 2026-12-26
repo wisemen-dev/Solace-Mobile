@@ -91,22 +91,38 @@ export function thicknessForDoc (doc) {
 
 /* ==================== 多列档案矩阵排布 ==================== */
 
-export function layoutArchiveMatrix (spineResult, categories = [], theme = 'ink') {
+export function layoutArchiveMatrix (spineResult, categories = [], theme = 'ink', keyword = '') {
   const flat = !!spineResult?.flat
   const rawGroups = Array.isArray(spineResult?.groups) ? spineResult.groups : []
+  const list = theme === 'paper' ? PALETTE_LIGHT : PALETTE_DARK
+  const safeCats = Array.isArray(categories) ? categories.filter(Boolean) : []
+  const topList = safeCats.filter(c => !c.parentId)
+  const topById = new Map(topList.map((c, i) => [c.id, { cat: c, color: list[i % list.length] }]))
+  const catById = new Map(safeCats.map(c => [c.id, c]))
+  const topOf = (catId) => {
+    if (!catId) return null
+    let c = catById.get(catId)
+    const seen = new Set()
+    while (c && c.parentId && !seen.has(c.id)) {
+      seen.add(c.id)
+      c = catById.get(c.parentId)
+    }
+    return c && !c.parentId && topById.has(c.id) ? c.id : null
+  }
+  const colorOfTop = (topId) => (topId && topById.get(topId)?.color) || MISC_COLOR
   let colsSource = []
 
   if (flat) {
     const docs = rawGroups.flatMap(g => (Array.isArray(g?.docs) ? g.docs : []))
     if (docs.length > 0) {
+      const firstTop = topOf(docs[0]?.categoryId || null)
+      const sameTop = docs.every(d => topOf(d?.categoryId || null) === firstTop)
+      const sharedKey = sameTop ? firstTop : null
+      const sharedName = sameTop
+        ? (firstTop ? topById.get(firstTop).cat.name : (keyword ? '当前结果' : '未分类'))
+        : (keyword ? '当前结果' : '全部书目')
       if (docs.length <= 10) {
-        const firstCat = docs[0]?.categoryId || null
-        const sameCat = docs.every(d => (d?.categoryId || null) === firstCat)
-        colsSource = [{
-          key: sameCat ? firstCat : null,
-          name: sameCat ? (categories.find(c => c.id === firstCat)?.name || '当前筛选') : '当前结果',
-          docs
-        }]
+        colsSource = [{ key: sharedKey, colorKey: sharedKey, name: sharedName, docs }]
       } else {
         const colCount = Math.min(3, Math.ceil(docs.length / 10))
         const perCol = Math.ceil(docs.length / colCount)
@@ -114,8 +130,9 @@ export function layoutArchiveMatrix (spineResult, categories = [], theme = 'ink'
           const slice = docs.slice(c * perCol, (c + 1) * perCol)
           if (!slice.length) continue
           colsSource.push({
-            key: null,
-            name: `队列 ${c + 1}`,
+            key: sharedKey ? `${sharedKey}#${c}` : null,
+            colorKey: sharedKey,
+            name: sameTop && firstTop ? `${sharedName} · ${c + 1}` : `队列 ${c + 1}`,
             docs: slice
           })
         }
@@ -124,11 +141,15 @@ export function layoutArchiveMatrix (spineResult, categories = [], theme = 'ink'
   } else {
     colsSource = rawGroups
       .filter(g => Array.isArray(g?.docs) && g.docs.length > 0)
-      .map(g => ({
-        key: g.key ?? null,
-        name: g.name || '未分类',
-        docs: g.docs
-      }))
+      .map(g => {
+        const topId = topOf(g.key ?? null)
+        return {
+          key: g.key ?? null,
+          colorKey: topId,
+          name: g.name || '未分类',
+          docs: g.docs
+        }
+      })
   }
 
   const colCount = colsSource.length
@@ -136,10 +157,10 @@ export function layoutArchiveMatrix (spineResult, categories = [], theme = 'ink'
   let globalIndex = 0
   const columns = colsSource.map((g, colIndex) => {
     const x = (colIndex - (colCount - 1) / 2) * COL_PITCH
-    const colColor = categoryColorFor(g.key, categories, theme)
+    const colColor = colorOfTop(g.colorKey)
     const items = g.docs.map((doc, rowIndex) => {
       const z = rowIndex * BOOK_PITCH
-      const itemColor = flat ? categoryColorFor(doc?.categoryId || null, categories, theme) : colColor
+      const itemColor = flat ? colorOfTop(topOf(doc?.categoryId || null)) : colColor
       const item = {
         id: doc.id,
         doc,
@@ -181,11 +202,34 @@ export function selectDetailedBooks (layout, colIndex, rowIndex, limit, required
     if (ids.size >= limit) break
     if (layout.itemsById.has(id)) ids.add(id)
   }
+  // 优先保留邻近可视列的最前本（唯一完整朝向镜头暴露 +Z 封面的书），避免前后滑行时两侧封面变空白板
+  if (limit >= 12 && layout.columns.length > 0) {
+    const frontCap = Math.min(7, Math.floor(limit / 3))
+    const frontCols = []
+    for (let c = Math.max(0, colIndex - 3); c <= Math.min(layout.columns.length - 1, colIndex + 3); c++) {
+      frontCols.push(c)
+    }
+    frontCols.sort((a, b) => Math.abs(a - colIndex) - Math.abs(b - colIndex))
+    let reserved = 0
+    for (const c of frontCols) {
+      if (reserved >= frontCap || ids.size >= limit) break
+      const items = layout.columns[c]?.items
+      if (!items?.length) continue
+      const frontRow = items.length - 1
+      if (frontRow < rowIndex - 2 || frontRow - rowIndex > 14) continue
+      const frontId = items[frontRow].id
+      if (!ids.has(frontId)) {
+        ids.add(frontId)
+        reserved++
+      }
+    }
+  }
   const candidates = []
-  // 同列只需比较离焦点最近的 limit 本，更多书不可能进入前 limit 名。
-  const reach = limit - 1
-  const startCol = Math.max(0, colIndex - reach)
-  const endCol = Math.min(layout.columns.length - 1, colIndex + reach)
+  // 同列只需比较离焦点最近的 limit 本；横向按列距/行距比例收窄扫描范围
+  const reach = Math.max(0, limit - 1)
+  const colReach = Math.min(reach, Math.ceil((reach * BOOK_PITCH) / COL_PITCH) + 1)
+  const startCol = Math.max(0, colIndex - colReach)
+  const endCol = Math.min(layout.columns.length - 1, colIndex + colReach)
   for (let c = startCol; c <= endCol; c++) {
     const { items } = layout.columns[c]
     const nearRow = clamp(rowIndex, 0, items.length - 1)
@@ -297,11 +341,16 @@ export function createVelocityTracker (windowMs = 95, staleMs = 105) {
 export function projectSnapTarget (focus, velocity, count, friction = 5.2) {
   if (!(count > 0)) return 0
   const maxIdx = count - 1
-  const v = clamp(Number.isFinite(velocity) ? velocity : 0, -30, 30)
-  const projected = focus + v / Math.max(0.5, friction)
+  const safeFriction = Math.max(0.5, friction)
+  const vMax = clamp(Math.max(30, count * 0.75), 30, 110)
+  const v = clamp(Number.isFinite(velocity) ? velocity : 0, -vMax, vMax)
+  const absV = Math.abs(v)
+  // 低速段保持 1:1 精密手感，高速快甩按列长渐进放大滑行跨度
+  const boost = absV > 8 ? 0.028 * Math.pow(absV - 8, 1.65) : 0
+  const projected = focus + Math.sign(v) * (absV / safeFriction + boost)
   let target = Math.round(projected)
   const roundedFocus = Math.round(focus)
-  if (Math.abs(v) > 1.1 && target === roundedFocus) {
+  if (absV > 1.1 && target === roundedFocus) {
     if (v > 0 && focus <= roundedFocus + 0.05) target = roundedFocus + 1
     else if (v < 0 && focus >= roundedFocus - 0.05) target = roundedFocus - 1
   }
@@ -360,7 +409,10 @@ export function stepFocusPhysics (state, dt, reducedMotion = false) {
     state.velocity = 0
     return true
   }
-  const r = stepSpring(state.current, state.velocity, goal, 13.5, dt, 0.0006)
+  // 长距离惯性滑行时适度降低刚度，让沿途书脊清晰可读而非瞬间闪跳
+  const dist = Math.abs(goal - state.current)
+  const omega = 13.5 - 6.7 * clamp((dist - 4) / 22, 0, 1)
+  const r = stepSpring(state.current, state.velocity, goal, omega, dt, 0.0006)
   state.current = r.value
   state.velocity = r.velocity
   return r.settled
@@ -452,6 +504,183 @@ export function computeBookWaveTargets (columns, {
   return targets
 }
 
+// 静止/纵滑时以一阶高斯导数将焦点前后书微张让出封面视窗，叠加温和速度前倾；
+// 切列脉冲活跃期自动归零，确保不破坏切列波的 >= 0.03 净距不变量
+export function computeSlotParting (columns, {
+  activeCol = 0,
+  focusIndex = 0,
+  scrollSpeed = 0,
+  elevated = null,
+  reducedMotion = false,
+  switches = [],
+  swipe = null
+} = {}) {
+  const out = new Map()
+  if (elevated || reducedMotion || (switches && switches.length > 0) || swipe) return out
+  const items = columns[activeCol]?.items
+  if (!items?.length) return out
+  const sigma = 1.8
+  const extent = 3.2 * sigma
+  const first = Math.max(0, Math.ceil(focusIndex - extent))
+  const last = Math.min(items.length - 1, Math.floor(focusIndex + extent))
+  const velTilt = clamp((Number(scrollSpeed) || 0) * 0.0055, -0.052, 0.052)
+  for (let i = first; i <= last; i++) {
+    const u = (i - focusIndex) / sigma
+    const depth = 0.042 * u * Math.exp(-0.5 * u * u)
+    const tiltX = velTilt + clamp(depth * 0.6, -0.026, 0.026)
+    out.set(items[i].id, { depth, tiltX })
+  }
+  return out
+}
+
+export function computeSpinSnapTarget (angle, velocity, startAngle = 0) {
+  const v = Number.isFinite(velocity) ? clamp(velocity, -14, 14) : 0
+  const a = Number.isFinite(angle) ? angle : 0
+  if (Math.abs(v) >= 2.4) {
+    const dir = Math.sign(v)
+    const baseHalf = Math.round(startAngle / Math.PI)
+    const projectedHalf = Math.round((a + v / 5.0) / Math.PI)
+    const minHalf = baseHalf + dir
+    const chosen = dir > 0 ? Math.max(minHalf, projectedHalf) : Math.min(minHalf, projectedHalf)
+    return chosen * Math.PI
+  }
+  const rest = a + v / 5.0
+  const nearest = Math.round(rest / Math.PI) * Math.PI
+  if (Math.abs(shortestAngleDelta(rest, nearest)) <= 0.49) return nearest
+  return null
+}
+
+// 解析网格 + OBB 射线拾取：免除 THREE.Raycaster 全量 O(N) 扫与 matrixWorld 过期
+const _slabOut = { tMin: 0, tMax: 0 }
+
+function raySlabRange (ox, oy, oz, dx, dy, dz, hx, hy, hz, out) {
+  let tMin = -Infinity
+  let tMax = Infinity
+  for (let i = 0; i < 3; i++) {
+    const o = i === 0 ? ox : i === 1 ? oy : oz
+    const d = i === 0 ? dx : i === 1 ? dy : dz
+    const h = i === 0 ? hx : i === 1 ? hy : hz
+    if (Math.abs(d) < 1e-8) {
+      if (o < -h || o > h) return false
+      continue
+    }
+    let t1 = (-h - o) / d
+    let t2 = (h - o) / d
+    if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp }
+    if (t1 > tMin) tMin = t1
+    if (t2 < tMax) tMax = t2
+    if (tMin > tMax || tMax < 0) return false
+  }
+  out.tMin = tMin
+  out.tMax = tMax
+  return true
+}
+
+function rayBoxT (ox, oy, oz, dx, dy, dz, hx, hy, hz) {
+  if (!raySlabRange(ox, oy, oz, dx, dy, dz, hx, hy, hz, _slabOut)) return -1
+  return _slabOut.tMin >= 0 ? _slabOut.tMin : _slabOut.tMax
+}
+
+export function pickBookByRay (layout, {
+  cameraPos,
+  cameraTarget,
+  fovDeg = CAMERA_FOV_DEG,
+  aspect = 1,
+  ndcX = 0,
+  ndcY = 0,
+  waveState = null,
+  extractions = null
+} = {}) {
+  if (!layout?.columns?.length || !cameraPos || !cameraTarget) return null
+  // 相机正交基（与 Three.js PerspectiveCamera.lookAt 同约定，up = (0,1,0)）
+  let fx = cameraTarget.x - cameraPos.x
+  let fy = cameraTarget.y - cameraPos.y
+  let fz = cameraTarget.z - cameraPos.z
+  const fLen = Math.hypot(fx, fy, fz) || 1
+  fx /= fLen; fy /= fLen; fz /= fLen
+  // right = normalize(cross(forward, worldUp)) = normalize(-fz, 0, fx)
+  let rx = -fz
+  let rz = fx
+  const rLen = Math.hypot(rx, rz) || 1
+  rx /= rLen; rz /= rLen
+  // up = cross(right, forward)
+  const ux = -rz * fy
+  const uy = rz * fx - rx * fz
+  const uz = rx * fy
+  const tanHalf = Math.tan(((fovDeg * Math.PI) / 180) / 2)
+  const sx = ndcX * tanHalf * Math.max(0.1, aspect)
+  const sy = ndcY * tanHalf
+  let dx = fx + rx * sx + ux * sy
+  let dy = fy + uy * sy
+  let dz = fz + rz * sx + uz * sy
+  const dLen = Math.hypot(dx, dy, dz) || 1
+  dx /= dLen; dy /= dLen; dz /= dLen
+  const ox = cameraPos.x
+  const oy = cameraPos.y
+  const oz = cameraPos.z
+  const halfW = BOOK_WIDTH / 2
+  const halfH = BOOK_HEIGHT / 2
+
+  let bestId = null
+  let bestT = Infinity
+
+  // 1. 先测所有抽起/放回中书体（支持绕 Y 轴任意角度 OBB 拾取）
+  if (extractions) {
+    for (const [id, ext] of extractions) {
+      const item = ext?.item || layout.itemsById.get(id)
+      if (!item) continue
+      const pose = ext.pose
+      const wave = waveState?.get(id)
+      const cx = item.x
+      const cy = halfH + Math.max(wave?.lift || 0, pose?.lift || 0)
+      const cz = item.z + (wave?.depth || 0) + (pose?.forward || 0)
+      const ang = -(pose?.spin || 0)
+      const cosA = Math.cos(ang)
+      const sinA = Math.sin(ang)
+      const relX = ox - cx
+      const relY = oy - cy
+      const relZ = oz - cz
+      const lox = relX * cosA + relZ * sinA
+      const loz = -relX * sinA + relZ * cosA
+      const ldx = dx * cosA + dz * sinA
+      const ldz = -dx * sinA + dz * cosA
+      const t = rayBoxT(lox, relY, loz, ldx, dy, ldz, halfW, halfH, item.thickness / 2)
+      if (t >= 0 && t < bestT) { bestT = t; bestId = id }
+    }
+  }
+
+  // 2. 按列 AABB 裁剪并直接映射到候选行号区间
+  const colMaxH = BOOK_HEIGHT + WAVE_AMP + COLUMN_LIFT_LIMIT + 0.12
+  for (let c = 0; c < layout.columns.length; c++) {
+    const col = layout.columns[c]
+    const items = col.items
+    if (!items.length) continue
+    const minZ = -BOOK_MAX_THICK - 0.3
+    const maxZ = (items.length - 1) * BOOK_PITCH + BOOK_MAX_THICK + 0.3
+    const colMidZ = (minZ + maxZ) / 2
+    const colHalfZ = (maxZ - minZ) / 2
+    const colMidY = colMaxH / 2
+    // 计算射线穿过列 AABB 的 [tMin, tMax]
+    const colSlab = { tMin: 0, tMax: 0 }
+    if (!raySlabRange(ox - col.x, oy - colMidY, oz - colMidZ, dx, dy, dz, halfW + 0.04, colMidY + 0.04, colHalfZ, colSlab)) continue
+    if (colSlab.tMin > bestT) continue
+    const zA = oz + dz * Math.max(0, colSlab.tMin)
+    const zB = oz + dz * colSlab.tMax
+    const loR = clamp(Math.floor((Math.min(zA, zB) - 0.35) / BOOK_PITCH) - 1, 0, items.length - 1)
+    const hiR = clamp(Math.ceil((Math.max(zA, zB) + 0.35) / BOOK_PITCH) + 1, 0, items.length - 1)
+    for (let r = loR; r <= hiR; r++) {
+      const item = items[r]
+      if (extractions?.has(item.id)) continue
+      const wave = waveState?.get(item.id)
+      const cy = halfH + (wave?.lift || 0)
+      const cz = item.z + (wave?.depth || 0)
+      const t = rayBoxT(ox - item.x, oy - cy, oz - cz, dx, dy, dz, halfW, halfH, item.thickness / 2)
+      if (t >= 0 && t < bestT) { bestT = t; bestId = item.id }
+    }
+  }
+  return bestId
+}
+
 /* ==================== 浏览构图、抽书与镜头检视 ==================== */
 
 export function overviewOrbit (width, height, columns, start = overviewPosition(columns)) {
@@ -507,10 +736,11 @@ export function inspectionMotion (progress, spinAngle = 0) {
 }
 
 export function inspectionOrbit (frame) {
-  const { width, height, left, top, right, bottom } = frame
+  const f = frame && frame.height > 0 ? frame : { width: 1000, height: 650, left: 32, top: 68, right: 680, bottom: 560 }
+  const { width, height, left, top, right, bottom } = f
   const halfFov = Math.tan(CAMERA_FOV_DEG * Math.PI / 360)
-  const viewHeight = Math.min(height * 0.46, (bottom - top) * 0.73)
-  const viewWidth = (right - left) * 0.77
+  const viewHeight = Math.max(80, Math.min(height * 0.46, (bottom - top) * 0.73))
+  const viewWidth = Math.max(80, (right - left) * 0.77)
   const radius = clamp(
     height / (2 * halfFov) * Math.max(BOOK_HEIGHT / viewHeight, BOOK_WIDTH / viewWidth) + BOOK_REFERENCE_THICK / 2,
     RADIUS_MIN, RADIUS_MAX
@@ -630,18 +860,44 @@ export function createGestureController (callbacks = {}) {
   const TAP_SLOP = 10
   const DRAG_SLOP = 8
   const TAP_MAX_MS = 320
+  const LONG_PRE_MS = 110
+  const LONG_COMMIT_MS = 320
+  const schedule = callbacks.schedule || ((fn, ms) => {
+    const h = setTimeout(fn, ms)
+    h?.unref?.()
+    return h
+  })
+  const cancelSchedule = callbacks.cancelSchedule || ((h) => clearTimeout(h))
 
   const pointers = new Map() // pointerId -> { x, y }
-  let mode = 'idle' // 'idle' | 'pending' | 'queue-scroll' | 'col-swipe' | 'book-spin' | 'book-dismiss' | 'orbit'
+  const colSwipeVel = createVelocityTracker(90, 100)
+  const vertVel = createVelocityTracker(90, 100)
+  let mode = 'idle' // 'idle' | 'pending' | 'queue-scroll' | 'col-swipe' | 'book-spin' | 'book-vertical' | 'orbit' | 'long-pressed'
   let wasMultiTouch = false
   let primary = null // { id, x, y, lastX, t0, onElevated, axes }
-  let orbitState = null // { startDist, prevMidX, prevMidY, startRadius }
+  let orbitState = null // { ids, startDist, prevMidX, prevMidY, startRadius, pinchUnlocked }
+  let lpPreTimer = null
+  let lpCommitTimer = null
+  let lpActive = false
+
+  const clearLongPress = () => {
+    if (lpPreTimer != null) { cancelSchedule(lpPreTimer); lpPreTimer = null }
+    if (lpCommitTimer != null) { cancelSchedule(lpCommitTimer); lpCommitTimer = null }
+    if (lpActive) {
+      lpActive = false
+      callbacks.onLongPressCancel?.()
+    }
+  }
 
   const cancelGesture = (activeMode, t) => {
+    clearLongPress()
+    colSwipeVel.reset()
+    vertVel.reset()
     if (activeMode === 'queue-scroll') callbacks.onQueueEnd?.(t, true)
     else if (activeMode === 'col-swipe') callbacks.onColSwipeEnd?.(0, 0, true)
-    else if (activeMode === 'book-spin') callbacks.onBookSpinEnd?.(true)
-    else if (activeMode === 'orbit') callbacks.onOrbitEnd?.(true)
+    else if (activeMode === 'book-spin') callbacks.onBookSpinEnd?.(true, t)
+    else if (activeMode === 'book-vertical') callbacks.onBookVerticalEnd?.({ action: 'cancel', dy: 0, vy: 0, cancelled: true })
+    else if (activeMode === 'orbit') callbacks.onOrbitEnd?.(true, t)
   }
 
   const reset = () => {
@@ -669,10 +925,37 @@ export function createGestureController (callbacks = {}) {
   const reanchorOrbit = () => {
     const m = pairMetrics()
     const startRadius = callbacks.getOrbitRadius?.() ?? orbitState?.startRadius ?? DEFAULT_ORBIT.radius
-    orbitState = { ids: m.ids, startDist: Math.max(20, m.dist), prevMidX: m.midX, prevMidY: m.midY, startRadius }
+    orbitState = {
+      ids: m.ids,
+      startDist: Math.max(20, m.dist),
+      prevMidX: m.midX,
+      prevMidY: m.midY,
+      startRadius,
+      pinchUnlocked: false
+    }
   }
 
   const projectColumn = (dx, dy) => dx * primary.axes.column.x + dy * primary.axes.column.y
+
+  const emitVerticalMove = (dx, dy, t) => {
+    const pullDismiss = dy > 0 ? clamp(dy / 140, 0, 1) : 0
+    const pullOpen = dy < 0 ? clamp(-dy / 110, 0, 1) : 0
+    callbacks.onBookVerticalMove?.({ dy, dx, pullDismiss, pullOpen, t })
+  }
+
+  // 逆变斜轴坐标分解：消除斜视透视下非正交 dot 积导致的竖屏切列误判
+  const decomposeAxes = (dx, dy) => {
+    const q = primary.axes.queue
+    const c = primary.axes.column
+    const det = q.x * c.y - q.y * c.x
+    if (Math.abs(det) > 0.15) {
+      return {
+        uQ: (dx * c.y - dy * c.x) / det,
+        uC: (q.x * dy - q.y * dx) / det
+      }
+    }
+    return { uQ: dx * q.x + dy * q.y, uC: dx * c.x + dy * c.y }
+  }
 
   const down = (ev, meta = {}) => {
     const id = ev.pointerId
@@ -685,6 +968,8 @@ export function createGestureController (callbacks = {}) {
       if (!wasMultiTouch) {
         cancelGesture(mode, t)
         wasMultiTouch = true
+      } else {
+        clearLongPress()
       }
       if (mode !== 'orbit') {
         mode = 'orbit'
@@ -705,6 +990,23 @@ export function createGestureController (callbacks = {}) {
       onElevated: !!meta.onElevated,
       axes: meta.axes || screenAxesForOrbit(DEFAULT_ORBIT)
     }
+    if (meta.allowLongPress !== false && (callbacks.onLongPressStart || callbacks.onLongPressCommit)) {
+      const pId = id
+      const onEl = primary.onElevated
+      lpPreTimer = schedule(() => {
+        lpPreTimer = null
+        if (mode !== 'pending' || !primary || primary.id !== pId) return
+        lpActive = true
+        callbacks.onLongPressStart?.(primary.x, primary.y, onEl)
+      }, LONG_PRE_MS)
+      lpCommitTimer = schedule(() => {
+        lpCommitTimer = null
+        if (mode !== 'pending' || !primary || primary.id !== pId) return
+        lpActive = false
+        mode = 'long-pressed'
+        callbacks.onLongPressCommit?.(primary.x, primary.y, onEl)
+      }, LONG_COMMIT_MS)
+    }
     return mode
   }
 
@@ -724,16 +1026,23 @@ export function createGestureController (callbacks = {}) {
       const dMidY = m.midY - orbitState.prevMidY
       orbitState.prevMidX = m.midX
       orbitState.prevMidY = m.midY
-      callbacks.onOrbitMove?.({
-        dMidX,
-        dMidY,
-        radius: pinchRadiusRubber(orbitState.startRadius, orbitState.startDist, m.dist),
-        t
-      })
+      // 捏合软死区：消除双指纯平移时的微距呼吸抖动，越阈瞬间重锚无跳变
+      let radius = orbitState.startRadius
+      if (!orbitState.pinchUnlocked) {
+        if (Math.abs(m.dist - orbitState.startDist) >= Math.max(14, orbitState.startDist * 0.045)) {
+          orbitState.pinchUnlocked = true
+          orbitState.startDist = Math.max(20, m.dist)
+          orbitState.startRadius = callbacks.getOrbitRadius?.() ?? orbitState.startRadius
+        }
+        radius = orbitState.startRadius
+      } else {
+        radius = pinchRadiusRubber(orbitState.startRadius, orbitState.startDist, m.dist)
+      }
+      callbacks.onOrbitMove?.({ dMidX, dMidY, radius, t })
       return mode
     }
 
-    if (wasMultiTouch || !primary || ev.pointerId !== primary.id) return mode
+    if (wasMultiTouch || !primary || ev.pointerId !== primary.id || mode === 'long-pressed') return mode
 
     const dxTotal = x - primary.x
     const dyTotal = y - primary.y
@@ -742,30 +1051,36 @@ export function createGestureController (callbacks = {}) {
 
     if (mode === 'pending') {
       const dist = Math.hypot(dxTotal, dyTotal)
+      if (dist >= TAP_SLOP) clearLongPress()
       if (dist < DRAG_SLOP) return mode
+      clearLongPress()
       if (primary.onElevated) {
         if (Math.abs(dxTotal) >= Math.abs(dyTotal) * 0.75) {
           mode = 'book-spin'
+          // 扣除起步死区，消除抬升旋书首帧约 6° 的突跳
+          const lead = Math.sign(dxTotal) * Math.max(0, Math.abs(dxTotal) - DRAG_SLOP)
           callbacks.onBookSpinStart?.()
-          callbacks.onBookSpinMove?.(dxTotal, t)
-        } else if (dyTotal > 0) {
-          mode = 'book-dismiss'
+          if (lead !== 0) callbacks.onBookSpinMove?.(lead, t)
         } else {
-          mode = 'queue-scroll'
-          callbacks.onQueueStart?.(t)
-          callbacks.onQueueMove?.(dxTotal, dyTotal, t)
+          mode = 'book-vertical'
+          vertVel.reset()
+          vertVel.push(dyTotal, t)
+          emitVerticalMove(dxTotal, dyTotal, t)
         }
         return mode
       }
-      const qProj = Math.abs(dxTotal * primary.axes.queue.x + dyTotal * primary.axes.queue.y)
+      const { uQ, uC } = decomposeAxes(dxTotal, dyTotal)
       const cProj = projectColumn(dxTotal, dyTotal)
-      // 队列方向优先角宽放宽到约 52°（tan 52° ≈ 1.28），防斜滑误切列
-      if (qProj * 1.28 >= Math.abs(cProj)) {
+      // 队列方向优先角宽约 51°（tan 51° ≈ 1.24），基于正交逆变坐标判定
+      if (Math.abs(uQ) * 1.24 >= Math.abs(uC)) {
         mode = 'queue-scroll'
         callbacks.onQueueStart?.(t)
         callbacks.onQueueMove?.(dxTotal, dyTotal, t)
       } else {
         mode = 'col-swipe'
+        colSwipeVel.reset()
+        colSwipeVel.push(0, primary.t0)
+        colSwipeVel.push(cProj, t)
         callbacks.onColSwipeStart?.(t)
         callbacks.onColSwipeMove?.(cProj, t)
       }
@@ -773,9 +1088,15 @@ export function createGestureController (callbacks = {}) {
     }
 
     if (mode === 'queue-scroll') callbacks.onQueueMove?.(dxTotal, dyTotal, t)
-    else if (mode === 'col-swipe') callbacks.onColSwipeMove?.(projectColumn(dxTotal, dyTotal), t)
-    else if (mode === 'book-spin') callbacks.onBookSpinMove?.(dxStep, t)
-    else if (mode === 'book-dismiss') callbacks.onBookDismissMove?.(dyTotal, dxTotal)
+    else if (mode === 'col-swipe') {
+      const cProj = projectColumn(dxTotal, dyTotal)
+      colSwipeVel.push(cProj, t)
+      callbacks.onColSwipeMove?.(cProj, t)
+    } else if (mode === 'book-spin') callbacks.onBookSpinMove?.(dxStep, t)
+    else if (mode === 'book-vertical') {
+      vertVel.push(dyTotal, t)
+      emitVerticalMove(dxTotal, dyTotal, t)
+    }
     return mode
   }
 
@@ -788,7 +1109,7 @@ export function createGestureController (callbacks = {}) {
 
     if (mode === 'orbit') {
       if (pointers.size < 2) {
-        callbacks.onOrbitEnd?.(cancelled)
+        callbacks.onOrbitEnd?.(cancelled, t)
         orbitState = null
         mode = 'idle'
       } else if (orbitState && (orbitState.ids[0] === ev.pointerId || orbitState.ids[1] === ev.pointerId)) {
@@ -812,6 +1133,7 @@ export function createGestureController (callbacks = {}) {
     }
 
     if (primary && ev.pointerId === primary.id) {
+      clearLongPress()
       const dx = x - primary.x
       const dy = y - primary.y
       const dt = t - primary.t0
@@ -823,6 +1145,9 @@ export function createGestureController (callbacks = {}) {
         cancelGesture(endedMode, t)
         return
       }
+      if (endedMode === 'long-pressed') {
+        return
+      }
       if (endedMode === 'pending') {
         if (Math.hypot(dx, dy) < TAP_SLOP && dt < TAP_MAX_MS) {
           callbacks.onTap?.(x, y, t)
@@ -830,12 +1155,25 @@ export function createGestureController (callbacks = {}) {
       } else if (endedMode === 'queue-scroll') {
         callbacks.onQueueEnd?.(t, false)
       } else if (endedMode === 'col-swipe') {
-        const velocity = dt > 8 ? (colDelta / dt) * 1000 : 0
+        const instV = colSwipeVel.velocity(t)
+        const velocity = instV !== 0 ? instV : (dt > 8 ? (colDelta / dt) * 1000 : 0)
+        colSwipeVel.reset()
         callbacks.onColSwipeEnd?.(colDelta, velocity, false)
       } else if (endedMode === 'book-spin') {
-        callbacks.onBookSpinEnd?.(false)
-      } else if (endedMode === 'book-dismiss') {
-        if (dy > 44 && dy > Math.abs(dx) * 1.35) callbacks.onBookDismiss?.()
+        callbacks.onBookSpinEnd?.(false, t)
+      } else if (endedMode === 'book-vertical') {
+        const vy = vertVel.velocity(t)
+        vertVel.reset()
+        const dismiss = (dy > 44 && dy > Math.abs(dx) * 1.35) || (dy > 32 && vy > 520)
+        const open = !dismiss && ((-dy > 64 && -dy > Math.abs(dx) * 1.35) || (-dy > 32 && vy < -580))
+        if (dismiss) {
+          callbacks.onBookVerticalEnd?.({ action: 'dismiss', dy, vy, cancelled: false })
+          callbacks.onBookDismiss?.()
+        } else if (open) {
+          callbacks.onBookVerticalEnd?.({ action: 'open', dy, vy, cancelled: false })
+        } else {
+          callbacks.onBookVerticalEnd?.({ action: 'cancel', dy, vy, cancelled: false })
+        }
       }
     }
   }

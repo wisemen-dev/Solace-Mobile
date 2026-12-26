@@ -3178,6 +3178,21 @@ body.scratch-open #btnInkFab {
   background: var(--bg);
   user-select: none;
   -webkit-user-select: none;
+  --dismiss-p: 0;
+  --open-pull: 0;
+}
+/* 角落柔光衬底（纯令牌渐变）：保障三主题 HUD 文字 WCAG AA+ 对比度并消除顶栏接缝 */
+.spine-3d-stage::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  background: var(--float-surface);
+  background:
+    radial-gradient(520px 260px at 0% 100%, color-mix(in srgb, var(--bg) 74%, transparent), transparent 72%),
+    radial-gradient(320px 120px at 0% 0%, color-mix(in srgb, var(--bg) 56%, transparent), transparent 74%),
+    linear-gradient(to bottom, color-mix(in srgb, var(--bg) 48%, transparent), transparent 36px);
 }
 .spine-3d-stage[hidden] { display: none; }
 .spine-3d-canvas {
@@ -3208,7 +3223,7 @@ body.scratch-open #btnInkFab {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  z-index: 5;
+  z-index: 7;
   pointer-events: none;
 }
 .spine-3d-nav .spine-3d-pill { pointer-events: auto; }
@@ -3219,6 +3234,7 @@ body.scratch-open #btnInkFab {
   left: 20px;
   pointer-events: none;
   z-index: 3;
+  contain: layout style;
 }
 .spine-3d-summary {
   font-family: 'SFMono-Regular', Consolas, ui-monospace, monospace;
@@ -3233,7 +3249,7 @@ body.scratch-open #btnInkFab {
   display: flex;
   align-items: center;
   gap: 8px;
-  z-index: 4;
+  z-index: 6;
 }
 .spine-3d-pill {
   min-height: 44px;
@@ -3259,18 +3275,22 @@ body.scratch-open #btnInkFab {
 .spine-3d-pill[hidden] { display: none; }
 .spine-3d-pill:active { transform: scale(0.95); }
 .spine-3d-restore {
-  position: absolute;
-  top: 72px;
+  position: fixed;
   right: max(18px, env(safe-area-inset-right));
-  z-index: 6;
+  bottom: max(18px, env(safe-area-inset-bottom));
+  z-index: 20;
 }
 .spine-3d-hud-bl {
   position: absolute;
   left: 20px;
-  bottom: max(16px, env(safe-area-inset-bottom));
+  bottom: max(14px, env(safe-area-inset-bottom));
   max-width: min(62vw, 560px);
   z-index: 3;
   pointer-events: none;
+  contain: layout style;
+}
+.spine-3d-stage.is-inspecting .spine-3d-hud-bl {
+  max-width: min(46vw, 420px);
 }
 .spine-3d-cat-label {
   font-family: 'SFMono-Regular', Consolas, ui-monospace, monospace;
@@ -3297,27 +3317,119 @@ body.scratch-open #btnInkFab {
   font-size: 13px;
   color: var(--muted);
 }
+.spine-3d-focus-btn {
+  margin-top: 2px;
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+  padding: 4px 10px 4px 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: opacity var(--dur-fast) var(--ease-out-soft);
+}
+.spine-3d-focus-btn[hidden] { display: none; }
+.spine-3d-focus-btn:active { opacity: 0.72; }
+.spine-3d-focus-title {
+  min-width: 0;
+  max-width: min(44vw, 340px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-display);
+  font-size: 14.5px;
+  color: var(--text);
+}
+.spine-3d-focus-meta {
+  flex-shrink: 0;
+  font-family: 'SFMono-Regular', Consolas, ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--accent);
+}
+.spine-3d-scrub {
+  position: relative;
+  width: min(260px, 52vw);
+  min-height: 44px;
+  min-width: 44px;
+  margin-top: -8px;
+  display: flex;
+  align-items: center;
+  pointer-events: auto;
+  touch-action: none;
+  cursor: ew-resize;
+}
+.spine-3d-scrub[hidden] { display: none; }
+.spine-3d-scrub-track {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--line);
+}
+.spine-3d-scrub-thumb {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--accent);
+  box-shadow: var(--shadow-sm);
+}
+.spine-3d-scrub-badge {
+  position: absolute;
+  bottom: 36px;
+  left: 0;
+  max-width: 240px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--float-line);
+  background: var(--float-surface);
+  color: var(--float-text);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  pointer-events: none;
+}
+.spine-3d-scrub-badge[hidden] { display: none; }
 .spine-3d-rail {
-  margin-top: 8px;
+  margin-top: 2px;
+  margin-left: -4px;
+  padding: 4px;
   display: flex;
   flex-wrap: nowrap;
-  gap: 6px;
+  gap: 2px;
   overflow-x: auto;
   max-width: 100%;
-  padding-bottom: 2px;
   pointer-events: auto;
   scrollbar-width: none;
 }
+.spine-3d-rail[hidden] { display: none; }
 .spine-3d-rail::-webkit-scrollbar { display: none; }
+/* 极简建筑细线分类轨：移除单胶囊 backdrop-filter 降低合成耗时，保留 ≥44×44px 触控区 */
 .spine-3d-rail-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   min-height: 44px;
-  padding: 0 12px;
-  border-radius: 999px;
-  border: 1px solid var(--float-line);
-  background: var(--float-surface);
+  min-width: 44px;
+  padding: 0 10px;
+  border: none;
+  background: transparent;
   color: var(--muted);
   font-size: 12px;
   white-space: nowrap;
@@ -3325,38 +3437,52 @@ body.scratch-open #btnInkFab {
   cursor: pointer;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   transition: transform var(--dur-fast) var(--ease-out-expo),
-              color var(--dur-fast) var(--ease-out-soft),
-              border-color var(--dur-fast) var(--ease-out-soft),
-              background var(--dur-fast) var(--ease-out-soft);
+              color var(--dur-fast) var(--ease-out-soft);
+}
+.spine-3d-rail-btn::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 7px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  transform: scaleX(0);
+  opacity: 0;
+  transition: transform var(--dur-fast) var(--ease-out-expo),
+              opacity var(--dur-fast) var(--ease-out-soft);
 }
 .spine-3d-rail-btn.is-active {
   color: var(--text);
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  background: color-mix(in srgb, var(--accent) 16%, var(--float-surface));
+  font-weight: 500;
+}
+.spine-3d-rail-btn.is-active::after {
+  transform: scaleX(1);
+  opacity: 1;
 }
 .spine-3d-rail-btn:active { transform: scale(0.96); }
 .spine-3d-rail-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
 }
 .spine-3d-hint {
-  margin-top: 6px;
+  margin-top: 2px;
   font-size: 11px;
   color: var(--muted);
   letter-spacing: 0.04em;
-  opacity: 0.8;
 }
 .spine-3d-inspect {
   position: absolute;
   right: max(22px, env(safe-area-inset-right));
   top: 50%;
-  transform: translateY(-50%);
+  transform: translateY(calc(-50% + var(--dismiss-p) * 20px));
+  opacity: calc(1 - var(--dismiss-p) * 0.72);
+  max-height: calc(100% - 84px);
+  overflow-y: auto;
   z-index: 4;
   width: min(305px, 39%);
   animation: spine-3d-in 220ms var(--ease-out-expo) both;
@@ -3375,7 +3501,8 @@ body.scratch-open #btnInkFab {
   color: var(--float-text);
   backdrop-filter: blur(18px) saturate(1.2);
   -webkit-backdrop-filter: blur(18px) saturate(1.2);
-  box-shadow: var(--shadow-md), inset 0 1px 0 var(--rim-top);
+  box-shadow: var(--shadow-md), inset 0 1px 0 var(--rim-top), inset 3px 0 0 var(--accent);
+  touch-action: pan-y;
 }
 .spine-3d-inspect-head {
   display: flex;
@@ -3439,6 +3566,12 @@ body.scratch-open #btnInkFab {
   padding: 0 14px;
   font-size: 13px;
   white-space: nowrap;
+  transform: scale(calc(1 + var(--open-pull) * 0.045));
+  transition: transform var(--dur-fast) var(--ease-out-expo);
+}
+.spine-3d-open-btn.is-armed {
+  box-shadow: var(--shadow-md), 0 0 0 2px var(--accent-soft);
+  box-shadow: var(--shadow-md), 0 0 0 2px color-mix(in srgb, var(--accent) 42%, transparent);
 }
 .spine-3d-info-btn {
   width: 44px;
@@ -3467,7 +3600,8 @@ body.scratch-open #btnInkFab {
   left: 12px;
   bottom: max(12px, env(safe-area-inset-bottom));
   width: auto;
-  transform: none;
+  max-height: calc(100% - 72px);
+  transform: translateY(calc(var(--dismiss-p) * 18px));
   animation-name: spine-3d-in-mobile;
 }
 @keyframes spine-3d-in-mobile {
@@ -3477,8 +3611,8 @@ body.scratch-open #btnInkFab {
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .spine-3d-pill,
-  .spine-3d-rail-btn,
-  .spine-3d-inspect-card { background: var(--panel); }
+  .spine-3d-inspect-card,
+  .spine-3d-scrub-badge { background: var(--panel); }
 }
 
 @media (max-width: 899.98px) {
@@ -3486,7 +3620,6 @@ body.scratch-open #btnInkFab {
   .spine-3d-hud-tr { top: 10px; right: 12px; }
   .spine-3d-hud-bl { left: 14px; right: 14px; max-width: none; bottom: max(12px, env(safe-area-inset-bottom)); }
   .spine-3d-hint { display: none; }
-  .spine-3d-restore { top: 64px; right: 12px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -3537,8 +3670,11 @@ body.scratch-open #btnInkFab {
   .spine-3d-rail-btn:active,
   .spine-3d-info-btn:active { transform: none; }
   .spine-3d-pill,
+  .spine-3d-focus-btn,
   .spine-3d-rail-btn,
+  .spine-3d-rail-btn::after,
   .spine-3d-inspect-bar i,
+  .spine-3d-open-btn,
   .spine-3d-info-btn { transition: none; }
   .spine-3d-inspect,
   .spine-3d-stage.is-compact-inspect .spine-3d-inspect { animation: none; }

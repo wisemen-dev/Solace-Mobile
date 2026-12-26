@@ -122,6 +122,12 @@ test('createDialSoundPlayer：三种音效（mechanical / classic / paper）合�
   const srcBeforePreview = log.sources.length
   assert.equal(player.preview('paper'), true)
   assert.equal(log.sources.length, srcBeforePreview + 3, 'paper preview = tick(1) + major(2)')
+
+  // 5. dock：落槽/边界撞停音（三套风格均可合成）
+  now += 100
+  assert.equal(player.play('dock', 'mechanical', { force: true }), true)
+  assert.equal(player.play('dock', 'classic', { force: true }), true)
+  assert.equal(player.play('dock', 'paper', { force: true }), true)
 })
 
 test('createDialSoundPlayer：无音频设备或构造抛错时静默返回 false', () => {

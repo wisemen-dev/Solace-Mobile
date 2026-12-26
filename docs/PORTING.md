@@ -256,7 +256,10 @@ notespanel.js 的 30 处补丁已全部写进桌面源码，改由 `isMobile` �
   600ms——一次性、非交互阻塞、终态透明）与存量闪烁 lnk-flash 0.45s×2
   （摘录跳回定位，既有行为），以及 **3D 书脊空间编排运镜**（抽出 610ms /
   放回 530ms / 跨列分类波 650ms——非阻塞空间轨道编排，随时可被新交互打断
-  且在 `prefers-reduced-motion` 下旁路）。
+  且在 `prefers-reduced-motion` 下旁路）。3D 书脊分层为纯状态机
+  `spine-3d-state.mjs` 与仅 3D 开启时懒加载 Three.js 的 `spine-3d-scene.js`，
+  并提供上拉直开、下滑放回、详情卡横扫切书、长按直开/简介与长列精细拖动条
+  等少点击连续交互（详见 `docs/SPINE-3D-DESIGN.md`）。
 - **缓动**（2026-12-24 修订）：
   - 进场默认 `--ease-out-expo`（快速起步、丝滑收尾）。
   - 大面积滑移与柔和进场用 `--ease-out-soft`（`cubic-bezier(0.22, 0.61, 0.36, 1)`，

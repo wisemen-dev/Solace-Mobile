@@ -105,7 +105,12 @@ export function createDialSoundPlayer (opts = {}) {
   }
 
   function playMechanical (ctx, t, kind) {
-    if (kind === 'chapter') {
+    if (kind === 'dock') {
+      mechStrike(ctx, t, {
+        noiseFreq: 1450, q: 1.6, noiseGain: 0.13, noiseDur: 0.009,
+        bodyF0: 420, bodyF1: 210, bodyGain: 0.085, bodyDur: 0.024
+      })
+    } else if (kind === 'chapter') {
       mechStrike(ctx, t, {
         noiseFreq: 2300, q: 1.9, noiseGain: 0.22, noiseDur: 0.008,
         bodyF0: 820, bodyF1: 380, bodyGain: 0.11, bodyDur: 0.02
@@ -140,6 +145,10 @@ export function createDialSoundPlayer (opts = {}) {
       o.connect(g).connect(ctx.destination)
       o.start(t + at)
       o.stop(t + at + dur + 0.01)
+    }
+    if (kind === 'dock') {
+      one(620, 0.06, 0, 0.036)
+      return
     }
     one(heavy ? 1560 : 2350, heavy ? 0.09 : 0.05, 0, heavy ? 0.05 : 0.028)
     if (heavy) one(780, 0.07, 0.055, 0.05)
@@ -182,7 +191,12 @@ export function createDialSoundPlayer (opts = {}) {
   }
 
   function playPaper (ctx, t, kind) {
-    if (kind === 'chapter') {
+    if (kind === 'dock') {
+      paperBrush(ctx, t, {
+        f0: 560, fPeak: 480, f1: 310, q: 0.9, lpFreq: 2100,
+        gain: 0.22, attack: 0.014, dur: 0.065
+      })
+    } else if (kind === 'chapter') {
       // 跨章：整页掀翻（扬起扫风）+ 柔和落回书页堆
       paperBrush(ctx, t, {
         f0: 760, fPeak: 1880, f1: 960, q: 0.8, lpFreq: 3800,
