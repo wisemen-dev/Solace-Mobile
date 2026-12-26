@@ -10,17 +10,21 @@ let pendingPayload
 
 window.__spineGroups = (docs, categories, keyword) => {
   const res = groupSpines(docs, categories, keyword)
-  const payload = { categories, res }
+  const payload = { categories, keyword: keyword || '', res }
   if (update3d) update3d(payload)
+  else if (load3d) pendingPayload = payload
   else if (docs.length && update3d !== null) {
     pendingPayload = payload
-    load3d ??= import('./spine-3d.js').then(({ initSpine3d }) => {
+    load3d = import('./spine-3d.js').then(({ initSpine3d }) => {
       update3d = initSpine3d()
-      update3d?.(pendingPayload)
+      if (pendingPayload) update3d?.(pendingPayload)
     }).catch((error) => {
       update3d = null
       console.warn('3D 书脊加载失败', error)
-    }).finally(() => { pendingPayload = null })
+    }).finally(() => {
+      load3d = null
+      pendingPayload = null
+    })
   }
   return res
 }

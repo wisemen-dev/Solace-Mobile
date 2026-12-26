@@ -38,3 +38,15 @@ test('调色板基线值固定为 5（0..4，0=琥珀缺省）——扩色须同
   assert.equal(linkColorCount(), 5)
   assert.equal(countCssChannels(), 5)
 })
+
+test('3D 书脊分类色板与 app.js 保持同色相同序', () => {
+  const appSrc = read('www/js/app.js')
+  const spineSrc = read('mobile-web/js/mobile/spine-3d-core.mjs')
+  const pickArray = (src, name) => {
+    const m = src.match(new RegExp(`const ${name}\\s*=\\s*(\\[[^\\]]+\\])`))
+    assert.ok(m, `未找到 ${name}`)
+    return JSON.parse(m[1].replace(/'/g, '"'))
+  }
+  assert.deepEqual(pickArray(spineSrc, 'PALETTE_DARK'), pickArray(appSrc, 'PALETTE_DARK'))
+  assert.deepEqual(pickArray(spineSrc, 'PALETTE_LIGHT'), pickArray(appSrc, 'PALETTE_LIGHT'))
+})

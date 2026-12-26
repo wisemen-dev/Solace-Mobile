@@ -4,8 +4,15 @@
  * 约定：get 命中返回缓存值（可为 '' 等假值），未命中返回 undefined——
  * 调用方以 undefined 判 miss，不要用真值判断。
  */
-export function makeLru (cap) {
+export function makeLru (cap, onEvict) {
   const m = new Map()
+  const safeCap = Math.max(1, cap | 0)
+  const drop = (key) => {
+    if (!m.has(key)) return
+    const prev = m.get(key)
+    m.delete(key)
+    onEvict?.(prev, key)
+  }
   return {
     get (key) {
       if (!m.has(key)) return undefined
@@ -14,11 +21,13 @@ export function makeLru (cap) {
       return v
     },
     set (key, v) {
-      m.delete(key); m.set(key, v)
-      while (m.size > cap) m.delete(m.keys().next().value) // 驱逐最旧
+      drop(key)
+      m.set(key, v)
+      while (m.size > safeCap) drop(m.keys().next().value) // 驱逐最旧
     },
     has (key) { return m.has(key) },
-    delete (key) { m.delete(key) },
+    delete (key) { drop(key) },
+    clear () { for (const k of [...m.keys()]) drop(k) },
     get size () { return m.size }
   }
 }

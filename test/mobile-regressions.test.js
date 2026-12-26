@@ -5514,13 +5514,36 @@ test('SPINE-3D 规范哨兵：44px 触控目标、全令牌配色与 reduced-mot
   const still = (prop) => new Set(reduced.filter(r => new RegExp(`(^|;)\\s*${prop}:\\s*none\\b`).test(r.decl)).map(r => r.sel))
   const noTransition = still('transition')
   const noAnimation = still('animation')
+  const noTransform = still('transform')
   const gaps = []
+  let checked = 0
   for (const r of cssRules(css)) {
     if (!/^\.spine-3d-/.test(r.sel)) continue
-    if (/(?:^|;)\s*transition:\s*[^;]*\dm?s/.test(r.decl) && !noTransition.has(r.sel)) gaps.push(`${r.sel} → transition`)
-    if (/(?:^|;)\s*animation:\s*[^;]*\dm?s/.test(r.decl) && !noAnimation.has(r.sel)) gaps.push(`${r.sel} → animation`)
+    let matched = false
+    if (/(?:^|;)\s*transition(?:-property|-duration)?:\s*(?!none\b)/.test(r.decl)) {
+      matched = true
+      if (!noTransition.has(r.sel)) gaps.push(`${r.sel} → transition`)
+    }
+    if (/(?:^|;)\s*animation(?:-name|-duration)?:\s*(?!none\b)/.test(r.decl)) {
+      matched = true
+      if (!noAnimation.has(r.sel)) gaps.push(`${r.sel} → animation`)
+    }
+    if (/:active$/.test(r.sel) && /transform:\s*scale\(/.test(r.decl)) {
+      matched = true
+      if (!noTransform.has(r.sel)) gaps.push(`${r.sel} → transform`)
+    }
+    if (matched) checked++
   }
-  assert.deepEqual(gaps, [], '3D 书脊视图所有过渡/动画均须在 reduced-motion 中压掉')
+  assert.ok(checked >= 9, `扫描到的 .spine-3d- 动效规则仅 ${checked} 条，正则可能写窄了`)
+  assert.deepEqual(gaps, [], '3D 书脊视图所有过渡/动画/按压缩放均须在 reduced-motion 中压掉')
+
+  // @supports 不透明底色回退
+  const supportsIdx = block.indexOf('@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)))')
+  assert.ok(supportsIdx > 0, '3D 磨砂浮层须提供 backdrop-filter @supports 降级回退')
+  const supportsBlock = block.slice(supportsIdx, block.indexOf('}', block.indexOf('{', supportsIdx) + 1) + 1)
+  for (const sel of ['.spine-3d-pill', '.spine-3d-rail-btn', '.spine-3d-inspect-card']) {
+    assert.ok(supportsBlock.includes(sel), `@supports 回退块须覆盖 ${sel}`)
+  }
 })
 
 test('SPINE-3D 返回键分层合约与 doc-info 书脊模式委托', () => {
@@ -5532,13 +5555,21 @@ test('SPINE-3D 返回键分层合约与 doc-info 书脊模式委托', () => {
 
   const docInfoSrc = readFileSync(new URL('../mobile-web/js/mobile/doc-info.js', import.meta.url), 'utf8')
   assert.match(docInfoSrc, /export async function openDocInfo/)
-  assert.match(docInfoSrc, /window\.__openDocInfo = openDocInfo/)
+  assert.equal(docInfoSrc.includes('window.__openDocInfo'), false, '不再挂无消费方的全局 __openDocInfo')
+  assert.match(docInfoSrc, /CSS\.escape\(docId\)/)
+  assert.match(docInfoSrc, /textHit\(doc\.id, kw\)/)
   assert.match(docInfoSrc, /getCoverUrl/)
   assert.match(docInfoSrc, /finally\s*\{\s*window\.__docInfoBypass = false/)
+
+  const groupSrc = readFileSync(new URL('../mobile-web/js/mobile/spine-group.js', import.meta.url), 'utf8')
+  assert.match(groupSrc, /else if \(load3d\) pendingPayload = payload/, '加载在途时即使空书单也要更新 pendingPayload')
+  assert.match(groupSrc, /keyword:\s*keyword\s*\|\|\s*''/, '须传递搜索词给 3D 书脊计算全文命中')
 
   // 防回归：spine-3d.js 监听 #docGrid 的 MutationObserver，绝不可回写 grid.classList/setAttribute（会导致 Blink 微任务死循环卡死首屏）
   const spine3dSrc = readFileSync(new URL('../mobile-web/js/mobile/spine-3d.js', import.meta.url), 'utf8')
   assert.equal(/grid\.classList\.(?:add|remove|toggle)|grid\.setAttribute/.test(spine3dSrc), false, 'spine-3d.js 不得修改被监听的 #docGrid 属性')
+  assert.equal(spine3dSrc.includes('windowBlurred'), false, '失焦不得阻塞分屏可见态重绘与首击')
+  assert.match(spine3dSrc, /const activeId = elevatedId \|\| focusedItem\(\)\?\.id/, '辅助导航打开/检视按钮应与当前检视书一致')
   assert.match(spine3dSrc, /finally\s*\{\s*window\.__docInfoBypass = false/)
   const cssSrc = readFileSync(new URL('../mobile-web/css/mobile.css', import.meta.url), 'utf8')
   assert.match(cssSrc, /\.main\.spine-3d-on #docGrid\s*\{\s*display:\s*none\s*!important;\s*\}/)

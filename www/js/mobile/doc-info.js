@@ -3,7 +3,8 @@
 // （CSS），三个动作收进简介卡——动作按钮程序化点击卡内隐藏的原生按钮，
 // 打开（含全文命中跳页）/编辑/删除全部复用 app.js 既有业务流，零补丁。
 import pdfjsLib from '../pdfjs.js'
-import { esc } from '../util.js'
+import { esc, normText } from '../util.js'
+import { textHit } from '../textindex.js'
 import { docStats } from './doc-info-stats.mjs'
 import { makeLru } from './lru-cache.mjs'
 
@@ -32,7 +33,7 @@ if (grid) {
     if (grid.classList.contains('batch-mode')) return                // 批量：点卡=勾选
     if (!card.querySelector('.doc-cover-ops')) return                // 书脊视图无原钮：保持直开
     e.stopPropagation()
-    openInfo(card.dataset.id, card).catch(() => {})
+    openInfo(card.dataset.id, card).catch((err) => { console.warn('doc-info 打开失败：', err) })
   }, true)
 }
 
@@ -65,27 +66,31 @@ function ensureDlg () {
   dlg.addEventListener('close', () => { seq++; openCard = null; openDocId = null })
   dlg.querySelector('#btnDocInfoClose').addEventListener('click', closeInfo)
   dlg.addEventListener('click', (e) => { if (e.target === dlg) closeInfo() })
-  dlg.querySelector('#btnDocInfoOpen').addEventListener('click', () => act('[data-action="preview-doc"]'))
-  dlg.querySelector('#btnDocInfoEdit').addEventListener('click', () => act('[data-action="edit-doc"]'))
-  dlg.querySelector('#btnDocInfoDel').addEventListener('click', () => act('[data-action="del-doc"]'))
+  dlg.querySelector('#btnDocInfoOpen').addEventListener('click', () => act('preview-doc'))
+  dlg.querySelector('#btnDocInfoEdit').addEventListener('click', () => act('edit-doc'))
+  dlg.querySelector('#btnDocInfoDel').addEventListener('click', () => act('del-doc'))
 }
 
 // 动作复用（§2 决策 2/9）：先关卡，再 bypass/直点卡内原钮——编辑对话框、
 // 删除确认（含笔记处理勾选）、打开与命中跳页全部走 app.js 原路径
-function act (selector) {
+function act (action) {
   const card = openCard
   const docId = openDocId
+  const selector = `[data-action="${action}"]`
   seq++
   dlg.close()
-  if (card && card.isConnected && card.querySelector(selector)) {
-    if (selector === '[data-action="preview-doc"]') window.__docInfoBypass = true
-    card.querySelector(selector).click()
+  const nativeBtn = card && card.isConnected ? card.querySelector(selector) : null
+  if (nativeBtn) {
+    try {
+      if (action === 'preview-doc') window.__docInfoBypass = true
+      nativeBtn.click()
+    } finally {
+      window.__docInfoBypass = false
+    }
     return
   }
-  const m = selector.match(/\[data-action="([^"]+)"\]/)
-  const action = m ? m[1] : ''
   // 书脊视图卡片无 .doc-cover-ops 原钮，只要卡片仍在 DOM 中即合成一次性委托节点交由 app.js 处理
-  if (action && docId && grid?.querySelector(`.doc-card[data-id="${docId}"]`)) {
+  if (action && docId && grid?.querySelector(`.doc-card[data-id="${CSS.escape(docId)}"]`)) {
     const proxy = document.createElement('span')
     proxy.dataset.action = action
     proxy.dataset.id = docId
@@ -135,9 +140,18 @@ async function authorOf (docId) {
   }
 }
 
-export async function openDocInfo (docId, card) {
+function resolveHitPage (doc, cardEl, explicitHit) {
+  const direct = Number(explicitHit) || Number(cardEl?.dataset?.hit) || 0
+  if (direct) return direct
+  const kw = normText(document.getElementById('searchInput')?.value || '')
+  if (!kw) return 0
+  if (normText(doc?.title).includes(kw) || normText(doc?.fileName).includes(kw)) return 0
+  return textHit(doc.id, kw) || 0
+}
+
+export async function openDocInfo (docId, card, opts = {}) {
   const mySeq = ++seq
-  const targetCard = card || grid?.querySelector(`.doc-card[data-id="${docId}"]`) || null
+  const targetCard = card || grid?.querySelector(`.doc-card[data-id="${CSS.escape(docId)}"]`) || null
   openCard = targetCard
   openDocId = docId
   ensureDlg()
@@ -157,7 +171,7 @@ export async function openDocInfo (docId, card) {
     coverEl.removeAttribute('src')
     window.solace?.getCoverUrl?.(docId).then((url) => {
       if (url && mySeq === seq) coverEl.src = url
-    }).catch(() => {})
+    }).catch((err) => { console.warn('doc-info 封面读取失败：', err) })
   }
 
   dlg.querySelector('#docInfoTitle').textContent = doc.title
@@ -186,8 +200,8 @@ export async function openDocInfo (docId, card) {
 
   // 全文命中态：主按钮变「打开 · 第 N 页」（平板封面卡不渲染徽标行——
   // 2026-11-22 上游化 isMobile 只留书名，页码改存 .doc-card 的 data-hit；
-  // 解析不到退普通打开——app.js 的 jump 逻辑始终兜底）
-  const hitPage = Number(targetCard?.dataset?.hit) || 0
+  // 书脊视图无 data-hit，回退 textHit；解析不到退普通打开——app.js 的 jump 逻辑始终兜底）
+  const hitPage = resolveHitPage(doc, targetCard, opts?.hitPage)
   dlg.querySelector('#btnDocInfoOpen').textContent =
     hitPage ? `📖 打开 · 第 ${hitPage} 页` : '📖 打开读本'
 
@@ -216,4 +230,3 @@ export async function openDocInfo (docId, card) {
 }
 
 const openInfo = openDocInfo
-window.__openDocInfo = openDocInfo

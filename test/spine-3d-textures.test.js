@@ -146,3 +146,20 @@ test('texture pool: 改分类或规格数据后重新绘制封面和封底', () 
   assert.notEqual(pool.getBackPlaqueTexture(changed, '数学', 'paper'), back)
   assert.deepEqual(disposed, [cover.id, back.id])
 })
+
+test('texture pool: getCoverUrl 异常 reject 时记录 warn 且不崩溃', async () => {
+  const warns = []
+  const origWarn = console.warn
+  console.warn = (...args) => warns.push(args)
+  try {
+    const { pool } = makePool({
+      getCoverUrl: async () => { throw new Error('disk io error') }
+    })
+    pool.getFrontCoverTexture(makeItem('err1'), 'AI', 'paper')
+    await flush()
+    assert.equal(warns.length, 1)
+    assert.match(String(warns[0][0]), /封面读取失败/)
+  } finally {
+    console.warn = origWarn
+  }
+})

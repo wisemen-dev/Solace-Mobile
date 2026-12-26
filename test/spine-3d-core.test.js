@@ -3,13 +3,14 @@ import assert from 'node:assert/strict'
 import { PerspectiveCamera, Vector3 } from 'three'
 import {
   BOOK_MIN_THICK, BOOK_MAX_THICK, BOOK_WIDTH, BOOK_HEIGHT, BOOK_PITCH, COL_PITCH, BROWSE_TARGET_Y, CAMERA_FOV_DEG,
-  DEFAULT_ORBIT, PHI_MIN, PHI_MAX, RADIUS_MIN, RADIUS_MAX,
+  DEFAULT_ORBIT, PHI_MIN, PHI_MAX, RADIUS_MIN, RADIUS_MAX, INSPECT_PHI_MAX,
   ELEVATED_Y, WAVE_AMP, WAVE_AMP_REDUCED, COLUMN_WAVE_DURATION,
-  categoryColorFor, thicknessForDoc, layoutArchiveMatrix, selectDetailedBooks,
+  fmtBytes, categoryColorFor, thicknessForDoc, layoutArchiveMatrix, selectDetailedBooks,
   screenAxesForOrbit, projectScreenDeltaToWorld,
   rubberBand, createVelocityTracker, projectSnapTarget,
   stepSpring, stepAngleSpring, stepFocusPhysics, shortestAngleDelta,
-  computeWaveElevations, clampOrbitState, pinchRadiusRubber,
+  applyWheelDelta, settleWheelFocus, resolveTapTarget,
+  computeBookWaveTargets, clampOrbitState, pinchRadiusRubber,
   computeOrbitCamera, isOrbitDeviated, createGestureController,
   overviewPosition, overviewOrbit, inspectionMotion, inspectionOrbit, inspectionTarget
 } from '../mobile-web/js/mobile/spine-3d-core.mjs'
@@ -181,7 +182,7 @@ test('stepSpring / stepAngleSpring / stepFocusPhysics: 临界阻尼收敛与最�
   assert.equal(st.current, 4)
 })
 
-test('computeWaveElevations: 高斯波峰、邻列涟漪与检视时邻书回落', () => {
+test('computeBookWaveTargets: 高斯波峰、邻列涟漪与检视时邻书回落', () => {
   const g = {
     flat: false,
     groups: [
@@ -190,13 +191,14 @@ test('computeWaveElevations: 高斯波峰、邻列涟漪与检视时邻书回落
     ]
   }
   const m = layoutArchiveMatrix(g, cats, 'paper')
-  const w = computeWaveElevations(m.columns, { activeCol: 0, focusIndex: 2, scrollSpeed: 6 })
-  assert.ok(Math.abs(w.get('a2') - WAVE_AMP) < 1e-9)
-  assert.ok(w.get('a1') > w.get('a0') && w.get('a3') > w.get('a4'))
-  assert.ok(w.get('b2') > 0 && w.get('b2') < w.get('a2'))
+  const w = computeBookWaveTargets(m.columns, { activeCol: 0, focusIndex: 2, scrollSpeed: 6 })
+  assert.equal(w.get('a2').lift, WAVE_AMP)
+  assert.ok(w.get('a1').lift > w.get('a0').lift && w.get('a3').lift > w.get('a4').lift)
+  assert.ok(w.get('b2').lift > 0 && w.get('b2').lift < w.get('a2').lift)
+  assert.ok([...w.values()].every(({ depth }) => depth === 0))
 
-  const el0 = computeWaveElevations(m.columns, { activeCol: 0, focusIndex: 2, elevated: m.itemsById.get('a2') })
-  assert.ok(el0.get('a1') < 0.05, '抬升时邻书收敛贴槽')
+  const el0 = computeBookWaveTargets(m.columns, { activeCol: 0, focusIndex: 2, elevated: m.itemsById.get('a2') })
+  assert.ok(el0.get('a1').lift < 0.05, '抬升时邻书收敛贴槽')
 })
 
 test('相邻分类的起伏按方向传递，重叠切换有上限，减少动效旁路脉冲', () => {
@@ -206,20 +208,89 @@ test('相邻分类的起伏按方向传递，重叠切换有上限，减少动�
   }))
   const { columns } = layoutArchiveMatrix({ groups })
   const sweep = { from: 1, to: 2, fromRow: 2, toRow: 2 }
-  const sample = (age, reducedMotion = false) => computeWaveElevations(columns, {
+  const sample = (age, reducedMotion = false) => computeBookWaveTargets(columns, {
     activeCol: 2, focusIndex: 2, switches: [{ ...sweep, age }], reducedMotion
   })
   const base = sample(COLUMN_WAVE_DURATION)
-  assert.ok(sample(0.06).get('1-2') > base.get('1-2'))
-  assert.equal(sample(0.06).get('3-2'), base.get('3-2'))
-  assert.ok(sample(0.30).get('3-2') - base.get('3-2') >= 0.13)
+  assert.ok(sample(0.06).get('1-2').lift > base.get('1-2').lift)
+  assert.deepEqual(sample(0.06).get('3-2'), base.get('3-2'))
+  assert.ok(sample(0.30).get('3-2').lift - base.get('3-2').lift >= 0.13)
   assert.equal(sample(0.31, true).get('3-2'), undefined)
-  assert.equal(sample(0.31, true).get('2-2'), WAVE_AMP_REDUCED)
-  const overlapping = computeWaveElevations(columns, {
+  assert.deepEqual(sample(0.31, true).get('2-2'), { lift: WAVE_AMP_REDUCED, depth: 0 })
+  const overlapping = computeBookWaveTargets(columns, {
     activeCol: 2, focusIndex: 2,
     switches: [sweep, sweep, { ...sweep, from: 2, to: 1 }].map(s => ({ ...s, age: 0.24 }))
   })
-  assert.ok(overlapping.get('2-2') > WAVE_AMP && overlapping.get('2-2') <= WAVE_AMP + 0.21)
+  assert.ok(overlapping.get('2-2').lift > WAVE_AMP && overlapping.get('2-2').lift <= WAVE_AMP + 0.21)
+})
+
+test('切类使同一邻列的波峰沿不同书位推进并产生纵深滑移', () => {
+  const { columns } = layoutArchiveMatrix({
+    groups: Array.from({ length: 7 }, (_, col) => ({
+      docs: Array.from({ length: 15 }, (_, row) => makeDoc(`${col}-${row}`))
+    }))
+  })
+  const sample = (from, to, age) => {
+    const index = to + Math.sign(to - from)
+    const state = { activeCol: to, focusIndex: 7 }
+    const base = computeBookWaveTargets(columns, state)
+    const targets = computeBookWaveTargets(columns, {
+      ...state, switches: [{ from, to, fromRow: 7, toRow: 7, age }]
+    })
+    let peak = { row: -1, lift: 0, depth: 0 }
+    for (const item of columns[index].items) {
+      const wave = targets.get(item.id)
+      const lift = (wave?.lift || 0) - (base.get(item.id)?.lift || 0)
+      if (lift > peak.lift) peak = { row: item.rowIndex, lift, depth: wave.depth }
+    }
+    return peak
+  }
+
+  const earlyForward = sample(2, 3, 0.22)
+  const lateForward = sample(2, 3, 0.48)
+  assert.ok(lateForward.row >= earlyForward.row + 3, '波峰应跨过至少三个书位')
+  assert.ok(lateForward.depth > 0.12)
+  const earlyBack = sample(3, 2, 0.22)
+  const lateBack = sample(3, 2, 0.48)
+  assert.ok(lateBack.row <= earlyBack.row - 3)
+  assert.ok(lateBack.depth < -0.12)
+  assert.deepEqual(sample(2, 3, COLUMN_WAVE_DURATION), { row: -1, lift: 0, depth: 0 })
+})
+
+test('拖动波可按原相位接续，重叠反向波在长短列都保留最厚书的净距', () => {
+  const { columns } = layoutArchiveMatrix({
+    groups: [1, 3, 24, 12, 16, 3].map((count, col) => ({
+      docs: Array.from({ length: count }, (_, row) => makeDoc(`${col}-${row}`, 'c1', 90 * 1048576))
+    }))
+  })
+  const swipe = { from: 2, to: 3, fromRow: 11, toRow: 11, age: 0.27 }
+  const state = { activeCol: 2, focusIndex: 11 }
+  assert.deepEqual(
+    computeBookWaveTargets(columns, { ...state, swipe }),
+    computeBookWaveTargets(columns, { ...state, switches: [swipe] })
+  )
+
+  for (let age = 0; age < COLUMN_WAVE_DURATION; age += 0.01) {
+    const targets = computeBookWaveTargets(columns, {
+      ...state,
+      switches: [
+        { ...swipe, age },
+        { ...swipe, age: age + 0.09 },
+        { from: 3, to: 2, fromRow: 11, toRow: 11, age },
+        { from: 1, to: 0, fromRow: 2, toRow: 0, age: age + 0.06 }
+      ]
+    })
+    for (const col of columns) {
+      for (let row = 1; row < col.items.length; row++) {
+        const previous = col.items[row - 1]
+        const item = col.items[row]
+        const previousDepth = targets.get(previous.id)?.depth || 0
+        const depth = targets.get(item.id)?.depth || 0
+        const clearance = BOOK_PITCH + depth - previousDepth - BOOK_MAX_THICK
+        assert.ok(clearance >= 0.03, `${item.id} 在重叠波形的净距为 ${clearance}`)
+      }
+    }
+  }
 })
 
 test('检视达到净空后才抽出与旋转，横竖屏镜头为操作区留位', () => {
@@ -357,4 +428,82 @@ test('清理手势会取消队列、切列、旋书或环绕，并吞掉旧指�
   assert.equal(g.pointerCount(), 0)
   assert.equal(g.getMode(), 'idle')
   assert.deepEqual(events, [['queue', true], ['column', true], ['spin', true], ['orbit', true]])
+})
+
+test('fmtBytes 与 clampOrbitState(maxPhi) 口径', () => {
+  assert.equal(fmtBytes(0), '')
+  assert.equal(fmtBytes(0, '—'), '—')
+  assert.equal(fmtBytes(512), '1 KB')
+  assert.equal(fmtBytes(2.5 * 1048576), '2.5 MB')
+  assert.equal(clampOrbitState({ theta: 1, phi: 1.5, radius: 5 }).phi, PHI_MAX)
+  assert.equal(clampOrbitState({ theta: 1, phi: 1.5, radius: 5 }, INSPECT_PHI_MAX).phi, 1.5)
+  assert.equal(clampOrbitState({ theta: 1, phi: 2, radius: 5 }, INSPECT_PHI_MAX).phi, INSPECT_PHI_MAX)
+})
+
+test('applyWheelDelta & settleWheelFocus: 平滑触控板小增量连续累加不死锁', () => {
+  const focus = { count: 8, rawFocus: 0, snapTarget: 0 }
+  for (let i = 0; i < 10; i++) {
+    applyWheelDelta(focus, 0, 20, 0, i > 0)
+  }
+  assert.ok(Math.abs(focus.rawFocus - 1.1) < 1e-9)
+  assert.equal(focus.snapTarget, focus.rawFocus)
+  assert.equal(settleWheelFocus(focus), 1)
+  assert.equal(focus.rawFocus, 1)
+  assert.equal(focus.snapTarget, 1)
+
+  // deltaMode === 1（按行）与钳制边界
+  applyWheelDelta(focus, 0, 10, 1, false)
+  assert.ok(focus.rawFocus > 2.5 && focus.rawFocus < 3)
+  assert.equal(settleWheelFocus(focus), 3)
+  applyWheelDelta(focus, 0, 5000, 0, false)
+  assert.equal(focus.rawFocus, 7)
+})
+
+test('resolveTapTarget: 原地连击与减少动效首帧瞬移仍直开当前书', () => {
+  const first = resolveTapTarget({ hitId: '0-7', elevatedId: null, x: 100, y: 120, t: 1000, recentTap: null })
+  assert.equal(first.action, 'elevate')
+  assert.equal(first.docId, '0-7')
+
+  // 模拟第二击时射线落空（hitId === null）或飘到邻书 '0-6'
+  const dblEmpty = resolveTapTarget({ hitId: null, elevatedId: '0-7', x: 106, y: 124, t: 1250, recentTap: first.recentTap })
+  assert.deepEqual(dblEmpty, { action: 'open', docId: '0-7', recentTap: null })
+
+  const dblDrift = resolveTapTarget({ hitId: '0-6', elevatedId: '0-7', x: 112, y: 118, t: 1380, recentTap: first.recentTap })
+  assert.deepEqual(dblDrift, { action: 'open', docId: '0-7', recentTap: null })
+
+  // 超时或远距点击恢复正常判定
+  const late = resolveTapTarget({ hitId: null, elevatedId: '0-7', x: 100, y: 120, t: 1500, recentTap: first.recentTap })
+  assert.equal(late.action, 'lower')
+  const far = resolveTapTarget({ hitId: '0-6', elevatedId: '0-7', x: 200, y: 120, t: 1200, recentTap: first.recentTap })
+  assert.equal(far.action, 'elevate')
+  assert.equal(far.docId, '0-6')
+})
+
+test('createGestureController: 3 指误触与 3→2 抬指不污染双指环绕且无跳变', () => {
+  let radius = 7
+  const moves = []
+  const g = createGestureController({
+    getOrbitRadius: () => radius,
+    onOrbitMove: (m) => {
+      radius = m.radius
+      moves.push(m)
+    }
+  })
+  // 双指进入环绕
+  g.down({ pointerId: 1, clientX: 100, clientY: 100, timeStamp: 0 })
+  g.down({ pointerId: 2, clientX: 200, clientY: 100, timeStamp: 10 })
+  // 第 3 指落屏并移动，不得触发 onOrbitMove 污染中点
+  g.down({ pointerId: 3, clientX: 400, clientY: 300, timeStamp: 20 })
+  g.move({ pointerId: 3, clientX: 500, clientY: 350, timeStamp: 30 })
+  assert.equal(moves.length, 0, '第 3 指滑动不得干扰当前双指环绕')
+
+  // 抬起原第 1 指（3→2），重新锚定 (2, 3) 的中点与间距
+  g.up({ pointerId: 1, clientX: 100, clientY: 100, timeStamp: 40 })
+  // 剩余 (2, 3) 同时平移 (+4, +2)，间距不变：dMid 必须精确等于 (4, 2) 且半径无跳变
+  g.move({ pointerId: 2, clientX: 204, clientY: 102, timeStamp: 50 })
+  g.move({ pointerId: 3, clientX: 504, clientY: 352, timeStamp: 60 })
+  assert.equal(moves.length, 2)
+  assert.ok(Math.abs(moves[0].dMidX - 2) < 1e-6 && Math.abs(moves[0].dMidY - 1) < 1e-6)
+  assert.ok(Math.abs(moves[1].dMidX - 2) < 1e-6 && Math.abs(moves[1].dMidY - 1) < 1e-6)
+  assert.ok(Math.abs(moves[1].radius - 7) < 1e-4, '间距未变时半径不得跳变')
 })

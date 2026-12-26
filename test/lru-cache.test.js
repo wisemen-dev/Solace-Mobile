@@ -50,3 +50,22 @@ test('delete 移除条目且不占容量（linksCache 换用 LRU 需要，第四
   assert.equal(lru.has('b'), true)
   assert.equal(lru.has('c'), true)
 })
+
+test('onEvict 回调与 clear：超容驱逐、同键覆写、delete、clear 均准确触发', () => {
+  const evicted = []
+  const lru = makeLru(2, (val, key) => evicted.push([key, val]))
+  lru.set('a', 1)
+  lru.set('b', 2)
+  lru.set('a', 10)          // 同键覆写：释放旧值 1
+  lru.set('c', 3)           // 超容驱逐最旧键 b
+  lru.delete('a')           // 主动删除 a
+  lru.delete('missing')     // 不存在的键不触发
+  lru.clear()               // 清空剩余键 c
+  assert.deepEqual(evicted, [
+    ['a', 1],
+    ['b', 2],
+    ['a', 10],
+    ['c', 3]
+  ])
+  assert.equal(lru.size, 0)
+})

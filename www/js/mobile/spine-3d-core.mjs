@@ -26,9 +26,13 @@ export const RADIUS_MAX = 20
 export const WAVE_AMP = 0.46
 export const WAVE_AMP_REDUCED = 0.10
 export const WAVE_SIGMA = 2.0
-export const COLUMN_WAVE_DURATION = 0.54
+export const COLUMN_WAVE_DURATION = 0.65
+const COLUMN_SWEEP_DURATION = 0.49
+const COLUMN_SWEEP_ROWS = 6
 const COLUMN_LIFT_LIMIT = 0.21
-const RIPPLE_LIFT_LIMIT = 0.094
+const COLUMN_SLIDE_LIMIT = 0.22
+const COLUMN_LIFT_SIGMA = 1.5
+const COLUMN_SLIDE_SIGMA = 2.4
 export const ELEVATED_Y = BOOK_HEIGHT + WAVE_AMP + COLUMN_LIFT_LIMIT + 0.055
 export const INSPECT_PHI = Math.PI / 2 - 0.076
 export const INSPECT_PHI_MAX = 1.52
@@ -39,6 +43,13 @@ const PALETTE_LIGHT = ['#1f5fa8', '#2f7a45', '#8a6100', '#b1501f', '#7b45a8', '#
 const MISC_COLOR = '#5b6672'
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v)
+
+export function fmtBytes (bytes, empty = '') {
+  const n = Number(bytes) || 0
+  if (n <= 0) return empty
+  const mb = n / 1048576
+  return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`
+}
 
 export function progressPctOf (doc) {
   const pr = doc?.progress
@@ -357,12 +368,51 @@ export function stepFocusPhysics (state, dt, reducedMotion = false) {
 
 /* ==================== 纵向波峰与横向分类波 ==================== */
 
-function columnPulseAt (age, delay) {
-  const progress = clamp((age - delay) / 0.39, 0, 1)
-  return progress > 0 && progress < 1 ? Math.sin(Math.PI * progress) ** 1.35 : 0
+function addBookWave (targets, items, row, lift, sigma, depth = 0) {
+  if (!items?.length) return
+  const extent = 3.6 * (depth ? Math.max(sigma, COLUMN_SLIDE_SIGMA) : sigma)
+  const first = Math.max(0, Math.ceil(row - extent))
+  const last = Math.min(items.length - 1, Math.floor(row + extent))
+  for (let i = first; i <= last; i++) {
+    const id = items[i].id
+    const distance = i - row
+    const wave = targets.get(id) || { lift: 0, depth: 0 }
+    wave.lift += lift * Math.exp(-0.5 * (distance / sigma) ** 2)
+    if (depth) wave.depth += depth * Math.exp(-0.5 * (distance / COLUMN_SLIDE_SIGMA) ** 2)
+    targets.set(id, wave)
+  }
 }
 
-export function computeWaveElevations (columns, {
+function collectColumnSweeps (columns, switches, swipe) {
+  const sweeps = new Map()
+  for (const { from, to, fromRow, toRow, age } of swipe ? [...switches, swipe] : switches) {
+    const direction = Math.sign(to - from)
+    if (!direction) continue
+    const addSweep = (index, row, delay, strength) => {
+      const items = columns[index]?.items
+      const phase = (age - delay) / COLUMN_SWEEP_DURATION
+      if (!items?.length || phase <= 0 || phase >= 1) return
+
+      // 短列或首尾也取一段完整路径，避免把整段波峰钳死在同一本。
+      const travel = Math.min(COLUMN_SWEEP_ROWS, items.length - 1)
+      const start = clamp(row - travel / 2, 0, items.length - 1 - travel)
+      const center = start + travel * (direction > 0 ? phase : 1 - phase)
+      const envelope = strength * Math.sin(Math.PI * phase) ** 1.25
+      const waves = sweeps.get(index) || []
+      waves.push({ center, envelope, direction })
+      sweeps.set(index, waves)
+    }
+    addSweep(from, fromRow, 0, 0.88)
+    addSweep(from - direction, fromRow, 0.035, 0.70)
+    addSweep(from - 2 * direction, fromRow, 0.085, 0.46)
+    addSweep(to, toRow, 0.065, 1)
+    addSweep(to + direction, toRow, 0.12, 0.88)
+    addSweep(to + 2 * direction, toRow, 0.16, 0.48)
+  }
+  return sweeps
+}
+
+export function computeBookWaveTargets (columns, {
   activeCol = 0,
   focusIndex = 0,
   scrollSpeed = 0,
@@ -371,52 +421,35 @@ export function computeWaveElevations (columns, {
   switches = [],
   swipe = null
 } = {}) {
-  const elevations = new Map()
-  const sideLift = new Map()
-  const addWave = (map, col, row, amplitude, sigma) => {
-    const items = columns[col]?.items
-    if (!items?.length || amplitude <= 0) return
-    const extent = 3.6 * sigma
-    const last = Math.min(items.length - 1, Math.floor(row + extent))
-    for (let i = Math.max(0, Math.ceil(row - extent)); i <= last; i++) {
-      const item = items[i]
-      const falloff = Math.exp(-0.5 * ((i - row) / sigma) ** 2)
-      map.set(item.id, (map.get(item.id) || 0) + amplitude * falloff)
-    }
-  }
-
+  const targets = new Map()
   const waveCol = elevated?.colIndex ?? activeCol
   const waveRow = elevated?.rowIndex ?? focusIndex
   const peak = elevated ? 0.022 : (reducedMotion ? WAVE_AMP_REDUCED : WAVE_AMP)
-  addWave(elevations, waveCol, waveRow, peak, WAVE_SIGMA)
-  if (reducedMotion) return elevations
+  addBookWave(targets, columns[waveCol]?.items, waveRow, peak, WAVE_SIGMA)
+  if (reducedMotion) return targets
 
   const ripple = elevated ? 0.028 : 0.043 + 0.051 * Math.min(1, Math.abs(scrollSpeed) / 6)
-  addWave(elevations, waveCol - 1, waveRow, ripple, 2.5)
-  addWave(elevations, waveCol + 1, waveRow, ripple, 2.5)
+  addBookWave(targets, columns[waveCol - 1]?.items, waveRow, ripple, 2.5)
+  addBookWave(targets, columns[waveCol + 1]?.items, waveRow, ripple, 2.5)
+  if (!switches.length && !swipe) return targets
 
-  if (swipe && !elevated) {
-    const { direction, amount } = swipe
-    if (columns[activeCol + direction]) {
-      addWave(sideLift, activeCol, focusIndex, 0.075 * amount, 2.2)
-      addWave(sideLift, activeCol + direction, focusIndex, 0.13 * amount, 2.2)
-      addWave(sideLift, activeCol + 2 * direction, focusIndex, 0.07 * amount, 2.2)
+  const sideWaves = new Map()
+  for (const [col, sweeps] of collectColumnSweeps(columns, switches, elevated ? null : swipe)) {
+    // 按列限位保留平滑斜率。快速反向的波重叠时，相邻两本的位移差仍小于书间净距。
+    const depthScale = COLUMN_SLIDE_LIMIT / Math.max(1, sweeps.reduce((sum, wave) => sum + wave.envelope, 0))
+    for (const { center, envelope, direction } of sweeps) {
+      addBookWave(sideWaves, columns[col].items, center, COLUMN_LIFT_LIMIT * envelope, COLUMN_LIFT_SIGMA,
+        direction * envelope * depthScale)
     }
   }
 
-  for (const { from, to, fromRow, toRow, age } of switches) {
-    const direction = Math.sign(to - from)
-    if (!direction) continue
-    addWave(sideLift, from, fromRow, 0.15 * columnPulseAt(age, 0), 2.4)
-    addWave(sideLift, from - direction, fromRow, 0.10 * columnPulseAt(age, 0.05), 2.4)
-    addWave(sideLift, to, toRow, 0.19 * columnPulseAt(age, 0.065), 2.4)
-    addWave(sideLift, to + direction, toRow, 0.15 * columnPulseAt(age, 0.13), 2.4)
+  for (const [id, side] of sideWaves) {
+    targets.set(id, {
+      lift: (targets.get(id)?.lift || 0) + Math.min(side.lift, COLUMN_LIFT_LIMIT),
+      depth: side.depth
+    })
   }
-
-  for (const [id, lift] of sideLift) {
-    elevations.set(id, (elevations.get(id) || 0) + Math.min(lift, COLUMN_LIFT_LIMIT))
-  }
-  return elevations
+  return targets
 }
 
 /* ==================== 浏览构图、抽书与镜头检视 ==================== */
@@ -500,12 +533,58 @@ export function inspectionTarget (item, motion, orbit, frame) {
   }
 }
 
+export function applyWheelDelta (focus, deltaX, deltaY, deltaMode = 0, continuous = false) {
+  const maxIdx = Math.max(0, (focus.count | 0) - 1)
+  const unit = deltaMode === 1 ? 32 : deltaMode === 2 ? 320 : 1
+  const delta = ((Number(deltaY) || 0) + (Number(deltaX) || 0)) * unit * 0.0055
+  const base = continuous ? focus.rawFocus : focus.snapTarget
+  const next = clamp(base + delta, 0, maxIdx)
+  focus.rawFocus = next
+  focus.snapTarget = next
+  return next
+}
+
+export function settleWheelFocus (focus) {
+  const maxIdx = Math.max(0, (focus.count | 0) - 1)
+  const snapped = clamp(Math.round(focus.rawFocus), 0, maxIdx)
+  focus.snapTarget = snapped
+  focus.rawFocus = snapped
+  return snapped
+}
+
+export function resolveTapTarget ({
+  hitId = null,
+  elevatedId = null,
+  x = 0,
+  y = 0,
+  t = 0,
+  recentTap = null,
+  maxDelayMs = 420,
+  maxDistPx = 32
+} = {}) {
+  if (
+    elevatedId &&
+    recentTap &&
+    recentTap.docId === elevatedId &&
+    t - recentTap.t >= 0 &&
+    t - recentTap.t <= maxDelayMs &&
+    Math.hypot(x - recentTap.x, y - recentTap.y) <= maxDistPx
+  ) {
+    return { action: 'open', docId: elevatedId, recentTap: null }
+  }
+  if (hitId) {
+    if (hitId === elevatedId) return { action: 'open', docId: hitId, recentTap: null }
+    return { action: 'elevate', docId: hitId, recentTap: { docId: hitId, x, y, t } }
+  }
+  return { action: 'lower', docId: null, recentTap: null }
+}
+
 /* ==================== 球面 360° 轨道相机与对数捏合 ==================== */
 
-export function clampOrbitState (orbit) {
+export function clampOrbitState (orbit, maxPhi = PHI_MAX) {
   return {
     theta: Number.isFinite(orbit?.theta) ? orbit.theta : DEFAULT_ORBIT.theta,
-    phi: clamp(Number.isFinite(orbit?.phi) ? orbit.phi : DEFAULT_ORBIT.phi, PHI_MIN, PHI_MAX),
+    phi: clamp(Number.isFinite(orbit?.phi) ? orbit.phi : DEFAULT_ORBIT.phi, PHI_MIN, maxPhi),
     radius: clamp(Number.isFinite(orbit?.radius) ? orbit.radius : DEFAULT_ORBIT.radius, RADIUS_MIN, RADIUS_MAX)
   }
 }
@@ -576,14 +655,21 @@ export function createGestureController (callbacks = {}) {
   }
 
   const pairMetrics = () => {
-    const arr = [...pointers.values()]
-    const a = arr[0]
-    const b = arr[1]
+    const arr = [...pointers.entries()]
+    const [idA, a] = arr[0]
+    const [idB, b] = arr[1]
     return {
+      ids: [idA, idB],
       midX: (a.x + b.x) / 2,
       midY: (a.y + b.y) / 2,
       dist: Math.hypot(b.x - a.x, b.y - a.y)
     }
+  }
+
+  const reanchorOrbit = () => {
+    const m = pairMetrics()
+    const startRadius = callbacks.getOrbitRadius?.() ?? orbitState?.startRadius ?? DEFAULT_ORBIT.radius
+    orbitState = { ids: m.ids, startDist: Math.max(20, m.dist), prevMidX: m.midX, prevMidY: m.midY, startRadius }
   }
 
   const projectColumn = (dx, dy) => dx * primary.axes.column.x + dy * primary.axes.column.y
@@ -602,9 +688,7 @@ export function createGestureController (callbacks = {}) {
       }
       if (mode !== 'orbit') {
         mode = 'orbit'
-        const m = pairMetrics()
-        const startRadius = callbacks.getOrbitRadius?.() ?? DEFAULT_ORBIT.radius
-        orbitState = { startDist: Math.max(20, m.dist), prevMidX: m.midX, prevMidY: m.midY, startRadius }
+        reanchorOrbit()
         callbacks.onOrbitStart?.()
       }
       return mode
@@ -634,6 +718,7 @@ export function createGestureController (callbacks = {}) {
     p.y = y
 
     if (mode === 'orbit' && pointers.size >= 2 && orbitState) {
+      if (ev.pointerId !== orbitState.ids[0] && ev.pointerId !== orbitState.ids[1]) return mode
       const m = pairMetrics()
       const dMidX = m.midX - orbitState.prevMidX
       const dMidY = m.midY - orbitState.prevMidY
@@ -706,6 +791,8 @@ export function createGestureController (callbacks = {}) {
         callbacks.onOrbitEnd?.(cancelled)
         orbitState = null
         mode = 'idle'
+      } else if (orbitState && (orbitState.ids[0] === ev.pointerId || orbitState.ids[1] === ev.pointerId)) {
+        reanchorOrbit()
       }
       if (pointers.size === 0) {
         wasMultiTouch = false

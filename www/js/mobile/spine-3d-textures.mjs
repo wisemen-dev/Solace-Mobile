@@ -7,7 +7,8 @@
  *   3. 封底规格铭牌（512×704）：仅在抬升时懒创建，供 360° 旋书端详。
  * 纹理池容量与近景网格数量配套。网格移出时显式释放对应纹理。
  */
-import { progressPctOf } from './spine-3d-core.mjs'
+import { progressPctOf, fmtBytes } from './spine-3d-core.mjs'
+import { makeLru } from './lru-cache.mjs'
 
 export const THEME_3D_PRESETS = Object.freeze({
   paper: Object.freeze({
@@ -109,13 +110,6 @@ export function presetForTheme (theme) {
   return THEME_3D_PRESETS[theme] || THEME_3D_PRESETS.ink
 }
 
-function fmtSize (bytes) {
-  const n = Number(bytes) || 0
-  if (n <= 0) return '—'
-  const mb = n / 1048576
-  return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`
-}
-
 function fitText (ctx, text, maxW) {
   const s = String(text || '')
   if (ctx.measureText(s).width <= maxW) return s
@@ -167,38 +161,23 @@ function hashId (id) {
   return h >>> 0
 }
 
-// 简洁的带 dispose 回调 LRU（淘汰与清空时及时释放 GPU 纹理）
+// 复用 makeLru，在淘汰、覆盖、删除与清空时释放 GPU 纹理及画布内存
 function createTextureLru (cap) {
-  const map = new Map()
-  const safeCap = Math.max(1, cap | 0)
-  const remove = (id) => {
-    const entry = map.get(id)
-    if (!entry) return
-    map.delete(id)
+  const lru = makeLru(cap, (entry) => {
     entry.controller?.abort()
     entry.tex.dispose()
     entry.canvas.width = entry.canvas.height = 0
-  }
+  })
   return {
     get (id, key) {
-      const entry = map.get(id)
+      const entry = lru.get(id)
       if (!entry || (key !== undefined && key !== entry.key)) return undefined
-      map.delete(id)
-      map.set(id, entry)
       return entry
     },
-    set (id, entry) {
-      remove(id)
-      map.set(id, entry)
-      while (map.size > safeCap) {
-        remove(map.keys().next().value)
-      }
-    },
-    remove,
-    clear () {
-      for (const id of map.keys()) remove(id)
-    },
-    get size () { return map.size }
+    set: (id, entry) => lru.set(id, entry),
+    remove: (id) => lru.delete(id),
+    clear: () => lru.clear(),
+    get size () { return lru.size }
   }
 }
 
@@ -342,7 +321,7 @@ export function createSpineTexturePool (opts = {}) {
     ctx.font = '500 18px "SFMono-Regular", Consolas, monospace'
     ctx.fillText(pct >= 100 ? 'COMPLETED' : pct > 0 ? `PROGRESS ${pct}%` : 'UNREAD', 30, 634)
     ctx.textAlign = 'right'
-    ctx.fillText(fmtSize(item.doc?.size), W - 30, 634)
+    ctx.fillText(fmtBytes(item.doc?.size, '—'), W - 30, 634)
     ctx.textAlign = 'left'
 
     ctx.fillStyle = p.trackBg
@@ -451,7 +430,10 @@ export function createSpineTexturePool (opts = {}) {
     }
     const entry = { key, tex, canvas, controller, doc: item.doc, drawImage }
     coverCache.set(item.id, entry)
-    entry.request = loadStoredCover(item.id, signal).then(drawImage).catch(() => false)
+    entry.request = loadStoredCover(item.id, signal).then(drawImage).catch((err) => {
+      if (!signal.aborted) console.warn('3D 书脊封面读取失败：', item.id, err)
+      return false
+    })
     return tex
   }
 
@@ -483,7 +465,9 @@ export function createSpineTexturePool (opts = {}) {
     entry.upgrade = entry.request.then(async (loaded) => {
       if (loaded || signal.aborted) return
       entry.drawImage(await generateCoverImage(entry.doc, signal))
-    }).catch(() => { /* PDF 无法生成时保留书名封面 */ })
+    }).catch((err) => {
+      if (!signal.aborted) console.warn('3D 书脊封面生成失败：', id, err)
+    })
   }
 
   /* ---- 3. 封底规格铭牌（512×704，仅抬升检视时懒创建） ---- */
@@ -535,7 +519,7 @@ export function createSpineTexturePool (opts = {}) {
       ['分类', catName || '未分类'],
       ['进度', pct >= 100 ? '已读完' : pr?.totalPages ? `${pr.page} / ${pr.totalPages} 页（${pct}%）` : '未开始'],
       ['翻开', `${item.doc?.openCount || 0} 次`],
-      ['体积', fmtSize(item.doc?.size)],
+      ['体积', fmtBytes(item.doc?.size, '—')],
       ['入库', String(item.doc?.addedAt || '').slice(0, 10) || '—']
     ]
     rows.forEach(([label, val], i) => {
